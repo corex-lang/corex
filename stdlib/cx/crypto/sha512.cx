@@ -39,7 +39,7 @@ pub const OUT_LEN_384: usize = 48;
 pub const BLOCK_LEN: usize = 128;
 
 /| FIPS 180-4 SHA-512 initial hash words.
-const H512_INIT: [u64; 8] = [
+const H512_INIT: [u64; _] = [
     0x6A09_E667_F3BC_C908_u64,
     0xBB67_AE85_84CA_A73B_u64,
     0x3C6E_F372_FE94_F82B_u64,
@@ -51,7 +51,7 @@ const H512_INIT: [u64; 8] = [
 ];
 
 /| FIPS 180-4 SHA-384 initial hash words.
-const H384_INIT: [u64; 8] = [
+const H384_INIT: [u64; _] = [
     0xCBBB_9D5D_C105_9ED8_u64,
     0x629A_292A_367C_D507_u64,
     0x9159_015A_3070_DD17_u64,
@@ -63,7 +63,7 @@ const H384_INIT: [u64; 8] = [
 ];
 
 /| FIPS 180-4 SHA-512 / SHA-384 80-round constants (`640 B` `.rodata`).
-const ROUND_K512: [u64; 80] = [
+const ROUND_K512: [u64; _] = [
     0x428A_2F98_D728_AE22_u64, 0x7137_4491_23EF_65CD_u64, 0xB5C0_FBCF_EC4D_3B2F_u64,
     0xE9B5_DBA5_8189_DBBC_u64, 0x3956_C25B_F348_B538_u64, 0x59F1_11F1_B605_D019_u64,
     0x923F_82A4_AF19_4F9B_u64, 0xAB1C_5ED5_DA6D_8118_u64, 0xD807_AA98_A303_0242_u64,
@@ -233,11 +233,11 @@ impl Hasher {
     pub fn new(): Self {
         return Self {
             state: H512_INIT,
-            buf: [0; 128],
+            buf: [0_u8; _],
             total_lo: 0,
             total_hi: 0,
             buf_len: 0,
-            _pad: [0; 7],
+            _pad: [0_u8; _],
         };
     }
 
@@ -348,11 +348,11 @@ impl Hasher384 {
         return Self {
             inner: Hasher {
                 state: H384_INIT,
-                buf: [0; 128],
+                buf: [0_u8; _],
                 total_lo: 0,
                 total_hi: 0,
                 buf_len: 0,
-                _pad: [0; 7],
+                _pad: [0_u8; _],
             },
         };
     }

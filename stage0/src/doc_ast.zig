@@ -95,11 +95,11 @@ pub const DocLineSpan = extern struct {
     }
 };
 
-/// Canonical structured `/|` contract entry classification (`DR-27` §2.1 & `DR-29` `ADR-29C`).
+/// Canonical structured `/|` contract entry classification (`DR-27` §2.1, `DR-29` `ADR-29C` & `Phase 11.4h`).
 pub const DocEntryKind = enum(u8) {
     /// Parameter or generic parameter contract (`/| : name: …` or `/| : T: …`).
     param = 0,
-    /// Return value contract (`/| => …`, or recovered legacy `/| -> …`).
+    /// Return value contract (`/| = …`, or recovered legacy `/| => …` / `/| -> …`).
     returns = 1,
     /// Fallible `T!E` error variant condition (`/| ! Variant: …` or `/| ! Outer.Inner: …`).
     error_variant = 2,
@@ -113,13 +113,13 @@ pub const DocEntryKind = enum(u8) {
 
 /// Legacy or foreign docstring sigil recovery tag (`W0215` & `corex fmt` auto-canonicalization).
 pub const ForeignRecoveryKind = enum(u8) {
-    /// Canonical CoreX sigil (`:`, `=>`, `!`, `?`, `unsafe:`).
+    /// Canonical CoreX sigil (`:`, `=`, `!`, `?`, `unsafe:`).
     none = 0,
-    /// Legacy pre-`DR-29` thin-arrow return sigil (`/| -> …`, auto-rewritten to `/| => …`).
+    /// Legacy pre-`DR-29` thin-arrow return sigil (`/| -> …`, auto-rewritten to `/| = …`).
     legacy_arrow_returns = 1,
     /// Foreign `@param` / `@arg` / `@argument` tag (auto-rewritten to `/| : name: …`).
     at_param = 2,
-    /// Foreign `@returns` / `@return` tag (auto-rewritten to `/| => …`).
+    /// Foreign `@returns` / `@return` tag (auto-rewritten to `/| = …`).
     at_returns = 3,
     /// Foreign `@throws` / `@exception` / `@raises` tag (auto-rewritten to `/| ! Variant: …` when named).
     at_throws = 4,
@@ -127,6 +127,8 @@ pub const ForeignRecoveryKind = enum(u8) {
     at_safety = 5,
     /// Any other recognized foreign `@tag` (`@brief`, `@details`, `@note`, `@see`, `@since`).
     other_foreign_tag = 6,
+    /// Legacy `DR-29` fat-arrow return sigil (`/| => …`, auto-rewritten to `/| = …`).
+    legacy_fat_arrow_returns = 7,
 };
 
 /// 1-byte bit-packed flags on `DocEntry`.
@@ -143,9 +145,9 @@ pub const DocEntryFlags = packed struct(u8) {
 
 /// 24-byte zero-padding structured `/|` contract entry stored in `std.MultiArrayList(DocEntry)` SoA columns.
 pub const DocEntry = extern struct {
-    /// Exact source byte offset of the entry sigil (`:`, `=>`, `->`, `!`, `?`, `unsafe:`, or `@tag`).
+    /// Exact source byte offset of the entry sigil (`:`, `=`, `=>`, `->`, `!`, `?`, `unsafe:`, or `@tag`).
     sigil_start_byte: u32,
-    /// Exact source byte offset immediately after the entry header (closing `:`, `=>`, `->`, `?`, or `@tag [name]`).
+    /// Exact source byte offset immediately after the entry header (closing `:`, `=`, `=>`, `->`, `?`, or `@tag [name]`).
     header_end_byte: u32,
     /// Exact source byte offset of the parameter or error-variant identifier/path (`0` when targetless).
     name_start_byte: u32,
@@ -153,7 +155,7 @@ pub const DocEntry = extern struct {
     name_byte_len: u16,
     /// 0-based line offset relative to `DocBlock.first_line` where this entry starts.
     first_line_rel: u16,
-    /// Number of consecutive `DocLineSpan` rows belonging to this entry (`>= 1`, including `+4`-space continuations).
+    /// Number of consecutive `DocLineSpan` rows belonging to this entry (`>= 1`, including `+2`-space continuations).
     entry_line_count: u16,
     /// Byte length of redundant pre-colon `(T)` / `{T}` / `(= def)` syntax when `flags.has_pasted_type_syntax`.
     pasted_type_byte_len: u16,
@@ -163,7 +165,7 @@ pub const DocEntry = extern struct {
     recovery: ForeignRecoveryKind,
     /// Bit-packed entry metadata flags.
     flags: DocEntryFlags,
-    /// Byte length of the leading sigil token (`1` for `:`, `!`, `?`; `2` for `=>`, `->`; `7` for `unsafe:`).
+    /// Byte length of the leading sigil token (`1` for `:`, `=`, `!`, `?`; `2` for `=>`, `->`; `7` for `unsafe:`).
     sigil_byte_len: u8,
 
     /// Extracts the parameter or error-variant target slice from `source` (`""` when targetless).
@@ -390,7 +392,7 @@ const RawGapComment = struct {
 
 /// Parsed structured entry header returned by `tryParseDocEntryHeader`.
 const ParsedEntryHeader = struct {
-    /// Raw byte offset of the entry sigil (`:`, `=>`, `!`, `?`, `unsafe:`, or `@tag`).
+    /// Raw byte offset of the entry sigil (`:`, `=`, `=>`, `->`, `!`, `?`, `unsafe:`, or `@tag`).
     sigil_start_byte: u32,
     /// Raw byte offset immediately after the entry header delimiter (before description prose).
     header_end_byte: u32,
@@ -423,6 +425,9 @@ const SortableEntry = struct {
 };
 
 // --------------------------------------- CONSTS ----------------------------------------
+
+/// Canonical `+2`-space hanging continuation indent after `"/| "` inside structured `/|` entries (`"/|   "`).
+pub const DOC_ENTRY_CONT_SPACES: usize = 2;
 
 /// Canonical CoreX maximum docstring line width in Unicode codepoints (`docs/SKILL.md` §1.2).
 pub const MAX_DOC_COLS: usize = 150;
@@ -769,7 +774,18 @@ fn tryParseDocEntryHeader(
         return null;
     }
 
-    // [2] `=>` canonical return sigil (`ADR-29C`) and `->` legacy thin-arrow return recovery:
+    // [2] `=` canonical 1-char return sigil (`Phase 11.4h`), plus `=>` and `->` legacy return recovery:
+    if (trimmed[0] == '=' and
+        (trimmed.len == 1 or trimmed[1] == ' ' or trimmed[1] == '\t'))
+    {
+        return .{
+            .sigil_start_byte = sigil_abs_byte,
+            .header_end_byte = sigil_abs_byte + 1,
+            .kind = .returns,
+            .recovery = .none,
+            .sigil_byte_len = 1,
+        };
+    }
     if (std.mem.startsWith(u8, trimmed, "=>") and
         (trimmed.len == 2 or trimmed[2] == ' ' or trimmed[2] == '\t'))
     {
@@ -777,7 +793,7 @@ fn tryParseDocEntryHeader(
             .sigil_start_byte = sigil_abs_byte,
             .header_end_byte = sigil_abs_byte + 2,
             .kind = .returns,
-            .recovery = .none,
+            .recovery = .legacy_fat_arrow_returns,
             .sigil_byte_len = 2,
         };
     }
@@ -1090,7 +1106,7 @@ fn entryCanonicalSectionRank(entry: DocEntry, effective_is_generic: bool) u8 {
         .unsafe_contract => 5,
         .foreign_tag_recovery => switch (entry.recovery) {
             .at_param => if (effective_is_generic) 0 else 1,
-            .at_returns, .legacy_arrow_returns => 2,
+            .at_returns, .legacy_arrow_returns, .legacy_fat_arrow_returns => 2,
             .at_throws => if (entry.name_byte_len > 0) 3 else 6,
             .at_safety => 5,
             .none, .other_foreign_tag => 6,
@@ -1226,23 +1242,38 @@ fn isEntryContinuationLineVerbatim(
     const line0_start = @min(entry.header_end_byte, line0.contentEndByte());
     const line0_trimmed = std.mem.trim(u8, source[line0_start..line0.contentEndByte()], " \t");
     var prev_allows_block = endsParagraphBeforeBlockMarker(line0_trimmed);
+    var in_verbatim_subblock = false;
+    var subblock_base_lead: usize = DOC_ENTRY_CONT_SPACES;
 
     var cur_rel = start_rel + 1;
     while (cur_rel <= target_line_rel) : (cur_rel += 1) {
         const cont_line = block_lines[cur_rel];
         const cont_raw = source[cont_line.contentStartByte()..cont_line.contentEndByte()];
         const lead_sp = countLeadingSpaces(cont_raw);
-        const stripped_after_4 = if (lead_sp >= 4) cont_raw[4..] else std.mem.trimStart(u8, cont_raw, " \t");
-        const is_verbatim = cont_line.flags.in_code_fence or
-            cont_line.flags.is_fence_delimiter or
-            cont_line.flags.is_blank or
-            lead_sp >= 6 or
-            isVerbatimStructuredContinuation(stripped_after_4, prev_allows_block);
+        const trimmed_cont = cont_raw[lead_sp..];
+
+        var is_verbatim = false;
+        if (cont_line.flags.in_code_fence or cont_line.flags.is_fence_delimiter or cont_line.flags.is_blank) {
+            is_verbatim = true;
+            in_verbatim_subblock = false;
+        } else if (in_verbatim_subblock and lead_sp >= @max(@as(usize, 4), subblock_base_lead + 2)) {
+            is_verbatim = true;
+        } else if (lead_sp >= DOC_ENTRY_CONT_SPACES and lead_sp <= 5 and
+            isVerbatimStructuredContinuation(trimmed_cont, in_verbatim_subblock or prev_allows_block))
+        {
+            is_verbatim = true;
+            in_verbatim_subblock = true;
+            subblock_base_lead = lead_sp;
+        } else {
+            in_verbatim_subblock = false;
+            is_verbatim = lead_sp >= 6;
+        }
+
         if (cur_rel == target_line_rel) return is_verbatim;
         if (is_verbatim) {
             prev_allows_block = true;
         } else {
-            prev_allows_block = endsParagraphBeforeBlockMarker(std.mem.trimEnd(u8, stripped_after_4, " \t"));
+            prev_allows_block = endsParagraphBeforeBlockMarker(std.mem.trimEnd(u8, trimmed_cont, " \t"));
         }
     }
     return false;
@@ -1330,7 +1361,7 @@ fn nextAtomicDocWord(text: []const u8, start_pos: usize) ?struct { word: []const
     return .{ .word = text[word_start..cursor], .next_pos = cursor };
 }
 
-/// Formats the canonical entry header (`": name:"`, `"=>"`, `"! Variant:"`, `"?"`, `"unsafe:"`) into `header_buf`.
+/// Formats the canonical entry header (`": name:"`, `"="`, `"! Variant:"`, `"?"`, `"unsafe:"`) into `header_buf`.
 fn buildCanonicalEntryHeader(
     allocator: std.mem.Allocator,
     header_buf: *std.ArrayListUnmanaged(u8),
@@ -1370,7 +1401,7 @@ fn buildCanonicalEntryHeader(
             try header_buf.append(allocator, ':');
         },
         .returns => {
-            try header_buf.appendSlice(allocator, "=>");
+            try header_buf.append(allocator, '=');
         },
         .error_variant => {
             try header_buf.appendSlice(allocator, "! ");
@@ -1393,8 +1424,8 @@ fn buildCanonicalEntryHeader(
                 const hdr_e: usize = @min(@max(@as(usize, entry.header_end_byte), sig_s), source.len);
                 try header_buf.appendSlice(allocator, std.mem.trimEnd(u8, source[sig_s..hdr_e], " \t"));
             },
-            .at_returns, .legacy_arrow_returns => {
-                try header_buf.appendSlice(allocator, "=>");
+            .at_returns, .legacy_arrow_returns, .legacy_fat_arrow_returns => {
+                try header_buf.append(allocator, '=');
             },
             .at_throws => if (eff_name.len > 0) {
                 try header_buf.appendSlice(allocator, "! ");
@@ -1515,7 +1546,7 @@ fn appendFormattedDocEntry(
     defer prose_acc.deinit(allocator);
 
     const header_cols = indent_spaces + 3 + countUtf8CodepointsLossy(header_buf.items);
-    const cont_prefix_cols = indent_spaces + 7; // `<indent>/|     `
+    const cont_prefix_cols = indent_spaces + 3 + DOC_ENTRY_CONT_SPACES;  // `<indent>/|   `.
 
     var has_opened_header_line = false;
     var cur_line_cols: usize = 0;
@@ -1555,7 +1586,7 @@ fn appendFormattedDocEntry(
                     } else {
                         try dst.appendSlice(alloc, nl);
                         try appendSpaces(alloc, dst, ind_sp);
-                        try dst.appendSlice(alloc, "/|     ");
+                        try dst.appendSlice(alloc, "/|   ");
                         try dst.appendSlice(alloc, tok.word);
                         col_cursor.* = cont_cols + word_cols;
                     }
@@ -1566,7 +1597,7 @@ fn appendFormattedDocEntry(
                     if (!is_first_line.*) try dst.appendSlice(alloc, nl);
                     is_first_line.* = false;
                     try appendSpaces(alloc, dst, ind_sp);
-                    try dst.appendSlice(alloc, "/|     ");
+                    try dst.appendSlice(alloc, "/|   ");
                     try dst.appendSlice(alloc, tok.word);
                     col_cursor.* = cont_cols + word_cols;
                 } else if (col_cursor.* + 1 + word_cols <= limit_cols) {
@@ -1576,7 +1607,7 @@ fn appendFormattedDocEntry(
                 } else {
                     try dst.appendSlice(alloc, nl);
                     try appendSpaces(alloc, dst, ind_sp);
-                    try dst.appendSlice(alloc, "/|     ");
+                    try dst.appendSlice(alloc, "/|   ");
                     try dst.appendSlice(alloc, tok.word);
                     col_cursor.* = cont_cols + word_cols;
                 }
@@ -1601,18 +1632,60 @@ fn appendFormattedDocEntry(
     }
 
     var prev_allows_list_or_quote = endsParagraphBeforeBlockMarker(std.mem.trimEnd(u8, prose_acc.items, " \t"));
+    var in_verbatim_subblock = false;
+    var subblock_base_lead: usize = DOC_ENTRY_CONT_SPACES;
+    var in_entry_fence = false;
+    var entry_fence_strip: usize = DOC_ENTRY_CONT_SPACES;
 
     for (block_lines[start_rel + 1 .. end_rel]) |cont_line| {
         const cont_s = cont_line.contentStartByte();
         const cont_e = cont_line.contentEndByte();
         const cont_raw = source[cont_s..cont_e];
         const lead_sp = countLeadingSpaces(cont_raw);
-        const stripped_after_4 = if (lead_sp >= 4) cont_raw[4..] else std.mem.trimStart(u8, cont_raw, " \t");
-        const is_verbatim = cont_line.flags.in_code_fence or
-            cont_line.flags.is_fence_delimiter or
-            cont_line.flags.is_blank or
-            lead_sp >= 6 or
-            isVerbatimStructuredContinuation(stripped_after_4, prev_allows_list_or_quote);
+        const trimmed_cont = cont_raw[lead_sp..];
+
+        var is_verbatim = false;
+        var verbatim_strip: usize = DOC_ENTRY_CONT_SPACES;
+
+        if (cont_line.flags.is_fence_delimiter or cont_line.flags.in_code_fence) {
+            is_verbatim = true;
+            in_verbatim_subblock = false;
+            if (cont_line.flags.is_fence_delimiter) {
+                if (!in_entry_fence) {
+                    in_entry_fence = cont_line.flags.in_code_fence;
+                    entry_fence_strip = if (lead_sp >= DOC_ENTRY_CONT_SPACES)
+                        @min(lead_sp, 4)
+                    else
+                        lead_sp;
+                    verbatim_strip = @min(lead_sp, entry_fence_strip);
+                } else {
+                    verbatim_strip = @min(lead_sp, entry_fence_strip);
+                    in_entry_fence = false;
+                    entry_fence_strip = DOC_ENTRY_CONT_SPACES;
+                }
+            } else {
+                verbatim_strip = @min(lead_sp, entry_fence_strip);
+            }
+        } else if (cont_line.flags.is_blank) {
+            is_verbatim = true;
+            in_verbatim_subblock = false;
+        } else if (in_verbatim_subblock and lead_sp >= @max(@as(usize, 4), subblock_base_lead + 2)) {
+            is_verbatim = true;
+            verbatim_strip = @min(lead_sp, subblock_base_lead);
+        } else if (lead_sp >= DOC_ENTRY_CONT_SPACES and lead_sp <= 5 and
+            isVerbatimStructuredContinuation(trimmed_cont, in_verbatim_subblock or prev_allows_list_or_quote))
+        {
+            is_verbatim = true;
+            in_verbatim_subblock = true;
+            subblock_base_lead = lead_sp;
+            verbatim_strip = lead_sp;
+        } else {
+            in_verbatim_subblock = false;
+            if (lead_sp >= 6) {
+                is_verbatim = true;
+                verbatim_strip = DOC_ENTRY_CONT_SPACES;
+            }
+        }
 
         if (is_verbatim) {
             prev_allows_list_or_quote = true;
@@ -1648,8 +1721,8 @@ fn appendFormattedDocEntry(
             if (cont_line.flags.is_blank) {
                 try out_buf.appendSlice(allocator, "/|");
             } else {
-                try out_buf.appendSlice(allocator, "/|     ");
-                const sub_offset: u32 = if (lead_sp >= 4) 4 else @intCast(lead_sp);
+                try out_buf.appendSlice(allocator, "/|   ");
+                const sub_offset: u32 = @intCast(verbatim_strip);
                 try appendSourceSliceWithLinkOverlays(
                     allocator,
                     out_buf,
@@ -1953,12 +2026,17 @@ fn appendParsedDocBlock(
         var in_fence = false;
         var is_fence_delim = false;
         if (active_fence_char == 0) {
-            // CommonMark §4.5 & DR-27 §1.2: fences open at `0..3` spaces in prose, or `4..7` spaces inside an entry:
-            if (raw_lead_spaces <= 3 or (pre_in_entry_ctx and raw_lead_spaces <= 7)) {
+            // CommonMark §4.5 & Phase 11.4h: fences open at `0..3` spaces in prose, or `2..7` spaces inside an entry:
+            if (raw_lead_spaces <= 3 or
+                (pre_in_entry_ctx and raw_lead_spaces >= DOC_ENTRY_CONT_SPACES and raw_lead_spaces <= 7))
+            {
                 if (matchOpeningCodeFence(trimmed_left)) |opened| {
                     active_fence_char = opened.fence_char;
                     active_fence_len = opened.run_len;
-                    active_fence_base_indent = if (raw_lead_spaces >= 4) 4 else 0;
+                    active_fence_base_indent = if (pre_in_entry_ctx and raw_lead_spaces >= DOC_ENTRY_CONT_SPACES)
+                        @min(raw_lead_spaces, 4)
+                    else
+                        0;
                     in_fence = true;
                     is_fence_delim = true;
                 }
@@ -2010,7 +2088,9 @@ fn appendParsedDocBlock(
                 pre_in_entry_ctx = false;
             } else {
                 const pre_lead = countLeadingSpaces(content_slice);
-                if (pre_lead <= 3) {
+                if (pre_in_entry_ctx and pre_lead >= DOC_ENTRY_CONT_SPACES) {
+                    pre_in_entry_ctx = true;
+                } else if (pre_lead <= (if (pre_in_entry_ctx) @as(usize, 1) else @as(usize, 3))) {
                     var dummy_sat = false;
                     pre_in_entry_ctx = tryParseDocEntryHeader(content_slice[pre_lead..], 0, &dummy_sat) != null;
                 }
@@ -2038,7 +2118,7 @@ fn appendParsedDocBlock(
     const clamped_line_count = clampU16WithSaturation(total_block_lines, &saturated);
     const block_lines = ast.lines.items[first_line_idx .. first_line_idx + total_block_lines];
 
-    // [2] Scan structured `DocEntry` rows, `+4`-space continuations, and intra-doc `DocLinkSpan`s:
+    // [2] Scan structured `DocEntry` rows, `+2`-space continuations, and intra-doc `DocLinkSpan`s:
     var active_entry_global_idx: ?usize = null;
     var active_entry_in_fence = false;
     var prev_section_rank: u8 = 0;
@@ -2055,7 +2135,10 @@ fn appendParsedDocBlock(
             consecutive_prose_blanks = 0;
             if (active_entry_global_idx) |entry_gidx| {
                 const lead_sp = countLeadingSpaces(content_slice);
-                if (active_entry_in_fence or lead_sp >= 4) {
+                if (active_entry_in_fence or lead_sp >= DOC_ENTRY_CONT_SPACES) {
+                    if (!active_entry_in_fence and lead_sp != DOC_ENTRY_CONT_SPACES) {
+                        has_non_canonical = true;
+                    }
                     active_entry_in_fence = !line_span.flags.is_fence_delimiter or !active_entry_in_fence;
                     if (line_span.flags.is_fence_delimiter and !line_span.flags.in_code_fence) {
                         active_entry_in_fence = false;
@@ -2089,7 +2172,8 @@ fn appendParsedDocBlock(
         consecutive_prose_blanks = 0;
 
         const lead_spaces = countLeadingSpaces(content_slice);
-        if (lead_spaces <= 3) {
+        const max_hdr_lead: usize = if (active_entry_global_idx != null) 1 else 3;
+        if (lead_spaces <= max_hdr_lead) {
             if (tryParseDocEntryHeader(
                 content_slice[lead_spaces..],
                 content_s + @as(u32, @intCast(lead_spaces)),
@@ -2151,10 +2235,15 @@ fn appendParsedDocBlock(
         );
 
         if (active_entry_global_idx) |entry_gidx| {
-            if (lead_spaces >= 4) {
+            if (lead_spaces >= DOC_ENTRY_CONT_SPACES) {
                 const new_cnt = (@as(usize, line_rel) + 1) -
                     @as(usize, ast.entries.items(.first_line_rel)[entry_gidx]);
                 ast.entries.items(.entry_line_count)[entry_gidx] = clampU16WithSaturation(new_cnt, &saturated);
+                if (lead_spaces != DOC_ENTRY_CONT_SPACES and
+                    !isEntryContinuationLineVerbatim(source, block_lines, ast.getEntry(entry_gidx), line_rel))
+                {
+                    has_non_canonical = true;
+                }
                 continue;
             }
             active_entry_global_idx = null;
@@ -3601,7 +3690,7 @@ test "test_doc_ast_soa_layouts_byte_mapping_links_and_normalizer" {
         "\r\n" ++
         "/| : second: Second param out of order.\r\n" ++
         "/| : first: Multi-byte UTF-8 αβγδ description.\r\n" ++
-        "/| -> Legacy arrow return rewritten to fat arrow.\r\n" ++
+        "/| -> Legacy arrow return rewritten to equals.\r\n" ++
         "/| Opening summary placed below entries.\r\n" ++
         "pub fn compute[T](first: u32, second: T): u32 => first;\r\n";
 
@@ -3669,6 +3758,135 @@ test "test_doc_ast_soa_layouts_byte_mapping_links_and_normalizer" {
         "/|\r\n" ++
         "/| : first: Multi-byte UTF-8 αβγδ description.\r\n" ++
         "/| : second: Second param out of order.\r\n" ++
-        "/| => Legacy arrow return rewritten to fat arrow.";
+        "/| = Legacy arrow return rewritten to equals.";
     try std.testing.expectEqualStrings(expected_norm, normalized);
+}
+
+test "test_doc_ast_phase114h_equals_return_sigil_and_two_space_continuations" {
+    const parser = @import("parser.zig");
+    const diagnostic = @import("diag/diagnostic.zig");
+
+    const sample_source =
+        "/| Summary Heading\n" ++
+        "/| ===\n" ++
+        "/| Guard == 0 and =foo stay plain prose.\n" ++
+        "/|\n" ++
+        "/| : mode: Dispatch selector where\n" ++
+        "/|   = 1 enables fast mode and\n" ++
+        "/|   ? indicates fallback:\n" ++
+        "/|     - `fast`: SIMD path.\n" ++
+        "/|       - `avx2`: 256-bit lanes.\n" ++
+        "/|     ```cx\n" ++
+        "/|     let lane_count = 8;\n" ++
+        "/|         check_lanes(lane_count);\n" ++
+        "/|     ```\n" ++
+        "/| => Legacy fat-arrow return description\n" ++
+        "/|     with legacy four-space prose continuation.\n" ++
+        "pub fn select_mode(mode: u32): u32 => mode;\n";
+
+    var interner = try mem_foundation.StringInterner.init(std.testing.allocator);
+    defer interner.deinit();
+    var tok_buf = TokenBuffer.init(std.testing.allocator);
+    defer tok_buf.deinit();
+    var cst_arena = LosslessCstArena.init(std.testing.allocator);
+    defer cst_arena.deinit();
+    var ast_arena = AstArena.init(std.testing.allocator);
+    defer ast_arena.deinit();
+    var sink = diagnostic.DiagnosticSink.init(std.testing.allocator);
+    defer sink.deinit();
+
+    const fid = FileId.fromInt(0);
+    _ = try parser.parseSource(sample_source, fid, &tok_buf, &cst_arena, &ast_arena, &sink, &interner);
+
+    var parsed_docs = try parseFileDocAst(
+        std.testing.allocator,
+        fid,
+        sample_source,
+        &tok_buf,
+        &cst_arena,
+        &ast_arena,
+    );
+    defer parsed_docs.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), parsed_docs.blocks.items.len);
+    const blk_id = DocBlockId.fromInt(0);
+    const blk = parsed_docs.getBlock(blk_id).?;
+    try std.testing.expectEqual(@as(u16, 2), blk.entry_count);
+    try std.testing.expect(blk.flags.has_non_canonical_order);
+
+    const param_entry = parsed_docs.getEntry(blk.first_entry);
+    try std.testing.expectEqual(DocEntryKind.param, param_entry.kind);
+    try std.testing.expectEqual(@as(u16, 9), param_entry.entry_line_count);
+
+    const ret_entry = parsed_docs.getEntry(blk.first_entry + 1);
+    try std.testing.expectEqual(DocEntryKind.returns, ret_entry.kind);
+    try std.testing.expectEqual(ForeignRecoveryKind.legacy_fat_arrow_returns, ret_entry.recovery);
+
+    const pass1_norm = try formatNormalizedDocBlock(
+        std.testing.allocator,
+        sample_source,
+        &tok_buf,
+        &cst_arena,
+        &parsed_docs,
+        blk_id,
+        .{},
+    );
+    defer std.testing.allocator.free(pass1_norm);
+
+    const expected_norm =
+        "/| Summary Heading\n" ++
+        "/| ===\n" ++
+        "/| Guard == 0 and =foo stay plain prose.\n" ++
+        "/|\n" ++
+        "/| : mode: Dispatch selector where = 1 enables fast mode and ? indicates fallback:\n" ++
+        "/|   - `fast`: SIMD path.\n" ++
+        "/|     - `avx2`: 256-bit lanes.\n" ++
+        "/|   ```cx\n" ++
+        "/|   let lane_count = 8;\n" ++
+        "/|       check_lanes(lane_count);\n" ++
+        "/|   ```\n" ++
+        "/| = Legacy fat-arrow return description with legacy four-space prose continuation.";
+    try std.testing.expectEqualStrings(expected_norm, pass1_norm);
+
+    // Verify Pass-2 idempotence and canonical flags on the normalized output:
+    const pass2_source = try std.fmt.allocPrint(
+        std.testing.allocator,
+        "{s}\npub fn select_mode(mode: u32): u32 => mode;\n",
+        .{pass1_norm},
+    );
+    defer std.testing.allocator.free(pass2_source);
+
+    var tok_buf2 = TokenBuffer.init(std.testing.allocator);
+    defer tok_buf2.deinit();
+    var cst_arena2 = LosslessCstArena.init(std.testing.allocator);
+    defer cst_arena2.deinit();
+    var ast_arena2 = AstArena.init(std.testing.allocator);
+    defer ast_arena2.deinit();
+    var sink2 = diagnostic.DiagnosticSink.init(std.testing.allocator);
+    defer sink2.deinit();
+    _ = try parser.parseSource(pass2_source, fid, &tok_buf2, &cst_arena2, &ast_arena2, &sink2, &interner);
+
+    var parsed_docs2 = try parseFileDocAst(
+        std.testing.allocator,
+        fid,
+        pass2_source,
+        &tok_buf2,
+        &cst_arena2,
+        &ast_arena2,
+    );
+    defer parsed_docs2.deinit();
+
+    const blk2 = parsed_docs2.getBlock(DocBlockId.fromInt(0)).?;
+    try std.testing.expect(!blk2.flags.has_non_canonical_order);
+    const pass2_norm = try formatNormalizedDocBlock(
+        std.testing.allocator,
+        pass2_source,
+        &tok_buf2,
+        &cst_arena2,
+        &parsed_docs2,
+        DocBlockId.fromInt(0),
+        .{},
+    );
+    defer std.testing.allocator.free(pass2_norm);
+    try std.testing.expectEqualStrings(expected_norm, pass2_norm);
 }

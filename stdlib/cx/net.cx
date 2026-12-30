@@ -596,7 +596,7 @@ const TLS_MAX_NEW_SESSION_TICKETS: u8 = 32;
 const MAX_CERT_BUNDLE_FILE_BYTES: usize = 16_777_216;
 
 /| RFC 8446 §4.1.3 `SHA-256("HelloRetryRequest")` magic `ServerHello.random` sentinel (`H-07`).
-const TLS_HRR_RANDOM: [u8; 32] = [
+const TLS_HRR_RANDOM: [u8; _] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
     0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
@@ -604,7 +604,7 @@ const TLS_HRR_RANDOM: [u8; 32] = [
 ];
 
 /| RFC 8446 §4.4.3 context string for server `CertificateVerify` (`33` bytes + trailing `0x00`).
-const TLS_SERVER_CERT_VERIFY_CTX: [u8; 34] = [
+const TLS_SERVER_CERT_VERIFY_CTX: [u8; _] = [
     b'T', b'L', b'S', b' ', b'1', b'.', b'3', b',',
     b' ', b's', b'e', b'r', b'v', b'e', b'r', b' ',
     b'C', b'e', b'r', b't', b'i', b'f', b'i', b'c',
@@ -613,73 +613,73 @@ const TLS_SERVER_CERT_VERIFY_CTX: [u8; 34] = [
 ];
 
 /| OID `1.3.101.112` (`id-Ed25519`).
-const OID_ED25519: [u8; 3] = [0x2B, 0x65, 0x70];
+const OID_ED25519: [u8; _] = [0x2B, 0x65, 0x70];
 
 /| OID `1.2.840.10045.2.1` (`id-ecPublicKey`).
-const OID_EC_PUBLIC_KEY: [u8; 7] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+const OID_EC_PUBLIC_KEY: [u8; _] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
 
 /| OID `1.2.840.10045.3.1.7` (`secp256r1` / `prime256v1`).
-const OID_SECP256R1: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_SECP256R1: [u8; _] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 
 /| OID `1.3.132.0.34` (`secp384r1`).
-const OID_SECP384R1: [u8; 5] = [0x2B, 0x81, 0x04, 0x00, 0x22];
+const OID_SECP384R1: [u8; _] = [0x2B, 0x81, 0x04, 0x00, 0x22];
 
 /| OID `1.2.840.10045.4.3.2` (`ecdsa-with-SHA256`).
-const OID_ECDSA_SHA256: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA256: [u8; _] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
 
 /| OID `1.2.840.10045.4.3.3` (`ecdsa-with-SHA384`).
-const OID_ECDSA_SHA384: [u8; 8] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+const OID_ECDSA_SHA384: [u8; _] = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
 
 /| OID `1.2.840.113549.1.1.1` (`rsaEncryption`).
-const OID_RSA_ENCRYPTION: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+const OID_RSA_ENCRYPTION: [u8; _] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
 
 /| OID `1.2.840.113549.1.1.8` (`id-mgf1`).
-const OID_MGF1: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08];
+const OID_MGF1: [u8; _] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08];
 
 /| OID `1.2.840.113549.1.1.10` (`id-RSASSA-PSS`).
-const OID_RSASSA_PSS: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+const OID_RSASSA_PSS: [u8; _] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
 
 /| Exact RFC 7301 single-protocol ALPN `ProtocolNameList` wire payload for `"http/1.1"`.
-const TLS_ALPN_HTTP11_WIRE: [u8; 11] = [
+const TLS_ALPN_HTTP11_WIRE: [u8; _] = [
     0x00, 0x09, 0x08, b'h', b't', b't', b'p', b'/',
     b'1', b'.', b'1',
 ];
 
 /| OID `1.2.840.113549.1.1.11` (`sha256WithRSAEncryption`, CA-only PKCS#1 v1.5).
-const OID_RSA_PKCS1_SHA256: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
+const OID_RSA_PKCS1_SHA256: [u8; _] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
 
 /| OID `1.2.840.113549.1.1.12` (`sha384WithRSAEncryption`, CA-only PKCS#1 v1.5).
-const OID_RSA_PKCS1_SHA384: [u8; 9] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
+const OID_RSA_PKCS1_SHA384: [u8; _] = [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C];
 
 /| OID `2.16.840.1.101.3.4.2.1` (`id-sha256`).
-const OID_SHA256: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_SHA256: [u8; _] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 
 /| OID `2.16.840.1.101.3.4.2.2` (`id-sha384`).
-const OID_SHA384: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+const OID_SHA384: [u8; _] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 
 /| OID `2.5.29.15` (`id-ce-keyUsage`).
-const OID_EXT_KEY_USAGE: [u8; 3] = [0x55, 0x1D, 0x0F];
+const OID_EXT_KEY_USAGE: [u8; _] = [0x55, 0x1D, 0x0F];
 
 /| OID `2.5.29.17` (`id-ce-subjectAltName`).
-const OID_EXT_SAN: [u8; 3] = [0x55, 0x1D, 0x11];
+const OID_EXT_SAN: [u8; _] = [0x55, 0x1D, 0x11];
 
 /| OID `2.5.29.19` (`id-ce-basicConstraints`).
-const OID_EXT_BASIC_CONSTRAINTS: [u8; 3] = [0x55, 0x1D, 0x13];
+const OID_EXT_BASIC_CONSTRAINTS: [u8; _] = [0x55, 0x1D, 0x13];
 
 /| OID `2.5.29.37` (`id-ce-extKeyUsage`).
-const OID_EXT_EKU: [u8; 3] = [0x55, 0x1D, 0x25];
+const OID_EXT_EKU: [u8; _] = [0x55, 0x1D, 0x25];
 
 /| OID `1.3.6.1.5.5.7.3.1` (`id-kp-serverAuth`).
-const OID_KP_SERVER_AUTH: [u8; 8] = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+const OID_KP_SERVER_AUTH: [u8; _] = [0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 /| OID `2.5.29.14` (`id-ce-subjectKeyIdentifier`).
-const OID_EXT_SKI: [u8; 3] = [0x55, 0x1D, 0x0E];
+const OID_EXT_SKI: [u8; _] = [0x55, 0x1D, 0x0E];
 
 /| OID `2.5.29.35` (`id-ce-authorityKeyIdentifier`).
-const OID_EXT_AKI: [u8; 3] = [0x55, 0x1D, 0x23];
+const OID_EXT_AKI: [u8; _] = [0x55, 0x1D, 0x23];
 
 /| OID `2.5.29.32` (`id-ce-certificatePolicies`).
-const OID_EXT_CERT_POLICIES: [u8; 3] = [0x55, 0x1D, 0x20];
+const OID_EXT_CERT_POLICIES: [u8; _] = [0x55, 0x1D, 0x20];
 
 /| Apple CSSM Keychain X.509 certificate table identifier (`0x8000_8000`).
 const APPLE_KEYCHAIN_X509_TABLE_ID: u32 = 0x8000_8000;
@@ -687,7 +687,7 @@ const APPLE_KEYCHAIN_X509_TABLE_ID: u32 = 0x8000_8000;
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- Address & Byte Slice Helpers ----------------
 /| Bounds-checked byte read returning `slice[idx]` when `idx < slice.len()`, or `0` otherwise.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn byte_at(slice: &[u8], idx: usize, /): u8 {
     if idx < slice.len() {
         return unsafe {
@@ -698,7 +698,7 @@ fn byte_at(slice: &[u8], idx: usize, /): u8 {
 }
 
 /| Bounds-checked `u16` read returning `slice[idx]` when `idx < slice.len()`, or `0` otherwise.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn u16_at(slice: &[u16], idx: usize, /): u16 {
     if idx < slice.len() {
         return unsafe {
@@ -709,7 +709,7 @@ fn u16_at(slice: &[u16], idx: usize, /): u16 {
 }
 
 /| Bounds-checked `CertSliceRange` read returning `.Some(slice[idx])` when `idx < slice.len()`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn cert_range_at(slice: &[CertSliceRange], idx: usize, /): CertSliceRange? {
     if idx < slice.len() {
         return .Some(
@@ -722,7 +722,7 @@ fn cert_range_at(slice: &[CertSliceRange], idx: usize, /): CertSliceRange? {
 }
 
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` (`@no_alloc @no_panic`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
     if start >= end or end > bytes.len() {
         return "";
@@ -737,7 +737,7 @@ fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
 }
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
@@ -750,7 +750,7 @@ fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] {
 }
 
 /| Safe mutable byte-slice projection `bytes[start..end]` returning an empty `&mut [u8]` when out of bounds.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn subslice_bytes_mut(bytes: &mut [u8], start: usize, end: usize, /): &mut [u8] {
     if start >= end or end > bytes.len() {
         return unsafe {
@@ -805,7 +805,7 @@ fn vec_resize_u8(vec: &mut Vec[u8], target_len: usize, /) {
 }
 
 /| Zeroizes a 16-byte stack AES-128 key buffer via `cx.crypto.zeroize`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn zeroize_key16(key16: &mut Key128, /) {
     let slice: &mut [u8] = unsafe {
         @slice_from_raw_parts_mut(&raw mut key16[0], 16_usize)
@@ -873,7 +873,7 @@ fn append_u16_dec(out: &mut [u8], var pos: usize, val: u16, /): usize {
 
 /| Writes lowercase hex `val` (`0..=0xFFFF`, minimal non-zero digits) into `out[pos..]`.
 fn append_u16_hex(out: &mut [u8], var pos: usize, val: u16, /): usize {
-    let hex_chars: [u8; 16] = [
+    let hex_chars: [u8; _] = [
         b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
         b'8', b'9', b'a', b'b', b'c', b'd', b'e', b'f',
     ];
@@ -968,7 +968,7 @@ fn format_ipv6_into(out: &mut [u8], var pos: usize, addr: &Ipv6Addr, /): usize {
 }
 
 /| Constructs a packed inline `IoError` preserving `raw_code`, `domain`, `kind`, and `op`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn make_net_io_error(
     raw_code: u32,
     domain: ErrDomain,
@@ -1033,7 +1033,7 @@ fn active_net_reactor_ctx(): *mut opaque {
 }
 
 /| Submits an `IoSubmission` to `context.reactor.submit_io` (`SIM_UNHANDLED_SENTINEL` when unhandled).
-@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[ffi, unsafe_op, indirect_opaque])
 fn submit_reactor_net_op(
     kind: u8,
     flags: u8,
@@ -1082,7 +1082,7 @@ fn unpack_sim_fd(raw_handle: i64, /): i32 {
 /| Maps a negative `SimReactor` status (`-errno`) into an `IoError` in `ErrDomain.SimFault`.
 fn map_sim_rc_error(sim_rc: i64, op: IoOp, /): IoError {
     let pos_code = (if sim_rc == i64.MIN => 22_i64 else 0_i64 -% sim_rc) as% i32;
-    return IoError.from_raw_os(pos_code, domain: .SimFault, op: op);
+    return IoError.from_raw_os(pos_code, domain=.SimFault, op=);
 }
 
 /| Computes a short cooperative poll sleep (`1 ms..4 ms` clamped to `deadline`) when `WouldBlock` occurs.
@@ -1101,7 +1101,7 @@ fn next_poll_backoff(spin_step: u32, deadline: Instant?, /): Duration {
 }
 
 /| Reads thread-local `errno` on Linux (`EINVAL` fallback if null).
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn linux_net_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.linux.linux_errno_location()
@@ -1134,7 +1134,7 @@ fn linux_net_error(err_no: i32, op: IoOp, /): IoError {
 }
 
 /| Encodes `SocketAddr` into a Linux `PosixSockaddrStorage` buffer and returns its byte length.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[unsafe_op])
 fn linux_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.linux.PosixSockaddrStorage,
@@ -1178,7 +1178,7 @@ fn linux_encode_sockaddr(
 }
 
 /| Decodes a Linux `PosixSockaddrStorage` buffer into `SocketAddr`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[unsafe_op])
 fn linux_decode_sockaddr(
     storage: &sys.linux.PosixSockaddrStorage,
     addr_len: u32,
@@ -1221,11 +1221,11 @@ fn linux_decode_sockaddr(
             ),
         );
     }
-    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
+    return .Err(IoError.from_kind(.InvalidData, op=.Stat));
 }
 
 /| Reads thread-local `errno` on macOS (`EINVAL` fallback if null).
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn darwin_net_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.macos.darwin_errno_location()
@@ -1258,7 +1258,7 @@ fn darwin_net_error(err_no: i32, op: IoOp, /): IoError {
 }
 
 /| Encodes `SocketAddr` into a Darwin `DarwinSockaddrStorage` buffer and returns its byte length.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn darwin_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.macos.DarwinSockaddrStorage,
@@ -1304,7 +1304,7 @@ fn darwin_encode_sockaddr(
 }
 
 /| Decodes a Darwin `DarwinSockaddrStorage` buffer into `SocketAddr`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn darwin_decode_sockaddr(
     storage: &sys.macos.DarwinSockaddrStorage,
     addr_len: u32,
@@ -1347,7 +1347,7 @@ fn darwin_decode_sockaddr(
             ),
         );
     }
-    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
+    return .Err(IoError.from_kind(.InvalidData, op=.Stat));
 }
 
 /| Maps a Winsock2 `WSA*` error code into `IoError` preserving `ErrDomain.Win32Error`.
@@ -1369,7 +1369,7 @@ fn win32_net_error(wsa_code: i32, op: IoOp, /): IoError {
 }
 
 /| Opens a Winsock2 non-blocking, non-inheritable socket with zero-global `H-04` lazy `WSAStartup`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, /): usize!IoError {
     let sock_flags: u32 = sys.windows.WSA_FLAG_OVERLAPPED | sys.windows.WSA_FLAG_NO_HANDLE_INHERIT;
     var sock: usize = unsafe {
@@ -1451,7 +1451,7 @@ fn win32_open_nonblocking_socket(af_family: i32, sock_type: i32, protocol: i32, 
 }
 
 /| Encodes `SocketAddr` into a Windows `Win32SockaddrStorage` buffer and returns its byte length.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[unsafe_op])
 fn win32_encode_sockaddr(
     addr: &SocketAddr,
     storage_out: &mut sys.windows.Win32SockaddrStorage,
@@ -1495,7 +1495,7 @@ fn win32_encode_sockaddr(
 }
 
 /| Decodes a Windows `Win32SockaddrStorage` buffer into `SocketAddr`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[unsafe_op])
 fn win32_decode_sockaddr(
     storage: &sys.windows.Win32SockaddrStorage,
     addr_len: i32,
@@ -1539,11 +1539,11 @@ fn win32_decode_sockaddr(
             ),
         );
     }
-    return .Err(IoError.from_kind(.InvalidData, op: .Stat));
+    return .Err(IoError.from_kind(.InvalidData, op=.Stat));
 }
 
 /| Closes a Linux socket file descriptor via `linux_close`.
-@cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
         _ = sys.linux.linux_close(raw_handle as% i32);
@@ -1551,7 +1551,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 }
 
 /| Closes a macOS socket file descriptor via `darwin_close`.
-@cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
         _ = sys.macos.darwin_close(raw_handle as% i32);
@@ -1559,7 +1559,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 }
 
 /| Closes a Windows Winsock `SOCKET` handle via `win32_closesocket`.
-@cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
         _ = sys.windows.win32_closesocket(raw_handle as% usize);
@@ -1567,7 +1567,7 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 }
 
 /| Closes a WASI socket capability descriptor via `wasi_fd_close`.
-@cfg(target.os == "wasi") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "wasi") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_close_raw_handle(raw_handle: i64, /) {
     unsafe {
         _ = sys.wasi.wasi_fd_close(raw_handle as% i32);
@@ -1575,11 +1575,11 @@ fn os_close_raw_handle(raw_handle: i64, /) {
 }
 
 /| No-op socket close on freestanding targets.
-@cfg(target.os == "freestanding") @std_cap_boundary(emits: [net])
+@cfg(target.os == "freestanding") @std_cap_boundary(emits=[net])
 fn os_close_raw_handle(_raw_handle: i64, /) {}
 
 /| Closes a raw socket handle across `SimReactor` and all host OS targets.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_close_raw_handle(raw_handle: i64, /) {
     if raw_handle == INVALID_RAW_HANDLE {
         return;
@@ -1600,7 +1600,7 @@ fn net_close_raw_handle(raw_handle: i64, /) {
 }
 
 /| Starts a non-blocking TCP `connect` attempt, returning `(raw_handle, ConnectStartState)`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError {
     let sim_sock: i64 = submit_reactor_net_op(
         SIM_OP_NET_SOCKET,
@@ -1748,17 +1748,17 @@ fn net_tcp_connect_start(addr: &SocketAddr, /): (i64, ConnectStartState)!IoError
 
     @cfg(target.os == "wasi")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Open));
+        return .Err(IoError.from_kind(.Unsupported, op=.Open));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Open));
+        return .Err(IoError.from_kind(.Unsupported, op=.Open));
     }
 }
 
 /| Non-blocking (`timeout = 0`) readiness check for an in-flight `connect` (`true` = connected, `false` = pending).
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
     if is_sim_handle(raw_handle) {
         return .Ok(true);
@@ -1895,17 +1895,17 @@ fn net_tcp_poll_connect_ready(raw_handle: i64, /): bool!IoError {
 
     @cfg(target.os == "wasi")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Open));
+        return .Err(IoError.from_kind(.Unsupported, op=.Open));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Open));
+        return .Err(IoError.from_kind(.Unsupported, op=.Open));
     }
 }
 
 /| Sets `TCP_NODELAY` on `raw_handle`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
     if is_sim_handle(raw_handle) {
         let sim_rc: i64 = submit_reactor_net_op(
@@ -1982,17 +1982,17 @@ fn net_set_tcp_nodelay(raw_handle: i64, enabled: bool, /): unit!IoError {
 
     @cfg(target.os == "wasi")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+        return .Err(IoError.from_kind(.Unsupported, op=.Stat));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+        return .Err(IoError.from_kind(.Unsupported, op=.Stat));
     }
 }
 
 /| Attempts a single non-blocking stream `recv` (`WouldBlock` when not yet readable).
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -2009,7 +2009,7 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
             0_u32,
         );
         if sim_rc == SIM_UNHANDLED_SENTINEL {
-            return .Err(IoError.from_kind(.Unsupported, op: .Read));
+            return .Err(IoError.from_kind(.Unsupported, op=.Read));
         }
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Read));
@@ -2085,17 +2085,17 @@ fn net_tcp_try_read(raw_handle: i64, buf: &mut [u8], /): usize!IoError {
         if wasi_rc == sys.wasi.WASI_ERRNO_SUCCESS {
             return .Ok(nread);
         }
-        return .Err(IoError.from_raw_os(wasi_rc as i32, domain: .WasiErrno, op: .Read));
+        return .Err(IoError.from_raw_os(wasi_rc as i32, domain=.WasiErrno, op=.Read));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Read));
+        return .Err(IoError.from_kind(.Unsupported, op=.Read));
     }
 }
 
 /| Attempts a single non-blocking stream `send` (`WouldBlock` when send buffer is full).
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
     if buf.is_empty() {
         return .Ok(0_usize);
@@ -2114,7 +2114,7 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
             0_u32,
         );
         if sim_rc == SIM_UNHANDLED_SENTINEL {
-            return .Err(IoError.from_kind(.Unsupported, op: .Write));
+            return .Err(IoError.from_kind(.Unsupported, op=.Write));
         }
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Write));
@@ -2188,12 +2188,12 @@ fn net_tcp_try_write(raw_handle: i64, buf: &[u8], /): usize!IoError {
         if wasi_rc == sys.wasi.WASI_ERRNO_SUCCESS {
             return .Ok(nwritten);
         }
-        return .Err(IoError.from_raw_os(wasi_rc as i32, domain: .WasiErrno, op: .Write));
+        return .Err(IoError.from_raw_os(wasi_rc as i32, domain=.WasiErrno, op=.Write));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Write));
+        return .Err(IoError.from_kind(.Unsupported, op=.Write));
     }
 }
 
@@ -2210,10 +2210,10 @@ async fn net_tcp_read_deadline(
     var spin_step: u32 = 0;
     loop {
         if context.cancel_token.is_canceled() {
-            return .Err(IoError.from_kind(.Canceled, op: .Read));
+            return .Err(IoError.from_kind(.Canceled, op=.Read));
         }
         if deadline is .Some(limit_inst) and Instant.now() >= limit_inst {
-            return .Err(IoError.from_kind(.TimedOut, op: .Read));
+            return .Err(IoError.from_kind(.TimedOut, op=.Read));
         }
         match net_tcp_try_read(raw_handle, buf) {
             .Ok(n) => return .Ok(n),
@@ -2252,7 +2252,7 @@ async fn net_tcp_read_exact_deadline(
             deadline,
         ).await?;
         if n == 0_usize {
-            return .Err(IoError.from_kind(.UnexpectedEof, op: .Read));
+            return .Err(IoError.from_kind(.UnexpectedEof, op=.Read));
         }
         filled += n;
     }
@@ -2272,10 +2272,10 @@ async fn net_tcp_write_deadline(
     var spin_step: u32 = 0;
     loop {
         if context.cancel_token.is_canceled() {
-            return .Err(IoError.from_kind(.Canceled, op: .Write));
+            return .Err(IoError.from_kind(.Canceled, op=.Write));
         }
         if deadline is .Some(limit_inst) and Instant.now() >= limit_inst {
-            return .Err(IoError.from_kind(.TimedOut, op: .Write));
+            return .Err(IoError.from_kind(.TimedOut, op=.Write));
         }
         match net_tcp_try_write(raw_handle, buf) {
             .Ok(n) => return .Ok(n),
@@ -2314,7 +2314,7 @@ async fn net_tcp_write_all_deadline(
             deadline,
         ).await?;
         if n == 0_usize {
-            return .Err(IoError.from_kind(.WriteZero, op: .Write));
+            return .Err(IoError.from_kind(.WriteZero, op=.Write));
         }
         written += n;
     }
@@ -2322,7 +2322,7 @@ async fn net_tcp_write_all_deadline(
 }
 
 /| Linux helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
-@cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.linux.PosixSockaddrStorage]();
     var addr_len = @size_of[sys.linux.PosixSockaddrStorage]() as% u32;
@@ -2350,7 +2350,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
 }
 
 /| macOS helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
-@cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.macos.DarwinSockaddrStorage]();
     var addr_len = @size_of[sys.macos.DarwinSockaddrStorage]() as% u32;
@@ -2378,7 +2378,7 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
 }
 
 /| Windows helper querying local (`is_peer == false`) or peer (`is_peer == true`) `SocketAddr`.
-@cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     var storage = @default_init[sys.windows.Win32SockaddrStorage]();
     var addr_len = @size_of[sys.windows.Win32SockaddrStorage]() as% i32;
@@ -2409,13 +2409,13 @@ fn os_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
 }
 
 /| Stub `os_query_sockaddr` returning `.Unsupported` on WASI and freestanding targets.
-@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
+@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits=[net])
 fn os_query_sockaddr(_raw_handle: i64, _is_peer: bool, /): SocketAddr!IoError {
-    return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+    return .Err(IoError.from_kind(.Unsupported, op=.Stat));
 }
 
 /| Queries bound local (`is_peer == false`) or connected peer (`is_peer == true`) `SocketAddr`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
     if is_sim_handle(raw_handle) {
         return .Ok(.V4(SocketAddrV4.new(Ipv4Addr.LOCALHOST, 0_u16)));
@@ -2424,7 +2424,7 @@ fn net_query_sockaddr(raw_handle: i64, is_peer: bool, /): SocketAddr!IoError {
 }
 
 /| Non-blocking 1-byte `MSG_PEEK` liveness probe (`true` when peer closed or reset the socket).
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
     if raw_handle == INVALID_RAW_HANDLE {
         return true;
@@ -2541,7 +2541,7 @@ fn is_raw_tcp_peer_closed(raw_handle: i64, /): bool {
 }
 
 /| Binds and listens on a non-blocking TCP socket across `SimReactor` and host OSes.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_tcp_bind_listen(
     addr: &SocketAddr,
     reuse_addr: bool,
@@ -2595,7 +2595,7 @@ fn net_tcp_bind_listen(
 }
 
 /| Linux TCP socket creation, option setup, `bind`, and `listen`.
-@cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_tcp_bind_listen(
     addr: &SocketAddr,
     reuse_addr: bool,
@@ -2667,7 +2667,7 @@ fn os_tcp_bind_listen(
 }
 
 /| macOS TCP socket creation, option setup, `bind`, and `listen`.
-@cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_tcp_bind_listen(
     addr: &SocketAddr,
     reuse_addr: bool,
@@ -2755,7 +2755,7 @@ fn os_tcp_bind_listen(
 }
 
 /| Windows TCP socket creation, option setup, `bind`, and `listen`.
-@cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_tcp_bind_listen(
     addr: &SocketAddr,
     reuse_addr: bool,
@@ -2826,7 +2826,7 @@ fn os_tcp_bind_listen(
 }
 
 /| Stub `os_tcp_bind_listen` returning `.Unsupported` on WASI and freestanding targets.
-@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
+@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits=[net])
 fn os_tcp_bind_listen(
     _addr: &SocketAddr,
     _reuse_addr: bool,
@@ -2834,11 +2834,11 @@ fn os_tcp_bind_listen(
     _backlog: u32,
     /,
 ): i64!IoError {
-    return .Err(IoError.from_kind(.Unsupported, op: .Open));
+    return .Err(IoError.from_kind(.Unsupported, op=.Open));
 }
 
 /| Attempts a single non-blocking `accept` on `listen_handle`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
     if is_sim_handle(listen_handle) {
         let sim_rc: i64 = submit_reactor_net_op(
@@ -2851,7 +2851,7 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
             0_u32,
         );
         if sim_rc == SIM_UNHANDLED_SENTINEL {
-            return .Err(IoError.from_kind(.Unsupported, op: .Open));
+            return .Err(IoError.from_kind(.Unsupported, op=.Open));
         }
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Open));
@@ -2982,17 +2982,17 @@ fn net_tcp_try_accept(listen_handle: i64, /): (i64, SocketAddr)!IoError {
         if wasi_rc == sys.wasi.WASI_ERRNO_SUCCESS {
             return .Ok((conn_fd as i64, .V4(SocketAddrV4.new(Ipv4Addr.UNSPECIFIED, 0_u16))));
         }
-        return .Err(IoError.from_raw_os(wasi_rc as i32, domain: .WasiErrno, op: .Open));
+        return .Err(IoError.from_raw_os(wasi_rc as i32, domain=.WasiErrno, op=.Open));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Open));
+        return .Err(IoError.from_kind(.Unsupported, op=.Open));
     }
 }
 
 /| Binds a non-blocking UDP datagram socket across `SimReactor` and host OSes.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let sim_sock: i64 = submit_reactor_net_op(
         SIM_OP_NET_SOCKET,
@@ -3027,7 +3027,7 @@ fn net_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
 }
 
 /| Linux UDP datagram socket creation and `bind`.
-@cfg(target.os == "linux") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
@@ -3068,7 +3068,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
 }
 
 /| macOS UDP datagram socket creation and `bind`.
-@cfg(target.os == "macos") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock_fd: i32 = unsafe {
@@ -3128,7 +3128,7 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
 }
 
 /| Windows UDP datagram socket creation and `bind`.
-@cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(emits=[net], clears=[ffi, unsafe_op])
 fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
     let is_v6: bool = addr.ip().is_ipv6();
     let sock: usize = win32_open_nonblocking_socket(
@@ -3166,13 +3166,13 @@ fn os_udp_bind(addr: &SocketAddr, dual_stack: bool, /): i64!IoError {
 }
 
 /| Stub `os_udp_bind` returning `.Unsupported` on WASI and freestanding targets.
-@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits: [net])
+@cfg(target.os == "wasi" or target.os == "freestanding") @std_cap_boundary(emits=[net])
 fn os_udp_bind(_addr: &SocketAddr, _dual_stack: bool, /): i64!IoError {
-    return .Err(IoError.from_kind(.Unsupported, op: .Open));
+    return .Err(IoError.from_kind(.Unsupported, op=.Open));
 }
 
 /| Attempts a single non-blocking UDP `sendto`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usize!IoError {
     if is_sim_handle(raw_handle) {
         let clamped_len = buf.len() as| u32;
@@ -3188,7 +3188,7 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
             0_u32,
         );
         if sim_rc == SIM_UNHANDLED_SENTINEL {
-            return .Err(IoError.from_kind(.Unsupported, op: .Write));
+            return .Err(IoError.from_kind(.Unsupported, op=.Write));
         }
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Write));
@@ -3262,17 +3262,17 @@ fn net_udp_try_send_to(raw_handle: i64, buf: &[u8], target: &SocketAddr, /): usi
 
     @cfg(target.os == "wasi")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Write));
+        return .Err(IoError.from_kind(.Unsupported, op=.Write));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Write));
+        return .Err(IoError.from_kind(.Unsupported, op=.Write));
     }
 }
 
 /| Attempts a single non-blocking UDP `recvfrom`.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr)!IoError {
     if is_sim_handle(raw_handle) {
         let clamped_len = buf.len() as| u32;
@@ -3286,7 +3286,7 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
             0_u32,
         );
         if sim_rc == SIM_UNHANDLED_SENTINEL {
-            return .Err(IoError.from_kind(.Unsupported, op: .Read));
+            return .Err(IoError.from_kind(.Unsupported, op=.Read));
         }
         if sim_rc < 0_i64 {
             return .Err(map_sim_rc_error(sim_rc, .Read));
@@ -3363,12 +3363,12 @@ fn net_udp_try_recv_from(raw_handle: i64, buf: &mut [u8], /): (usize, SocketAddr
 
     @cfg(target.os == "wasi")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Read));
+        return .Err(IoError.from_kind(.Unsupported, op=.Read));
     }
 
     @cfg(target.os == "freestanding")
     {
-        return .Err(IoError.from_kind(.Unsupported, op: .Read));
+        return .Err(IoError.from_kind(.Unsupported, op=.Read));
     }
 }
 
@@ -3405,9 +3405,9 @@ fn normalize_lookup_host(host: str, /): str {
 }
 
 /| Reads a bounded configuration `Path` (`<= 64 KiB`, e.g., `/etc/hosts` or `/etc/resolv.conf`) under `net` cap.
-@std_cap_boundary(emits: [net], clears: [fs, ffi, unsafe_op, blocking_sync])
+@std_cap_boundary(emits=[net], clears=[fs, ffi, unsafe_op, blocking_sync])
 fn read_net_config_path(file_path: Path, /): Vec[u8]? {
-    if file_path.read_bytes(max_bytes: 65_536_usize) is .Ok(content) {
+    if file_path.read_bytes(max_bytes=65_536_usize) is .Ok(content) {
         return .Some(own content);
     }
     return .None;
@@ -3419,7 +3419,7 @@ fn read_net_config_bytes(file_path: str, /): Vec[u8]? {
 }
 
 /| Queries `SystemRoot` on Windows (`C:\Windows` fallback) and reads `…\System32\drivers\etc\hosts`.
-@cfg(target.os == "windows") @std_cap_boundary(emits: [net], clears: [env, fs, ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(emits=[net], clears=[env, fs, ffi, unsafe_op])
 fn load_platform_hosts_bytes(): Vec[u8]? {
     if env.get_var_os("SystemRoot") is .Some(var sys_root_pb) {
         sys_root_pb.push("System32\\drivers\\etc\\hosts");
@@ -3600,7 +3600,7 @@ fn encode_dns_query(
     /,
 ): usize!IoError {
     if host_bytes.is_empty() or host_bytes.len() > MAX_DNS_NAME_LEN {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Resolve));
     }
     var pkt_local: [u8; 512] = [0; 512];
     pkt_local[0] = (tx_id >> 8_u16) as% u8;
@@ -3616,10 +3616,10 @@ fn encode_dns_query(
         if is_dot {
             let label_len: usize = i -% label_start;
             if label_len == 0_usize or label_len > 63_usize {
-                return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
+                return .Err(IoError.from_kind(.InvalidInput, op=.Resolve));
             }
             if pos +% 1_usize +% label_len +% 5_usize > 512_usize {
-                return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
+                return .Err(IoError.from_kind(.InvalidInput, op=.Resolve));
             }
             _ = pkt_local.set(pos, label_len as% u8);
             pos += 1;
@@ -3627,7 +3627,7 @@ fn encode_dns_query(
             while k < label_len {
                 let ch: u8 = byte_at(host_bytes, label_start +% k);
                 if ch <= 0x20_u8 or ch >= 0x7F_u8 {
-                    return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
+                    return .Err(IoError.from_kind(.InvalidInput, op=.Resolve));
                 }
                 _ = pkt_local.set(pos, ch);
                 pos += 1;
@@ -3674,7 +3674,7 @@ fn decode_dns_wire_name(
     /,
 ): (usize, usize)!IoError {
     if start_offset >= packet.len() {
-        return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
     }
     var cur_pos: usize = start_offset;
     var next_after_name: usize = 0;
@@ -3685,7 +3685,7 @@ fn decode_dns_wire_name(
 
     loop {
         if cur_pos >= packet.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
         let len_or_ptr: u8 = byte_at(packet, cur_pos);
         if len_or_ptr == 0_u8 {
@@ -3698,17 +3698,17 @@ fn decode_dns_wire_name(
         let top_bits: u8 = len_or_ptr & 0xC0_u8;
         if top_bits == 0xC0_u8 {
             if cur_pos +% 1_usize >= packet.len() {
-                return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+                return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
             }
             ptr_hops += 1;
             if ptr_hops > MAX_DNS_PTR_HOPS {
-                return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+                return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
             }
             let ptr_target: usize = (((len_or_ptr & 0x3F_u8) as usize) << 8_usize)
                 | (byte_at(packet, cur_pos +% 1_usize) as usize);
             // `H-06` strict monotonic ceiling; reject forward, self, and cyclic pointers:
             if ptr_target >= jump_ceiling or ptr_target < 12_usize {
-                return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+                return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
             }
             if not has_jumped {
                 next_after_name = cur_pos +% 2_usize;
@@ -3721,18 +3721,18 @@ fn decode_dns_wire_name(
 
         if top_bits != 0_u8 {
             // Extended/reserved label types (`0x40`, `0x80`) are invalid in RFC 1035:
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
 
         let label_len = len_or_ptr as usize;
         cur_pos += 1;
         if cur_pos +% label_len > packet.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
         let sep_extra: usize = if out_len > 0_usize => 1_usize else 0_usize;
         if out_len +% sep_extra +% label_len > MAX_DNS_NAME_LEN
             or out_len +% sep_extra +% label_len > out_name.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
         if out_len > 0_usize {
             _ = out_name.set(out_len, b'.');
@@ -3758,16 +3758,16 @@ fn parse_dns_response_packet(
     /,
 ): bool!IoError {
     if packet.len() < 12_usize {
-        return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
     }
     let rx_tx_id: u16 = ((packet[0] as u16) << 8_u16) | (packet[1] as u16);
     if rx_tx_id != expected_tx_id {
-        return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
     }
     let flags_hi: u8 = packet[2];
     let flags_lo: u8 = packet[3];
     if (flags_hi & 0x80_u8) == 0_u8 {
-        return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
     }
     if (flags_hi & 0x02_u8) != 0_u8 {
         // `TC == 1` truncated UDP DNS message → caller retries over TCP DNS:
@@ -3779,7 +3779,7 @@ fn parse_dns_response_packet(
         return .Ok(false);
     }
     if rcode != 0_u8 {
-        return .Err(IoError.from_kind(.NotFound, op: .Resolve));
+        return .Err(IoError.from_kind(.NotFound, op=.Resolve));
     }
 
     let qd_count: usize = (((packet[4] as usize) << 8_usize) | (packet[5] as usize));
@@ -3791,7 +3791,7 @@ fn parse_dns_response_packet(
     while q_idx < qd_count {
         let (after_qname, _) = decode_dns_wire_name(packet, pos, &mut scratch_name)?;
         if after_qname +% 4_usize > packet.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
         pos = after_qname +% 4_usize;
         q_idx += 1;
@@ -3812,7 +3812,7 @@ fn parse_dns_response_packet(
     while a_idx < bounded_an and pos < packet.len() {
         let (after_rr_name, rr_name_len) = decode_dns_wire_name(packet, pos, &mut scratch_name)?;
         if after_rr_name +% 10_usize > packet.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
         let rr_type: u16 = ((byte_at(packet, after_rr_name) as u16) << 8_u16)
             | (byte_at(packet, after_rr_name +% 1_usize) as u16);
@@ -3822,7 +3822,7 @@ fn parse_dns_response_packet(
             | (byte_at(packet, after_rr_name +% 9_usize) as usize);
         let rdata_off: usize = after_rr_name +% 10_usize;
         if rdata_off +% rd_len > packet.len() {
-            return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+            return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
         }
 
         let matches_target: bool = subslice_bytes(&scratch_name, 0_usize, rr_name_len)
@@ -3881,12 +3881,12 @@ async fn query_dns_over_tcp(
 ): unit!IoError {
     let rem_dur: Duration = deadline.duration_since(Instant.now());
     if rem_dur.is_zero() {
-        return .Err(IoError.from_kind(.TimedOut, op: .Resolve));
+        return .Err(IoError.from_kind(.TimedOut, op=.Resolve));
     }
     let TcpStream { raw_handle: tcp_fd } = TcpStream.connect(
         nameserver,
-        timeout: rem_dur,
-        nodelay: true,
+        timeout=rem_dur,
+        nodelay=true,
     ).await?;
     defer net_close_raw_handle(tcp_fd);
 
@@ -3899,7 +3899,7 @@ async fn query_dns_over_tcp(
     net_tcp_read_exact_deadline(tcp_fd, &mut rx_len_hdr, .Some(deadline)).await?;
     let resp_len: usize = (((rx_len_hdr[0] as usize) << 8_usize) | (rx_len_hdr[1] as usize));
     if resp_len < 12_usize or resp_len > 16_384_usize {
-        return .Err(IoError.from_kind(.InvalidData, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidData, op=.Resolve));
     }
     var resp_buf = Vec[u8].with_capacity(resp_len);
     vec_resize_u8(&mut resp_buf, resp_len);
@@ -3919,7 +3919,7 @@ async fn query_dns_single(
     /,
 ): unit!IoError {
     var rnd_tx: [u8; 2] = [0; 2];
-    csprng.fill(&mut rnd_tx) catch return .Err(IoError.from_kind(.Other, op: .Resolve));
+    csprng.fill(&mut rnd_tx) catch return .Err(IoError.from_kind(.Other, op=.Resolve));
     let tx_id: u16 = ((rnd_tx[0] as u16) << 8_u16) | (rnd_tx[1] as u16);
 
     var pkt_buf = Vec[u8].with_capacity(1_500_usize);
@@ -3948,10 +3948,10 @@ async fn query_dns_single(
     var spin_step: u32 = 0;
     loop {
         if context.cancel_token.is_canceled() {
-            return .Err(IoError.from_kind(.Canceled, op: .Resolve));
+            return .Err(IoError.from_kind(.Canceled, op=.Resolve));
         }
         if Instant.now() >= deadline {
-            return .Err(IoError.from_kind(.TimedOut, op: .Resolve));
+            return .Err(IoError.from_kind(.TimedOut, op=.Resolve));
         }
         match net_udp_try_recv_from(active_udp_fd, pkt_buf.as_mut_slice()) {
             .Ok((rx_len, src_peer)) => {
@@ -5285,7 +5285,7 @@ fn extract_apple_keychain_certs(kych_bytes: &[u8], bundle: &mut CertBundle, /): 
 
 /| Loads PEM certificates from `pem_path` (`Path`) into `bundle` when present (`0` on missing file).
 fn try_load_pem_path_into(pem_path: Path, bundle: &mut CertBundle, /): u32 {
-    if pem_path.read_bytes(max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
+    if pem_path.read_bytes(max_bytes=MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(raw_pem) {
         return bundle.add_pem_bytes(raw_pem.as_slice()) catch 0_u32;
     }
     return 0_u32;
@@ -6038,7 +6038,7 @@ impl AutoDrop for TlsHandshakeScratch {
 }
 
 /| Borrows the single heap-boxed `TlsHandshakeScratch` element in `hs_box` immutably.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic @no_block
 fn tls_hs_slot_ref(hs_box: &Vec[TlsHandshakeScratch], /): &TlsHandshakeScratch {
     let slice_ref: &[TlsHandshakeScratch] = hs_box.as_slice();
     if slice_ref.len() > 0_usize {
@@ -6048,7 +6048,7 @@ fn tls_hs_slot_ref(hs_box: &Vec[TlsHandshakeScratch], /): &TlsHandshakeScratch {
 }
 
 /| Borrows the single heap-boxed `TlsHandshakeScratch` element in `hs_box` mutably.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic @no_block
 fn tls_hs_slot_mut(hs_box: &mut Vec[TlsHandshakeScratch], /): &mut TlsHandshakeScratch {
     let slice_mut: &mut [TlsHandshakeScratch] = hs_box.as_mut_slice();
     if slice_mut.len() > 0_usize {
@@ -6134,21 +6134,21 @@ fn tls_hs_init_client_hello1(
             x25519_pub,
             cli_random,
             compat_sid,
-            hs_secret: [0; 32],
-            c_hs_traffic: [0; 32],
-            s_hs_traffic: [0; 32],
-            s_hs_key: [0; 32],
-            c_hs_key: [0; 32],
-            cert_verify_hash: [0; 32],
-            p256_pub_buf: [0; 65],
-            s_hs_iv: [0; 12],
-            c_hs_iv: [0; 12],
-            rec_hdr: [0; 5],
+            hs_secret: [0_u8; _],
+            c_hs_traffic: [0_u8; _],
+            s_hs_traffic: [0_u8; _],
+            s_hs_key: [0_u8; _],
+            c_hs_key: [0_u8; _],
+            cert_verify_hash: [0_u8; _],
+            p256_pub_buf: [0_u8; _],
+            s_hs_iv: [0_u8; _],
+            c_hs_iv: [0_u8; _],
+            rec_hdr: [0_u8; _],
             sh_parsed: ParsedServerHello {
                 is_hrr: false,
                 cipher_id: 0,
                 group_id: 0,
-                peer_key: [0; 65],
+                peer_key: [0_u8; _],
                 peer_key_len: 0,
                 cookie: Vec[u8].new(),
             },
@@ -6616,7 +6616,7 @@ impl Ipv6Addr {
     pub const LOCALHOST: Ipv6Addr = Ipv6Addr { segments: [0, 0, 0, 0, 0, 0, 0, 1] };
 
     /| IPv6 unspecified / wildcard bind address (`::`).
-    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0; 8] };
+    pub const UNSPECIFIED: Ipv6Addr = Ipv6Addr { segments: [0_u16; _] };
 
     /| Parses RFC 4291 / RFC 5952 IPv6 text (supporting `::` zero-compression and trailing IPv4).
     @no_alloc @no_panic @no_block
@@ -7076,20 +7076,19 @@ impl ResolvedAddrs {
 }
 
 /| Resolves `host` and `port` asynchronously via `context.reactor`, literals, `hosts`, and UDP/TCP DNS.
-@std_cap_boundary(emits: [net], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[net], clears=[ffi, unsafe_op, indirect_opaque])
 pub async fn resolve_host(
     host: str,
     port: u16,
-    /,
-    *,
+    /, *,
     timeout: Duration = Duration.from_millis(3_000),
 ): ResolvedAddrs!IoError {
     if context.cancel_token.is_canceled() {
-        return .Err(IoError.from_kind(.Canceled, op: .Resolve));
+        return .Err(IoError.from_kind(.Canceled, op=.Resolve));
     }
     let clean_host: str = normalize_lookup_host(host);
     if clean_host.is_empty() {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Resolve));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Resolve));
     }
 
     var out = ResolvedAddrs {
@@ -7177,12 +7176,12 @@ pub async fn resolve_host(
     let deadline: Instant = Instant.now().saturating_add(timeout);
     var servers: [SocketAddr; 4] = [FALLBACK_DNS_PRIMARY; 4];
     let server_cnt: usize = load_nameservers(&mut servers);
-    var last_err = IoError.from_kind(.NotFound, op: .Resolve);
+    var last_err = IoError.from_kind(.NotFound, op=.Resolve);
     var s_idx: usize = 0;
 
     while s_idx < server_cnt and s_idx < 4_usize {
         if Instant.now() >= deadline {
-            return .Err(IoError.from_kind(.TimedOut, op: .Resolve));
+            return .Err(IoError.from_kind(.TimedOut, op=.Resolve));
         }
         let ns_addr: SocketAddr = servers[s_idx];
         if query_dns_single(ns_addr, host_raw, DNS_QTYPE_AAAA, port, deadline, &mut out).await is .Err(
@@ -7207,13 +7206,12 @@ impl TcpStream {
     /| Connects non-blockingly to `addr` within `timeout`, configuring `TCP_NODELAY`.
     pub async fn connect(
         addr: SocketAddr,
-        /,
-        *,
+        /, *,
         timeout: Duration = Duration.from_millis(5_000),
         nodelay: bool = true,
     ): Self!IoError {
         if context.cancel_token.is_canceled() {
-            return .Err(IoError.from_kind(.Canceled, op: .Open));
+            return .Err(IoError.from_kind(.Canceled, op=.Open));
         }
         let deadline: Instant = Instant.now().saturating_add(timeout);
         let (raw_fd, state) = net_tcp_connect_start(&addr)?;
@@ -7227,10 +7225,10 @@ impl TcpStream {
             var spin_step: u32 = 0;
             loop {
                 if context.cancel_token.is_canceled() {
-                    return .Err(IoError.from_kind(.Canceled, op: .Open));
+                    return .Err(IoError.from_kind(.Canceled, op=.Open));
                 }
                 if Instant.now() >= deadline {
-                    return .Err(IoError.from_kind(.TimedOut, op: .Open));
+                    return .Err(IoError.from_kind(.TimedOut, op=.Open));
                 }
                 if net_tcp_poll_connect_ready(raw_fd)? {
                     break;
@@ -7254,22 +7252,21 @@ impl TcpStream {
     pub async fn connect_host(
         host: str,
         port: u16,
-        /,
-        *,
+        /, *,
         timeout: Duration = Duration.from_millis(5_000),
         nodelay: bool = true,
     ): Self!IoError {
         let overall_deadline: Instant = Instant.now().saturating_add(timeout);
-        let resolved: ResolvedAddrs = resolve_host(host, port, timeout: timeout).await?;
+        let resolved: ResolvedAddrs = resolve_host(host, port, timeout=).await?;
         if resolved.count == 0_u8 {
-            return .Err(IoError.from_kind(.NotFound, op: .Open));
+            return .Err(IoError.from_kind(.NotFound, op=.Open));
         }
 
         var ordered: [SocketAddr; 16] = [.V4(SocketAddrV4.new(Ipv4Addr.UNSPECIFIED, 0_u16)); 16];
         let total_cands: usize = interleave_happy_eyeballs(&resolved, &mut ordered);
         if total_cands == 1_usize {
             let rem_single: Duration = overall_deadline.duration_since(Instant.now());
-            return Self.connect(ordered[0], timeout: rem_single, nodelay: nodelay).await;
+            return Self.connect(ordered[0], timeout=rem_single, nodelay=).await;
         }
 
         let stagger_dur = Duration.from_millis(HAPPY_EYEBALLS_STAGGER_MS);
@@ -7286,15 +7283,15 @@ impl TcpStream {
         var active_cnt: usize = 0;
         var next_idx: usize = 0;
         var last_launch = Instant.now();
-        var last_err = IoError.from_kind(.NotFound, op: .Open);
+        var last_err = IoError.from_kind(.NotFound, op=.Open);
         var spin_step: u32 = 0;
 
         loop {
             if context.cancel_token.is_canceled() {
-                return .Err(IoError.from_kind(.Canceled, op: .Open));
+                return .Err(IoError.from_kind(.Canceled, op=.Open));
             }
             if Instant.now() >= overall_deadline {
-                return .Err(IoError.from_kind(.TimedOut, op: .Open));
+                return .Err(IoError.from_kind(.TimedOut, op=.Open));
             }
 
             // Start initial attempt, immediate failover when `active_cnt == 0`, or staggered `250 ms` race:
@@ -7423,8 +7420,7 @@ impl TcpListener {
     /| Binds and listens on `addr` (`reuse_addr = true`, `dual_stack = false`, `backlog = 128` defaults).
     pub fn bind(
         addr: SocketAddr,
-        /,
-        *,
+        /, *,
         reuse_addr: bool = true,
         dual_stack: bool = false,
         backlog: u32 = 128,
@@ -7438,7 +7434,7 @@ impl TcpListener {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
-                return .Err(IoError.from_kind(.Canceled, op: .Open));
+                return .Err(IoError.from_kind(.Canceled, op=.Open));
             }
             match net_tcp_try_accept(self.raw_handle) {
                 .Ok((conn_fd, peer_sa)) => {
@@ -7495,7 +7491,7 @@ impl UdpSocket {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
-                return .Err(IoError.from_kind(.Canceled, op: .Write));
+                return .Err(IoError.from_kind(.Canceled, op=.Write));
             }
             match net_udp_try_send_to(self.raw_handle, buf, &target) {
                 .Ok(n) => return .Ok(n),
@@ -7523,7 +7519,7 @@ impl UdpSocket {
         var spin_step: u32 = 0;
         loop {
             if context.cancel_token.is_canceled() {
-                return .Err(IoError.from_kind(.Canceled, op: .Read));
+                return .Err(IoError.from_kind(.Canceled, op=.Read));
             }
             match net_udp_try_recv_from(self.raw_handle, buf) {
                 .Ok(res) => return .Ok(res),
@@ -7613,7 +7609,7 @@ impl CertBundle {
     }
 
     /| Loads native OS root CA certificates (`PEM` on Linux, `kych`+`PEM` on macOS, `ROOT` on Windows).
-    @std_cap_boundary(emits: [fs], clears: [env, ffi, unsafe_op, blocking_sync])
+    @std_cap_boundary(emits=[fs], clears=[env, ffi, unsafe_op, blocking_sync])
     pub fn load_system(): Self!IoError {
         @cfg(target.os == "linux")
         {
@@ -7624,7 +7620,7 @@ impl CertBundle {
                     return .Ok(own bundle);
                 }
             }
-            let linux_paths: [str; 5] = [
+            let linux_paths: [str; _] = [
                 "/etc/ssl/certs/ca-certificates.crt",
                 "/etc/pki/tls/certs/ca-bundle.crt",
                 "/etc/ssl/ca-bundle.pem",
@@ -7638,7 +7634,7 @@ impl CertBundle {
                 }
                 p_idx += 1;
             }
-            return .Err(IoError.from_kind(.NotFound, op: .Open));
+            return .Err(IoError.from_kind(.NotFound, op=.Open));
         }
 
         @cfg(target.os == "macos")
@@ -7648,12 +7644,12 @@ impl CertBundle {
                 _ = try_load_pem_path_into(override_pb.as_path(), &mut bundle);
             }
             if Path("/System/Library/Keychains/SystemRootCertificates.keychain")
-                .read_bytes(max_bytes: MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(kych_data) {
+                .read_bytes(max_bytes=MAX_CERT_BUNDLE_FILE_BYTES) is .Ok(kych_data) {
                 _ = extract_apple_keychain_certs(kych_data.as_slice(), &mut bundle);
             }
             _ = try_load_pem_file_into("/etc/ssl/cert.pem", &mut bundle);
             if bundle.is_empty() {
-                return .Err(IoError.from_kind(.NotFound, op: .Open));
+                return .Err(IoError.from_kind(.NotFound, op=.Open));
             }
             return .Ok(own bundle);
         }
@@ -7670,7 +7666,7 @@ impl CertBundle {
                     sys.windows.win32_get_last_error()
                 };
                 return .Err(
-                    IoError.from_raw_os(@bit_cast[i32](err_dw), domain: .Win32Error, op: .Open),
+                    IoError.from_raw_os(@bit_cast[i32](err_dw), domain=.Win32Error, op=.Open),
                 );
             }
             var cur_ctx: *sys.windows.Win32CertContext = .null;
@@ -7699,19 +7695,19 @@ impl CertBundle {
                 _ = sys.windows.win32_cert_close_store(store_handle, 0_u32);
             }
             if bundle.is_empty() {
-                return .Err(IoError.from_kind(.NotFound, op: .Open));
+                return .Err(IoError.from_kind(.NotFound, op=.Open));
             }
             return .Ok(own bundle);
         }
 
         @cfg(target.os == "wasi")
         {
-            return .Err(IoError.from_kind(.Unsupported, op: .Open));
+            return .Err(IoError.from_kind(.Unsupported, op=.Open));
         }
 
         @cfg(target.os == "freestanding")
         {
-            return .Err(IoError.from_kind(.Unsupported, op: .Open));
+            return .Err(IoError.from_kind(.Unsupported, op=.Open));
         }
     }
 
@@ -8097,8 +8093,7 @@ impl TlsClientStream {
         tcp: own TcpStream,
         server_name: str,
         roots: &CertBundle,
-        /,
-        *,
+        /, *,
         config: TlsClientConfig = TlsClientConfig { .. },
     ): Self!TlsError {
         // Static `E0317` frame budget assertion (`sizeof(TlsClientStream) <= 192 B`):
@@ -8213,7 +8208,7 @@ impl TlsClientStream {
                 cipher_id,
                 cleartext_pos: 0,
                 cleartext_len: 0,
-                pending_nst_hdr: [0; 3],
+                pending_nst_hdr: [0_u8; _],
                 pending_nst_hdr_len: 0,
                 new_ticket_count: 0,
                 eof_received: false,

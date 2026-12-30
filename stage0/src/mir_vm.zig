@@ -19497,6 +19497,9 @@ fn remapPatternLocalsForWrapper(
             try remapPatternLocalsForWrapper(allocator, store, op.lhs_pat, remap);
             try remapPatternLocalsForWrapper(allocator, store, op.rhs_pat, remap);
         },
+        .repeat_pat => |rep| {
+            try remapPatternLocalsForWrapper(allocator, store, rep.sub_pat, remap);
+        },
         .wildcard, .lit_bool, .lit_int_range, .lit_float, .lit_str => {},
     }
 }
@@ -20364,7 +20367,7 @@ test "test_mir_vm_rodata_promotion_uninit_leaf_e0505_padding_subslice_and_cycle_
 test "test_mir_vm_narrow_wire_zero_pad_drops_subscript_defer_and_e0326" {
     const allocator = std.testing.allocator;
     const source =
-        \\@repr(C, zero_pad: true)
+        \\@repr(C, zero_pad=true)
         \\pub struct WirePacket {
         \\    pub tag: u8,
         \\    pub payload: u32,
@@ -20872,7 +20875,7 @@ test "test_mir_vm_zero_env_own_closure_uaf_cmpxchg_and_float_fmt" {
 test "test_dr24_mir_vm_packed_cap_align_plain_braces_and_inline_if" {
     const allocator = std.testing.allocator;
     const source =
-        \\@repr(C, packed: 2, align: 8, zero_pad: true)
+        \\@repr(C, packed=2, align=8, zero_pad=true)
         \\pub struct PackedHeader {
         \\    pub tag: u8,
         \\    pub word: u32,

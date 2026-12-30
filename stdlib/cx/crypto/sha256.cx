@@ -36,7 +36,7 @@ pub const OUT_LEN: usize = 32;
 pub const BLOCK_LEN: usize = 64;
 
 /| FIPS 180-4 SHA-256 initial hash words (`H^(0)`).
-const H256_INIT: [u32; 8] = [
+const H256_INIT: [u32; _] = [
     0x6A09_E667_u32,
     0xBB67_AE85_u32,
     0x3C6E_F372_u32,
@@ -48,7 +48,7 @@ const H256_INIT: [u32; 8] = [
 ];
 
 /| FIPS 180-4 SHA-256 64-round cubic-root constants (`256 B` `.rodata`).
-const ROUND_K256: [u32; 64] = [
+const ROUND_K256: [u32; _] = [
     0x428A_2F98_u32, 0x7137_4491_u32, 0xB5C0_FBCF_u32, 0xE9B5_DBA5_u32, 0x3956_C25B_u32,
     0x59F1_11F1_u32, 0x923F_82A4_u32, 0xAB1C_5ED5_u32, 0xD807_AA98_u32, 0x1283_5B01_u32,
     0x2431_85BE_u32, 0x550C_7DC3_u32, 0x72BE_5D74_u32, 0x80DE_B1FE_u32, 0x9BDC_06A7_u32,
@@ -88,7 +88,7 @@ fn sigma1_v4(vec_x: Simd[u32, 4], /): Simd[u32, 4] {
 
 /| Compresses one 64-byte big-endian block into `state` using `Simd[u32, 4]` schedule expansion.
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64], /) {
-    var sched: [u32; 64] = [0; 64];
+    var sched: [u32; 64] = [0_u32; _];
     var i: usize = 0;
     while i < 16 {
         let b0: usize = i *% 4;
@@ -198,10 +198,10 @@ impl Hasher {
     pub fn new(): Self {
         return Self {
             state: H256_INIT,
-            buf: [0; 64],
+            buf: [0_u8; _],
             total_bytes: 0,
             buf_len: 0,
-            _pad: [0; 7],
+            _pad: [0_u8; _],
         };
     }
 

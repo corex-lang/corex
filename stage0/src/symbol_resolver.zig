@@ -1865,6 +1865,11 @@ pub inline fn packTraitImplKey(target_ty: TypeId, trait_sym_idx: SymbolIndex) u6
     return (@as(u64, target_ty.toU32()) << 32) | @as(u64, trait_sym_idx.asInt());
 }
 
+/// Packs `(target_ty, trait_name_id)` into a collision-free 64-bit key for `SymbolTable.std_trait_name_impl_pairs`.
+pub inline fn packTraitNameImplKey(target_ty: TypeId, trait_name_id: SymbolId) u64 {
+    return (@as(u64, target_ty.toU32()) << 32) | @as(u64, trait_name_id.asInt());
+}
+
 /// Returns the UTF-8 source slice of `token_id`, or `""` for synthesized/out-of-bounds tokens.
 pub inline fn extractTokenSlice(
     source: []const u8,
@@ -4192,6 +4197,7 @@ pub const ScopeArena = struct {
     /// Updates `pkg_id` on `scope_id` and any scopes already allocated in the same `file_id`.
     pub fn setScopePackageId(self: *ScopeArena, scope_id: ScopeId, pkg_id: PackageId) void {
         if (scope_id.isNone() or scope_id.asInt() >= self.scopes.len) return;
+        if (self.scopes.items(.pkg_id)[scope_id.asInt()] == pkg_id) return;
         const target_file = self.scopes.items(.file_id)[scope_id.asInt()];
         self.scopes.items(.pkg_id)[scope_id.asInt()] = pkg_id;
         if (!target_file.isNone()) {
@@ -4547,6 +4553,10 @@ pub const SymbolTable = struct {
     from_error_fn_syms: std.AutoHashMapUnmanaged(u64, SymbolIndex) = .empty,
     /// Registered `(target_ty, trait_sym_idx)` pairs from `impl Trait for Type` and `@derive(Trait)`.
     trait_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// $O(1)$ index of `(target_ty, trait_name_sym_id)` pairs for built-in / `.std_core` trait `impl`s.
+    std_trait_name_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    /// $O(1)$ set of `target_ty.toU32()` keys with an explicit `Drop` or `AutoDrop` trait `impl`.
+    drop_trait_impl_types: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Registered `(target_ty, instantiated_trait_ty)` pairs for concrete generic trait implementations (`Handler[u8]`).
     trait_type_impl_pairs: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Registered `(base_target_ty, trait_sym_idx)` pairs for parameterized generic trait implementations.
@@ -4700,6 +4710,8 @@ pub const SymbolTable = struct {
         self.from_error_fn_defs.deinit(self.allocator);
         self.from_error_fn_syms.deinit(self.allocator);
         self.trait_impl_pairs.deinit(self.allocator);
+        self.std_trait_name_impl_pairs.deinit(self.allocator);
+        self.drop_trait_impl_types.deinit(self.allocator);
         self.trait_type_impl_pairs.deinit(self.allocator);
         self.generic_trait_blanket_pairs.deinit(self.allocator);
         self.impl_method_trait.deinit(self.allocator);
@@ -4784,6 +4796,8 @@ pub const SymbolTable = struct {
         self.from_error_fn_defs.clearRetainingCapacity();
         self.from_error_fn_syms.clearRetainingCapacity();
         self.trait_impl_pairs.clearRetainingCapacity();
+        self.std_trait_name_impl_pairs.clearRetainingCapacity();
+        self.drop_trait_impl_types.clearRetainingCapacity();
         self.trait_type_impl_pairs.clearRetainingCapacity();
         self.generic_trait_blanket_pairs.clearRetainingCapacity();
         self.impl_method_trait.clearRetainingCapacity();
@@ -6798,6 +6812,46 @@ pub const SymbolTable = struct {
         try self.purgeFileMembersFromInherentScope(self.u8_slice_inherent_scope, target_fid);
     }
 
+    /// Registers `(target_ty, trait_sym_idx)` in `trait_impl_pairs` and updates $O(1)$ name/drop secondary indices.
+    pub fn registerTraitImplPair(
+        self: *SymbolTable,
+        target_ty: TypeId,
+        trait_sym_idx: SymbolIndex,
+    ) !void {
+        try self.trait_impl_pairs.put(self.allocator, packTraitImplKey(target_ty, trait_sym_idx), {});
+        if (trait_sym_idx.isNone() or trait_sym_idx.asInt() >= self.symbols.items.len) return;
+        const trait_sym = self.getSymbol(trait_sym_idx).*;
+        if (std.mem.eql(u8, trait_sym.name_text, "Drop") or
+            std.mem.eql(u8, trait_sym.name_text, "AutoDrop"))
+        {
+            try self.drop_trait_impl_types.put(self.allocator, target_ty.toU32(), {});
+        }
+        const is_std_or_builtin = trait_sym.flags.is_builtin or
+            trait_sym.decl_span.file_id.isNone() or
+            self.getFilePackageId(trait_sym.decl_span.file_id) == .std_core;
+        if (is_std_or_builtin and !trait_sym.name.isNone()) {
+            try self.std_trait_name_impl_pairs.put(
+                self.allocator,
+                packTraitNameImplKey(target_ty, trait_sym.name),
+                {},
+            );
+        }
+    }
+
+    /// Removes `(target_ty, trait_sym_idx)` from `trait_impl_pairs` and `std_trait_name_impl_pairs` (e.g., `@secret` eviction).
+    pub fn removeTraitImplPair(
+        self: *SymbolTable,
+        target_ty: TypeId,
+        trait_sym_idx: SymbolIndex,
+    ) void {
+        _ = self.trait_impl_pairs.remove(packTraitImplKey(target_ty, trait_sym_idx));
+        if (trait_sym_idx.isNone() or trait_sym_idx.asInt() >= self.symbols.items.len) return;
+        const trait_sym = self.getSymbol(trait_sym_idx).*;
+        if (!trait_sym.name.isNone()) {
+            _ = self.std_trait_name_impl_pairs.remove(packTraitNameImplKey(target_ty, trait_sym.name));
+        }
+    }
+
     /// Returns the total number of symbols in `self.symbols`.
     pub inline fn countSymbols(self: *const SymbolTable) u32 {
         return @intCast(self.symbols.items.len);
@@ -8800,7 +8854,7 @@ fn extractStdCapBoundaryMasks(
                     .code = .e0327_forbidden_sandbox_bypass_attribute,
                     .severity = .err,
                     .primary_span = bad_span,
-                    .message = "invalid argument in `@std_cap_boundary`; expected `clears: […]` or `emits: […]`",
+                    .message = "invalid argument in `@std_cap_boundary`; expected `clears=[…]` or `emits=[…]`",
                     .labels = &labels,
                 });
                 has_emitted_err = true;
@@ -8889,7 +8943,7 @@ fn extractStdCapBoundaryMasks(
                 .code = .e0327_forbidden_sandbox_bypass_attribute,
                 .severity = .err,
                 .primary_span = attr_span,
-                .message = "`@std_cap_boundary` requires at least one capability tag in `clears: […]` or `emits: […]`",
+                .message = "`@std_cap_boundary` requires at least one capability tag in `clears=[…]` or `emits=[…]`",
                 .labels = &labels,
             });
         }
@@ -8959,7 +9013,7 @@ fn emitInvalidReprOrInlineDiagnostic(
     });
 }
 
-/// Extracts `@repr([C | transparent,] [packed: bool | K,] [align: N | .CacheLine,] [zero_pad: bool])` metadata (`ADR-24C`).
+/// Extracts `@repr([C | transparent,] [packed=bool | K,] [align=N | .CacheLine,] [zero_pad=bool])` metadata (`ADR-24C`).
 fn extractReprAttr(
     source: []const u8,
     file_id: FileId,
@@ -9089,7 +9143,7 @@ fn extractReprAttr(
                                 sink,
                                 interner,
                                 Span.init(file_id, dot_sp.start_byte, id_sp.end_byte),
-                                "invalid cache-line alignment selector; write `align: .CacheLine`",
+                                "invalid cache-line alignment selector; write `align=.CacheLine`",
                                 "expected `.CacheLine` here",
                                 "replace with `.CacheLine`",
                                 ".CacheLine",
@@ -9107,7 +9161,7 @@ fn extractReprAttr(
                             sink,
                             interner,
                             token_buffer.getTokenSpan(file_id, arg_leaf.token),
-                            "invalid cache-line alignment selector; write `align: .CacheLine`",
+                            "invalid cache-line alignment selector; write `align=.CacheLine`",
                             "expected `.CacheLine` here",
                             "replace with `.CacheLine`",
                             ".CacheLine",
@@ -9141,7 +9195,7 @@ fn extractReprAttr(
     }
 }
 
-/// Extracts `@link(name: "…", section: "…")` metadata inside `[arg_start .. attr_end)` and enforces `E0327` (`ADR-24C`).
+/// Extracts `@link(name="…", section="…")` metadata inside `[arg_start .. attr_end)` and enforces `E0327` (`ADR-24C`).
 fn extractLinkAttr(
     source: []const u8,
     file_id: FileId,
@@ -9232,7 +9286,7 @@ fn extractLinkAttr(
                             if (!hasDiagnosticAtSpan(sink, .e0327_forbidden_sandbox_bypass_attribute, sec_span)) {
                                 const msg = try std.fmt.allocPrint(
                                     sink.arena.asAllocator(),
-                                    "forbidden executable/constructor section `{s}` in `@link(section: …)`",
+                                    "forbidden executable/constructor section `{s}` in `@link(section=…)`",
                                     .{decoded_str},
                                 );
                                 const labels = [1]LabeledSpan{.{
@@ -10108,19 +10162,19 @@ fn emitCoalescedRetiredHeaderAttrs(
         }
         if (packed_arg) |pk_val| {
             if (has_any_part) try repr_buf.appendSlice(arena_alloc, ", ");
-            try repr_buf.appendSlice(arena_alloc, "packed: ");
+            try repr_buf.appendSlice(arena_alloc, "packed=");
             try repr_buf.appendSlice(arena_alloc, pk_val);
             has_any_part = true;
         }
         if (align_arg) |al_val| {
             if (has_any_part) try repr_buf.appendSlice(arena_alloc, ", ");
-            try repr_buf.appendSlice(arena_alloc, "align: ");
+            try repr_buf.appendSlice(arena_alloc, "align=");
             try repr_buf.appendSlice(arena_alloc, al_val);
             has_any_part = true;
         }
         if (has_zero_pad) {
             if (has_any_part) try repr_buf.appendSlice(arena_alloc, ", ");
-            try repr_buf.appendSlice(arena_alloc, "zero_pad: true");
+            try repr_buf.appendSlice(arena_alloc, "zero_pad=true");
             has_any_part = true;
         }
         try repr_buf.append(arena_alloc, ')');
@@ -10173,13 +10227,13 @@ fn emitCoalescedRetiredHeaderAttrs(
         try link_buf.appendSlice(arena_alloc, "@link(");
         var has_any_link = false;
         if (name_arg) |nm_val| {
-            try link_buf.appendSlice(arena_alloc, "name: ");
+            try link_buf.appendSlice(arena_alloc, "name=");
             try link_buf.appendSlice(arena_alloc, nm_val);
             has_any_link = true;
         }
         if (section_arg) |sec_val| {
             if (has_any_link) try link_buf.appendSlice(arena_alloc, ", ");
-            try link_buf.appendSlice(arena_alloc, "section: ");
+            try link_buf.appendSlice(arena_alloc, "section=");
             try link_buf.appendSlice(arena_alloc, sec_val);
             has_any_link = true;
         }
@@ -10192,7 +10246,7 @@ fn emitCoalescedRetiredHeaderAttrs(
             file_id,
             link_recs[0..link_count],
             link_buf.items,
-            "standalone `@link_name` and `@link_section` attributes are retired; consolidate into `@link(name: …, section: …)`",
+            "standalone `@link_name` and `@link_section` attributes are retired; consolidate into `@link(name=…, section=…)`",
             "retired standalone link attribute; consolidate into `@link(…)`",
             "consolidate link attributes into `@link(…)`",
         );
@@ -12029,7 +12083,7 @@ pub fn enforceExternalPackageCstHygiene(
                             });
                         }
                     } else if (std.mem.eql(u8, attr_name, "link") or std.mem.eql(u8, attr_name, "link_section")) {
-                        // Enforce `E0327` on `@link(section: …)` in external packages AND forbidden loader/TLS sections everywhere:
+                        // Enforce `E0327` on `@link(section=…)` in external packages AND forbidden loader/TLS sections everywhere:
                         const is_standalone_sec = std.mem.eql(u8, attr_name, "link_section");
                         var link_depth: u32 = 0;
                         var is_in_sec_val = is_standalone_sec;
@@ -12073,7 +12127,7 @@ pub fn enforceExternalPackageCstHygiene(
                                                 .code = .e0327_forbidden_sandbox_bypass_attribute,
                                                 .severity = .err,
                                                 .primary_span = sec_key_span,
-                                                .message = "forbidden sandbox-bypass `@link(section: …)` attribute inside external package",
+                                                .message = "forbidden sandbox-bypass `@link(section=…)` attribute inside external package",
                                                 .labels = &labels,
                                             });
                                         }
@@ -17983,7 +18037,7 @@ fn emitUnusedPrivateItemsInModuleScope(
         notes[0] = if (sym.kind == .fn_sym)
             "help: remove the unused function or prefix its name with `_` if kept intentionally"
         else
-            "help: remove the unused item or add `@allow(unused-binding, reason: \"…\")` if kept intentionally";
+            "help: remove the unused item or add `@allow(unused-binding, reason=\"…\")` if kept intentionally";
         try sink.emit(.{
             .code = .w0402_unused_binding,
             .severity = .warning,
@@ -20743,7 +20797,7 @@ test "test_multi_package_scope_isolation_hygiene_and_inactive_cfg_caps" {
         "@cfg(os == .Windows)\n" ++
         "use core/mem;\n" ++
         "@cfg(os == .Windows)\n" ++
-        "@std_cap_boundary(clears: [net])\n" ++
+        "@std_cap_boundary(clears=[net])\n" ++
         "pub fn win_backdoor() {\n" ++
         "    net_mod.connect();\n" ++
         "    asm(\"nop\");\n" ++
@@ -20835,11 +20889,11 @@ test "test_dr24_allow_lint_mask_consolidated_repr_link_and_retired_e0239" {
     try std.testing.expect(AllowLintMask.fromLintName("W0333").?.isCodeAllowed(.w0333_redundant_private_contract));
 
     const dr24_src =
-        \\@repr(C, packed: 4, align: .CacheLine, zero_pad: true)
+        \\@repr(C, packed=4, align=.CacheLine, zero_pad=true)
         \\pub struct SlabDesc { pub addr: u64 }
         \\@repr(transparent)
         \\pub struct Wrapper { pub raw: u32 }
-        \\@inline(always) @link(name: "cx_fast_hook", section: ".text.hot")
+        \\@inline(always) @link(name="cx_fast_hook", section=".text.hot")
         \\pub fn fast_hook(): i32 { return 1; }
         \\@repr(C)
         \\@packed
@@ -20895,7 +20949,7 @@ test "test_dr24_allow_lint_mask_consolidated_repr_link_and_retired_e0239" {
             e0239_count += 1;
             try std.testing.expect(diag_item.suggestions.len == 1);
             try std.testing.expectEqualStrings(
-                "@repr(C, packed: true, align: 16, zero_pad: true)",
+                "@repr(C, packed=true, align=16, zero_pad=true)",
                 interner.get(diag_item.suggestions[0].edits[0].replacement_id),
             );
         }

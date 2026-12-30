@@ -20,7 +20,7 @@ pub struct Win32FileTime {
 }
 
 /| Win32 broken-down civil date/time and DST transition rule (`SYSTEMTIME`, exact `16` bytes).
-@repr(C, align: 2, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+@repr(C, align=2, zero_pad=true) @derive(Copy, Equatable, Clone, Debug, Default)
 pub struct Win32SystemTime {
     /| Civil year (`1601..=30827`, or `0` for recurring day-in-month DST transition rules).
     pub year: u16 = 0,
@@ -41,7 +41,7 @@ pub struct Win32SystemTime {
 }
 
 /| Win32 standard/daylight UTC bias and transition rules (`TIME_ZONE_INFORMATION`, exact `172` bytes).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct Win32TimeZoneInformation {
     /| Base bias in minutes such that `UTC = local_time + bias` (`Bias`).
     pub bias: i32 = 0,
@@ -60,7 +60,7 @@ pub struct Win32TimeZoneInformation {
 }
 
 /| Win32 registry-backed dynamic DST rule descriptor (`DYNAMIC_TIME_ZONE_INFORMATION`, exact `432` bytes).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct Win32DynamicTimeZoneInformation {
     /| Active year's `TIME_ZONE_INFORMATION` header (`172` bytes).
     pub tzi: Win32TimeZoneInformation = Win32TimeZoneInformation { .. },
@@ -136,7 +136,7 @@ pub struct Win32ConsoleScreenBufferInfo {
 }
 
 /| Win32 console keyboard input event payload (`KEY_EVENT_RECORD`, exact `16` bytes).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug, Default)
 pub struct Win32KeyEventRecord {
     /| Non-zero (`TRUE`) on key press, `0` (`FALSE`) on key release (`bKeyDown`).
     pub key_down: i32 = 0,
@@ -153,7 +153,7 @@ pub struct Win32KeyEventRecord {
 }
 
 /| Win32 console event union envelope (`INPUT_RECORD`, exact `20` bytes with `KEY_EVENT_RECORD` arm).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug, Default)
 pub struct Win32InputRecord {
     /| Event discriminant (`EventType`; `KEY_EVENT = 0x0001`).
     pub event_type: u16 = 0,
@@ -206,7 +206,7 @@ pub struct Win32FileAttributeData {
 }
 
 /| Win32 `FileBasicInfo` (`0`) structure (`FILE_BASIC_INFO`, `40` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32FileBasicInfo {
     /| Creation time in 100-ns ticks (`0` leaves unchanged in `SetFileInformationByHandle`).
     pub creation_time: i64,
@@ -223,7 +223,7 @@ pub struct Win32FileBasicInfo {
 }
 
 /| Win32 `FileStandardInfo` (`1`) structure (`FILE_STANDARD_INFO`, `24` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32FileStandardInfo {
     /| Allocated disk bytes.
     pub allocation_size: i64,
@@ -249,7 +249,7 @@ pub struct Win32FileAttributeTagInfo {
 }
 
 /| Win32 `FileIdInfo` (`18`) 128-bit ReFS/NTFS identifier (`FILE_ID_INFO`, `24` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32FileIdInfo {
     /| 64-bit volume serial number.
     pub volume_serial_number: u64,
@@ -258,7 +258,7 @@ pub struct Win32FileIdInfo {
 }
 
 /| Win32 `FileIdBothDirectoryInfo` (`10` / `11`) fixed `104 B` entry header (`FileName` starts at offset `104`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32FileIdBothDirInfoHdr {
     /| Byte stride to the next `8`-byte-aligned record (`0` on the final entry in the batch).
     pub next_entry_offset: u32,
@@ -324,7 +324,7 @@ pub struct Win32FileRenameInfoHdr {
 }
 
 /| Win32 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` ReFS block-clone payload (`32` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32DuplicateExtentsData {
     /| Source file handle opened with read access.
     pub source_handle: *mut opaque,
@@ -475,7 +475,7 @@ pub struct NtIoStatusBlock {
 }
 
 /| Win32 128-bit globally unique identifier (`GUID`, `16` bytes) for Winsock extension lookup.
-@repr(C, align: 4) @derive(Copy, Equatable)
+@repr(C, align=4) @derive(Copy, Equatable)
 pub struct Win32Guid {
     /| First 32-bit hex group (`Data1`).
     pub data1: u32,
@@ -488,7 +488,7 @@ pub struct Win32Guid {
 }
 
 /| Win32 `GetSystemInfo` hardware topology descriptor (`SYSTEM_INFO`, `48` bytes on Win64).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32SystemInfo {
     /| Packed `wProcessorArchitecture` and `wReserved` (`dwOemId`).
     pub arch_and_reserved: u32,
@@ -513,7 +513,7 @@ pub struct Win32SystemInfo {
 }
 
 /| Winsock 2.2 `WSAStartup` initialization record in Win64 `_WIN64` field order (`WSADATA`, `408` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32WsaData {
     /| Negotiated Winsock specification version (`wVersion`).
     pub version: u16,
@@ -534,7 +534,7 @@ pub struct Win32WsaData {
 }
 
 /| Winsock2 scatter/gather buffer descriptor (`WSABUF`, `16` bytes on Win64).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32WsaBuf {
     /| Buffer length in bytes (`ULONG len`).
     pub byte_len: u32,
@@ -545,7 +545,7 @@ pub struct Win32WsaBuf {
 }
 
 /| Winsock2 `WSAPoll` readiness descriptor (`WSAPOLLFD`, `16` bytes on Win64 where `SOCKET` is `usize`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32WsaPollFd {
     /| Winsock `SOCKET` handle (`INVALID_SOCKET` entries are ignored).
     pub sock_handle: usize,
@@ -558,7 +558,7 @@ pub struct Win32WsaPollFd {
 }
 
 /| Win32 batched I/O completion port dequeue record (`OVERLAPPED_ENTRY`, `32` bytes on Win64).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32OverlappedEntry {
     /| Per-handle `lpCompletionKey` registered with `CreateIoCompletionPort`.
     pub completion_key: usize,
@@ -586,7 +586,7 @@ pub struct Win32SockaddrIn {
 }
 
 /| Winsock2 IPv6 socket address record (`SOCKADDR_IN6`, `28` bytes).
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct Win32SockaddrIn6 {
     /| Address family (`AF_INET6 = 23` on Windows).
     pub sin6_family: u16,
@@ -601,7 +601,7 @@ pub struct Win32SockaddrIn6 {
 }
 
 /| Winsock2 protocol-independent socket address storage (`SOCKADDR_STORAGE`, `128` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32SockaddrStorage {
     /| Address family tag (`AF_INET = 2`, `AF_INET6 = 23`).
     pub ss_family: u16,
@@ -610,7 +610,7 @@ pub struct Win32SockaddrStorage {
 }
 
 /| Windows CryptoAPI X.509 certificate context (`CERT_CONTEXT`, `40` bytes on Win64).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct Win32CertContext {
     /| Encoding type bitmask (`X509_ASN_ENCODING = 1`).
     pub cert_encoding_type: u32,
@@ -1447,27 +1447,27 @@ pub const WSANOTINITIALISED: i32 = 10_093;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the hosted `main` `argc` count captured at startup.
-@link(name: "_cx_rt_get_argc")
+@link(name="_cx_rt_get_argc")
 pub extern "C" fn win32_rt_get_argc(): i32;
 
 /| Returns the hosted `main` `argv` pointer array captured at startup.
-@link(name: "_cx_rt_get_argv")
+@link(name="_cx_rt_get_argv")
 pub extern "C" fn win32_rt_get_argv(): *mut *mut u8;
 
 /| Win32 `GetLastError()` thread-local error code query (`kernel32`).
-@link(name: "GetLastError")
+@link(name="GetLastError")
 pub extern "C" fn win32_get_last_error(): u32;
 
 /| Win32 `SetLastError(err_code)` thread-local error setter (`kernel32`).
-@link(name: "SetLastError")
+@link(name="SetLastError")
 pub extern "C" fn win32_set_last_error(err_code: u32);
 
 /| Win32 `GetStdHandle(std_handle_id)` `kernel32` prototype returning `HANDLE` (`*mut opaque`).
-@link(name: "GetStdHandle")
+@link(name="GetStdHandle")
 pub extern "C" fn win32_get_std_handle(std_handle_id: u32): *mut opaque;
 
 /| Win32 `CreateFileW(…)` UTF-16 file/directory handle open prototype (`kernel32`).
-@link(name: "CreateFileW")
+@link(name="CreateFileW")
 pub extern "C" fn win32_create_file_w(
     file_name_ptr: *u16,
     desired_access: u32,
@@ -1479,7 +1479,7 @@ pub extern "C" fn win32_create_file_w(
 ): *mut opaque;
 
 /| Win32 `ReadFile(handle_ptr, buf_out, byte_len, read_out, overlapped_ptr)` prototype.
-@link(name: "ReadFile")
+@link(name="ReadFile")
 pub extern "C" fn win32_read_file(
     handle_ptr: *mut opaque,
     buf_out: *mut u8,
@@ -1489,7 +1489,7 @@ pub extern "C" fn win32_read_file(
 ): i32;
 
 /| Win32 `WriteFile(handle_ptr, buf_ptr, byte_len, written_out, overlapped_ptr)` prototype.
-@link(name: "WriteFile")
+@link(name="WriteFile")
 pub extern "C" fn win32_write_file(
     handle_ptr: *mut opaque,
     buf_ptr: *u8,
@@ -1499,15 +1499,15 @@ pub extern "C" fn win32_write_file(
 ): i32;
 
 /| Win32 `FlushFileBuffers(handle_ptr)` physical media flush prototype (`kernel32`).
-@link(name: "FlushFileBuffers")
+@link(name="FlushFileBuffers")
 pub extern "C" fn win32_flush_file_buffers(handle_ptr: *mut opaque): i32;
 
 /| Win32 `CloseHandle(handle_ptr)` kernel handle release prototype (`kernel32`).
-@link(name: "CloseHandle")
+@link(name="CloseHandle")
 pub extern "C" fn win32_close_handle(handle_ptr: *mut opaque): i32;
 
 /| Win32 `SetFilePointerEx(handle_ptr, dist_to_move, new_pos_out, move_method)` 64-bit seek prototype.
-@link(name: "SetFilePointerEx")
+@link(name="SetFilePointerEx")
 pub extern "C" fn win32_set_file_pointer_ex(
     handle_ptr: *mut opaque,
     dist_to_move: i64,
@@ -1516,18 +1516,18 @@ pub extern "C" fn win32_set_file_pointer_ex(
 ): i32;
 
 /| Win32 `SetEndOfFile(handle_ptr)` file truncation/extension prototype (`kernel32`).
-@link(name: "SetEndOfFile")
+@link(name="SetEndOfFile")
 pub extern "C" fn win32_set_end_of_file(handle_ptr: *mut opaque): i32;
 
 /| Win32 `GetFileInformationByHandle(handle_ptr, info_out)` metadata prototype (`kernel32`).
-@link(name: "GetFileInformationByHandle")
+@link(name="GetFileInformationByHandle")
 pub extern "C" fn win32_get_file_information_by_handle(
     handle_ptr: *mut opaque,
     info_out: *mut Win32ByHandleFileInfo,
 ): i32;
 
 /| Win32 `GetFileInformationByHandleEx(handle_ptr, info_class, buf_out, buf_bytes)` prototype.
-@link(name: "GetFileInformationByHandleEx")
+@link(name="GetFileInformationByHandleEx")
 pub extern "C" fn win32_get_file_information_by_handle_ex(
     handle_ptr: *mut opaque,
     info_class: i32,
@@ -1536,7 +1536,7 @@ pub extern "C" fn win32_get_file_information_by_handle_ex(
 ): i32;
 
 /| Win32 `SetFileInformationByHandle(handle_ptr, info_class, buf_ptr, buf_bytes)` prototype.
-@link(name: "SetFileInformationByHandle")
+@link(name="SetFileInformationByHandle")
 pub extern "C" fn win32_set_file_information_by_handle(
     handle_ptr: *mut opaque,
     info_class: i32,
@@ -1545,15 +1545,15 @@ pub extern "C" fn win32_set_file_information_by_handle(
 ): i32;
 
 /| Win32 `GetFileAttributesW(path_ptr)` fast attribute query prototype (`kernel32`).
-@link(name: "GetFileAttributesW")
+@link(name="GetFileAttributesW")
 pub extern "C" fn win32_get_file_attributes_w(path_ptr: *u16): u32;
 
 /| Win32 `SetFileAttributesW(path_ptr, file_attrs)` attribute update prototype (`kernel32`).
-@link(name: "SetFileAttributesW")
+@link(name="SetFileAttributesW")
 pub extern "C" fn win32_set_file_attributes_w(path_ptr: *u16, file_attrs: u32): i32;
 
 /| Win32 `GetFileAttributesExW(path_ptr, info_level, info_out)` path metadata prototype.
-@link(name: "GetFileAttributesExW")
+@link(name="GetFileAttributesExW")
 pub extern "C" fn win32_get_file_attributes_ex_w(
     path_ptr: *u16,
     info_level: i32,
@@ -1561,7 +1561,7 @@ pub extern "C" fn win32_get_file_attributes_ex_w(
 ): i32;
 
 /| Win32 `GetFinalPathNameByHandleW(handle_ptr, path_out, cap_wchars, flags)` canonical path prototype.
-@link(name: "GetFinalPathNameByHandleW")
+@link(name="GetFinalPathNameByHandleW")
 pub extern "C" fn win32_get_final_path_name_by_handle_w(
     handle_ptr: *mut opaque,
     path_out: *mut u16,
@@ -1570,7 +1570,7 @@ pub extern "C" fn win32_get_final_path_name_by_handle_w(
 ): u32;
 
 /| Win32 `GetFullPathNameW(file_name_ptr, buf_cap_wchars, buf_out, file_part_out)` prototype.
-@link(name: "GetFullPathNameW")
+@link(name="GetFullPathNameW")
 pub extern "C" fn win32_get_full_path_name_w(
     file_name_ptr: *u16,
     buf_cap_wchars: u32,
@@ -1579,7 +1579,7 @@ pub extern "C" fn win32_get_full_path_name_w(
 ): u32;
 
 /| Win32 `MoveFileExW(src_path_ptr, dst_path_ptr, move_flags)` rename fallback prototype.
-@link(name: "MoveFileExW")
+@link(name="MoveFileExW")
 pub extern "C" fn win32_move_file_ex_w(
     src_path_ptr: *u16,
     dst_path_ptr: *u16,
@@ -1587,7 +1587,7 @@ pub extern "C" fn win32_move_file_ex_w(
 ): i32;
 
 /| Win32 `ReplaceFileW(…)` legacy replacement fallback prototype (`kernel32`).
-@link(name: "ReplaceFileW")
+@link(name="ReplaceFileW")
 pub extern "C" fn win32_replace_file_w(
     replaced_file_ptr: *u16,
     replacement_file_ptr: *u16,
@@ -1598,22 +1598,22 @@ pub extern "C" fn win32_replace_file_w(
 ): i32;
 
 /| Win32 `DeleteFileW(path_ptr)` file unlink fallback prototype (`kernel32`).
-@link(name: "DeleteFileW")
+@link(name="DeleteFileW")
 pub extern "C" fn win32_delete_file_w(path_ptr: *u16): i32;
 
 /| Win32 `CreateDirectoryW(path_ptr, security_attrs)` directory creation prototype (`kernel32`).
-@link(name: "CreateDirectoryW")
+@link(name="CreateDirectoryW")
 pub extern "C" fn win32_create_directory_w(
     path_ptr: *u16,
     security_attrs: *Win32SecurityAttributes,
 ): i32;
 
 /| Win32 `RemoveDirectoryW(path_ptr)` empty-directory removal prototype (`kernel32`).
-@link(name: "RemoveDirectoryW")
+@link(name="RemoveDirectoryW")
 pub extern "C" fn win32_remove_directory_w(path_ptr: *u16): i32;
 
 /| Win32 `CreateHardLinkW(new_link_ptr, existing_file_ptr, security_attrs)` hardlink prototype.
-@link(name: "CreateHardLinkW")
+@link(name="CreateHardLinkW")
 pub extern "C" fn win32_create_hard_link_w(
     new_link_ptr: *u16,
     existing_file_ptr: *u16,
@@ -1621,7 +1621,7 @@ pub extern "C" fn win32_create_hard_link_w(
 ): i32;
 
 /| Win32 `DeviceIoControl(…)` filesystem control prototype (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`).
-@link(name: "DeviceIoControl")
+@link(name="DeviceIoControl")
 pub extern "C" fn win32_device_io_control(
     device_handle: *mut opaque,
     io_control_code: u32,
@@ -1634,7 +1634,7 @@ pub extern "C" fn win32_device_io_control(
 ): i32;
 
 /| Win32 `FindFirstFileExW(…)` batched directory enumeration start prototype (`kernel32`).
-@link(name: "FindFirstFileExW")
+@link(name="FindFirstFileExW")
 pub extern "C" fn win32_find_first_file_ex_w(
     pattern_ptr: *u16,
     info_level: i32,
@@ -1645,18 +1645,18 @@ pub extern "C" fn win32_find_first_file_ex_w(
 ): *mut opaque;
 
 /| Win32 `FindNextFileW(find_handle, find_data_out)` directory iteration step prototype.
-@link(name: "FindNextFileW")
+@link(name="FindNextFileW")
 pub extern "C" fn win32_find_next_file_w(
     find_handle: *mut opaque,
     find_data_out: *mut Win32FindDataW,
 ): i32;
 
 /| Win32 `FindClose(find_handle)` directory enumeration handle release prototype.
-@link(name: "FindClose")
+@link(name="FindClose")
 pub extern "C" fn win32_find_close(find_handle: *mut opaque): i32;
 
 /| Win32 `CreateFileMappingW(…)` section object creation prototype (`kernel32`).
-@link(name: "CreateFileMappingW")
+@link(name="CreateFileMappingW")
 pub extern "C" fn win32_create_file_mapping_w(
     file_handle: *mut opaque,
     security_attrs: *Win32SecurityAttributes,
@@ -1667,7 +1667,7 @@ pub extern "C" fn win32_create_file_mapping_w(
 ): *mut opaque;
 
 /| Win32 `MapViewOfFile(mapping_handle, desired_access, offset_high, offset_low, map_bytes)` prototype.
-@link(name: "MapViewOfFile")
+@link(name="MapViewOfFile")
 pub extern "C" fn win32_map_view_of_file(
     mapping_handle: *mut opaque,
     desired_access: u32,
@@ -1677,11 +1677,11 @@ pub extern "C" fn win32_map_view_of_file(
 ): *mut opaque;
 
 /| Win32 `UnmapViewOfFile(base_addr)` mapped view release prototype (`kernel32`).
-@link(name: "UnmapViewOfFile")
+@link(name="UnmapViewOfFile")
 pub extern "C" fn win32_unmap_view_of_file(base_addr: *opaque): i32;
 
 /| Win32 `LockFileEx(…)` byte-range / whole-file lock acquisition prototype (`kernel32`).
-@link(name: "LockFileEx")
+@link(name="LockFileEx")
 pub extern "C" fn win32_lock_file_ex(
     file_handle: *mut opaque,
     lock_flags: u32,
@@ -1692,7 +1692,7 @@ pub extern "C" fn win32_lock_file_ex(
 ): i32;
 
 /| Win32 `UnlockFileEx(…)` byte-range / whole-file lock release prototype (`kernel32`).
-@link(name: "UnlockFileEx")
+@link(name="UnlockFileEx")
 pub extern "C" fn win32_unlock_file_ex(
     file_handle: *mut opaque,
     reserved_zero: u32,
@@ -1702,7 +1702,7 @@ pub extern "C" fn win32_unlock_file_ex(
 ): i32;
 
 /| Win32 `ReadDirectoryChangesW(…)` recursive directory watcher prototype (`kernel32`).
-@link(name: "ReadDirectoryChangesW")
+@link(name="ReadDirectoryChangesW")
 pub extern "C" fn win32_read_directory_changes_w(
     dir_handle: *mut opaque,
     notify_buf_out: *mut u8,
@@ -1715,7 +1715,7 @@ pub extern "C" fn win32_read_directory_changes_w(
 ): i32;
 
 /| Win32 `CreateEventW(security_attrs, manual_reset, initial_state, event_name_ptr)` prototype.
-@link(name: "CreateEventW")
+@link(name="CreateEventW")
 pub extern "C" fn win32_create_event_w(
     security_attrs: *Win32SecurityAttributes,
     manual_reset: i32,
@@ -1724,11 +1724,11 @@ pub extern "C" fn win32_create_event_w(
 ): *mut opaque;
 
 /| Win32 `WaitForSingleObject(handle_ptr, timeout_ms)` synchronization wait prototype.
-@link(name: "WaitForSingleObject")
+@link(name="WaitForSingleObject")
 pub extern "C" fn win32_wait_for_single_object(handle_ptr: *mut opaque, timeout_ms: u32): u32;
 
 /| Win32 `GetOverlappedResult(handle_ptr, overlapped_ptr, transferred_out, wait_flag)` prototype.
-@link(name: "GetOverlappedResult")
+@link(name="GetOverlappedResult")
 pub extern "C" fn win32_get_overlapped_result(
     handle_ptr: *mut opaque,
     overlapped_ptr: *mut Win32Overlapped,
@@ -1737,29 +1737,29 @@ pub extern "C" fn win32_get_overlapped_result(
 ): i32;
 
 /| Win32 `CancelIoEx(handle_ptr, overlapped_ptr)` pending async I/O cancellation prototype.
-@link(name: "CancelIoEx")
+@link(name="CancelIoEx")
 pub extern "C" fn win32_cancel_io_ex(
     handle_ptr: *mut opaque,
     overlapped_ptr: *Win32Overlapped,
 ): i32;
 
 /| Win32 `GetConsoleMode(console_handle, mode_out)` TTY detection prototype (`kernel32`).
-@link(name: "GetConsoleMode")
+@link(name="GetConsoleMode")
 pub extern "C" fn win32_get_console_mode(console_handle: *mut opaque, mode_out: *mut u32): i32;
 
 /| Win32 `SetConsoleMode(console_handle, mode_flags)` VT console mode update prototype (`kernel32`).
-@link(name: "SetConsoleMode")
+@link(name="SetConsoleMode")
 pub extern "C" fn win32_set_console_mode(console_handle: *mut opaque, mode_flags: u32): i32;
 
 /| Win32 `GetConsoleScreenBufferInfo(console_handle, info_out)` terminal width/height query prototype (`kernel32`).
-@link(name: "GetConsoleScreenBufferInfo")
+@link(name="GetConsoleScreenBufferInfo")
 pub extern "C" fn win32_get_console_screen_buffer_info(
     console_handle: *mut opaque,
     info_out: *mut Win32ConsoleScreenBufferInfo,
 ): i32;
 
 /| Win32 `ReadConsoleInputW(console_input, buffer_out, length, events_read_out)` event dequeue prototype (`kernel32`).
-@link(name: "ReadConsoleInputW")
+@link(name="ReadConsoleInputW")
 pub extern "C" fn win32_read_console_input_w(
     console_input: *mut opaque,
     buffer_out: *mut Win32InputRecord,
@@ -1768,29 +1768,29 @@ pub extern "C" fn win32_read_console_input_w(
 ): i32;
 
 /| Win32 `GetFileType(handle_ptr)` descriptor kind detection prototype (`kernel32`).
-@link(name: "GetFileType")
+@link(name="GetFileType")
 pub extern "C" fn win32_get_file_type(handle_ptr: *mut opaque): u32;
 
 /| Win32 `QueryPerformanceCounter(counter_out)` monotonic tick query prototype (`kernel32`).
-@link(name: "QueryPerformanceCounter")
+@link(name="QueryPerformanceCounter")
 pub extern "C" fn win32_query_performance_counter(counter_out: *mut i64): i32;
 
 /| Win32 `QueryPerformanceFrequency(freq_out)` QPC tick-rate query prototype (`kernel32`).
-@link(name: "QueryPerformanceFrequency")
+@link(name="QueryPerformanceFrequency")
 pub extern "C" fn win32_query_performance_frequency(freq_out: *mut i64): i32;
 
 /| Win32 `GetSystemTimePreciseAsFileTime(file_time_out)` sub-microsecond wall-clock prototype.
-@link(name: "GetSystemTimePreciseAsFileTime")
+@link(name="GetSystemTimePreciseAsFileTime")
 pub extern "C" fn win32_get_system_time_precise_as_file_time(file_time_out: *mut Win32FileTime);
 
 /| Win32 `GetDynamicTimeZoneInformation(dtzi_out)` active time-zone query prototype (`kernel32`).
-@link(name: "GetDynamicTimeZoneInformation")
+@link(name="GetDynamicTimeZoneInformation")
 pub extern "C" fn win32_get_dynamic_time_zone_information(
     dtzi_out: *mut Win32DynamicTimeZoneInformation,
 ): u32;
 
 /| Win32 `GetTimeZoneInformationForYear(utc_year, dtzi_ptr, tzi_out)` historical DST rule query prototype (`kernel32`).
-@link(name: "GetTimeZoneInformationForYear")
+@link(name="GetTimeZoneInformationForYear")
 pub extern "C" fn win32_get_time_zone_information_for_year(
     utc_year: u16,
     dtzi_ptr: *Win32DynamicTimeZoneInformation,
@@ -1798,23 +1798,23 @@ pub extern "C" fn win32_get_time_zone_information_for_year(
 ): i32;
 
 /| Win32 `Sleep(duration_ms)` thread sleep prototype (`kernel32`).
-@link(name: "Sleep")
+@link(name="Sleep")
 pub extern "C" fn win32_sleep(duration_ms: u32);
 
 /| Win32 `GetCommandLineW()` raw UTF-16 command-line pointer query (`kernel32`).
-@link(name: "GetCommandLineW")
+@link(name="GetCommandLineW")
 pub extern "C" fn win32_get_command_line_w(): *u16;
 
 /| Win32 `GetEnvironmentStringsW()` process UTF-16 environment block snapshot (`kernel32`).
-@link(name: "GetEnvironmentStringsW")
+@link(name="GetEnvironmentStringsW")
 pub extern "C" fn win32_get_environment_strings_w(): *mut u16;
 
 /| Win32 `FreeEnvironmentStringsW(env_block_ptr)` environment snapshot release (`kernel32`).
-@link(name: "FreeEnvironmentStringsW")
+@link(name="FreeEnvironmentStringsW")
 pub extern "C" fn win32_free_environment_strings_w(env_block_ptr: *mut u16): i32;
 
 /| Win32 `GetEnvironmentVariableW(key_ptr, buf_out, cap_wchars)` variable query (`kernel32`).
-@link(name: "GetEnvironmentVariableW")
+@link(name="GetEnvironmentVariableW")
 pub extern "C" fn win32_get_environment_variable_w(
     key_ptr: *u16,
     buf_out: *mut u16,
@@ -1822,11 +1822,11 @@ pub extern "C" fn win32_get_environment_variable_w(
 ): u32;
 
 /| Win32 `SetEnvironmentVariableW(key_ptr, val_ptr)` variable mutation (`val_ptr == null` unsets).
-@link(name: "SetEnvironmentVariableW")
+@link(name="SetEnvironmentVariableW")
 pub extern "C" fn win32_set_environment_variable_w(key_ptr: *u16, val_ptr: *u16): i32;
 
 /| Win32 `ExpandEnvironmentStringsW(src_ptr, dst_out, cap_wchars)` `%VAR%` expansion prototype.
-@link(name: "ExpandEnvironmentStringsW")
+@link(name="ExpandEnvironmentStringsW")
 pub extern "C" fn win32_expand_environment_strings_w(
     src_ptr: *u16,
     dst_out: *mut u16,
@@ -1834,15 +1834,15 @@ pub extern "C" fn win32_expand_environment_strings_w(
 ): u32;
 
 /| Win32 `GetCurrentDirectoryW(cap_wchars, buf_out)` working-directory query (`kernel32`).
-@link(name: "GetCurrentDirectoryW")
+@link(name="GetCurrentDirectoryW")
 pub extern "C" fn win32_get_current_directory_w(cap_wchars: u32, buf_out: *mut u16): u32;
 
 /| Win32 `SetCurrentDirectoryW(path_ptr)` working-directory mutation (`kernel32`).
-@link(name: "SetCurrentDirectoryW")
+@link(name="SetCurrentDirectoryW")
 pub extern "C" fn win32_set_current_directory_w(path_ptr: *u16): i32;
 
 /| Win32 `GetModuleFileNameW(module_handle, buf_out, cap_wchars)` executable path query (`kernel32`).
-@link(name: "GetModuleFileNameW")
+@link(name="GetModuleFileNameW")
 pub extern "C" fn win32_get_module_file_name_w(
     module_handle: *mut opaque,
     buf_out: *mut u16,
@@ -1850,30 +1850,30 @@ pub extern "C" fn win32_get_module_file_name_w(
 ): u32;
 
 /| Win32 `GetTempPathW(cap_wchars, buf_out)` temporary directory query (`kernel32`).
-@link(name: "GetTempPathW")
+@link(name="GetTempPathW")
 pub extern "C" fn win32_get_temp_path_w(cap_wchars: u32, buf_out: *mut u16): u32;
 
 /| Win32 `GetModuleHandleW(module_name_ptr)` loaded DLL base lookup (`kernel32`).
-@link(name: "GetModuleHandleW")
+@link(name="GetModuleHandleW")
 pub extern "C" fn win32_get_module_handle_w(module_name_ptr: *u16): *mut opaque;
 
 /| Win32 `GetProcAddress(module_handle, proc_name_ptr)` dynamic symbol lookup (`kernel32`).
-@link(name: "GetProcAddress")
+@link(name="GetProcAddress")
 pub extern "C" fn win32_get_proc_address(
     module_handle: *mut opaque,
     proc_name_ptr: *u8,
 ): *mut opaque;
 
 /| Win32 `GetCurrentProcess()` pseudo-handle (`-1`) query (`kernel32`).
-@link(name: "GetCurrentProcess")
+@link(name="GetCurrentProcess")
 pub extern "C" fn win32_get_current_process(): *mut opaque;
 
 /| Win32 `GetCurrentProcessId()` process identifier query (`kernel32`).
-@link(name: "GetCurrentProcessId")
+@link(name="GetCurrentProcessId")
 pub extern "C" fn win32_get_current_process_id(): u32;
 
 /| Win32 `CreatePipe(read_pipe_out, write_pipe_out, pipe_attrs, size_hint)` pipe creation prototype.
-@link(name: "CreatePipe")
+@link(name="CreatePipe")
 pub extern "C" fn win32_create_pipe(
     read_pipe_out: *mut *mut opaque,
     write_pipe_out: *mut *mut opaque,
@@ -1882,7 +1882,7 @@ pub extern "C" fn win32_create_pipe(
 ): i32;
 
 /| Win32 `SetHandleInformation(handle_ptr, mask_bits, flag_bits)` inheritance toggle prototype.
-@link(name: "SetHandleInformation")
+@link(name="SetHandleInformation")
 pub extern "C" fn win32_set_handle_information(
     handle_ptr: *mut opaque,
     mask_bits: u32,
@@ -1890,14 +1890,14 @@ pub extern "C" fn win32_set_handle_information(
 ): i32;
 
 /| Win32 `GetHandleInformation(handle_ptr, flags_out)` inheritance inspection prototype.
-@link(name: "GetHandleInformation")
+@link(name="GetHandleInformation")
 pub extern "C" fn win32_get_handle_information(
     handle_ptr: *mut opaque,
     flags_out: *mut u32,
 ): i32;
 
 /| Win32 `SearchPathW(…)` explicit executable resolution without implicit CWD ambiguity.
-@link(name: "SearchPathW")
+@link(name="SearchPathW")
 pub extern "C" fn win32_search_path_w(
     search_dirs_ptr: *u16,
     file_name_ptr: *u16,
@@ -1908,7 +1908,7 @@ pub extern "C" fn win32_search_path_w(
 ): u32;
 
 /| Win32 `InitializeProcThreadAttributeList(…)` `STARTUPINFOEXW` attribute initializer.
-@link(name: "InitializeProcThreadAttributeList")
+@link(name="InitializeProcThreadAttributeList")
 pub extern "C" fn win32_initialize_proc_thread_attribute_list(
     attr_list_out: *mut opaque,
     attr_count: u32,
@@ -1917,7 +1917,7 @@ pub extern "C" fn win32_initialize_proc_thread_attribute_list(
 ): i32;
 
 /| Win32 `UpdateProcThreadAttribute(…)` handle-inheritance allowlist attachment prototype.
-@link(name: "UpdateProcThreadAttribute")
+@link(name="UpdateProcThreadAttribute")
 pub extern "C" fn win32_update_proc_thread_attribute(
     attr_list_ptr: *mut opaque,
     flags_zero: u32,
@@ -1929,11 +1929,11 @@ pub extern "C" fn win32_update_proc_thread_attribute(
 ): i32;
 
 /| Win32 `DeleteProcThreadAttributeList(attr_list_ptr)` attribute list teardown prototype.
-@link(name: "DeleteProcThreadAttributeList")
+@link(name="DeleteProcThreadAttributeList")
 pub extern "C" fn win32_delete_proc_thread_attribute_list(attr_list_ptr: *mut opaque);
 
 /| Win32 `CreateProcessW(…)` child process creation prototype (`lpApplicationName` pinned!).
-@link(name: "CreateProcessW")
+@link(name="CreateProcessW")
 pub extern "C" fn win32_create_process_w(
     application_name_ptr: *u16,
     command_line_mut_ptr: *mut u16,
@@ -1948,22 +1948,22 @@ pub extern "C" fn win32_create_process_w(
 ): i32;
 
 /| Win32 `GetExitCodeProcess(process_handle, exit_code_out)` child exit code query (`kernel32`).
-@link(name: "GetExitCodeProcess")
+@link(name="GetExitCodeProcess")
 pub extern "C" fn win32_get_exit_code_process(
     process_handle: *mut opaque,
     exit_code_out: *mut u32,
 ): i32;
 
 /| Win32 `TerminateProcess(process_handle, exit_code)` forced child termination prototype.
-@link(name: "TerminateProcess")
+@link(name="TerminateProcess")
 pub extern "C" fn win32_terminate_process(process_handle: *mut opaque, exit_code: u32): i32;
 
 /| Win32 `ExitProcess(exit_code)` `kernel32` prototype.
-@link(name: "ExitProcess")
+@link(name="ExitProcess")
 pub extern "C" fn win32_exit_process(exit_code: u32): never;
 
 /| Native NT `NtCreateFile(…)` handle-relative open prototype (`ntdll.dll`).
-@link(name: "NtCreateFile") @link_lib("ntdll")
+@link(name="NtCreateFile") @link_lib("ntdll")
 pub extern "C" fn nt_create_file(
     file_handle_out: *mut *mut opaque,
     desired_access: u32,
@@ -1979,11 +1979,11 @@ pub extern "C" fn nt_create_file(
 ): i32;
 
 /| Native NT `RtlNtStatusToDosError(nt_status)` status-to-Win32 error mapper (`ntdll.dll`).
-@link(name: "RtlNtStatusToDosError") @link_lib("ntdll")
+@link(name="RtlNtStatusToDosError") @link_lib("ntdll")
 pub extern "C" fn rtl_nt_status_to_dos_error(nt_status: i32): u32;
 
 /| Registry `RegOpenKeyExW(root_hkey, subkey_ptr, options_zero, desired_sam, key_out)` (`advapi32`).
-@link(name: "RegOpenKeyExW") @link_lib("advapi32")
+@link(name="RegOpenKeyExW") @link_lib("advapi32")
 pub extern "C" fn win32_reg_open_key_ex_w(
     root_hkey: *mut opaque,
     subkey_ptr: *u16,
@@ -1993,7 +1993,7 @@ pub extern "C" fn win32_reg_open_key_ex_w(
 ): i32;
 
 /| Registry `RegQueryValueExW(…)` value read prototype (`advapi32.dll`).
-@link(name: "RegQueryValueExW") @link_lib("advapi32")
+@link(name="RegQueryValueExW") @link_lib("advapi32")
 pub extern "C" fn win32_reg_query_value_ex_w(
     hkey: *mut opaque,
     value_name_ptr: *u16,
@@ -2004,11 +2004,11 @@ pub extern "C" fn win32_reg_query_value_ex_w(
 ): i32;
 
 /| Registry `RegCloseKey(hkey)` key close prototype (`advapi32.dll`).
-@link(name: "RegCloseKey") @link_lib("advapi32")
+@link(name="RegCloseKey") @link_lib("advapi32")
 pub extern "C" fn win32_reg_close_key(hkey: *mut opaque): i32;
 
 /| Win32 `OpenProcessToken(process_handle, desired_access, token_out)` token query (`advapi32.dll`).
-@link(name: "OpenProcessToken") @link_lib("advapi32")
+@link(name="OpenProcessToken") @link_lib("advapi32")
 pub extern "C" fn win32_open_process_token(
     process_handle: *mut opaque,
     desired_access: u32,
@@ -2016,7 +2016,7 @@ pub extern "C" fn win32_open_process_token(
 ): i32;
 
 /| Win32 `GetTokenInformation(…)` token SID/attribute query (`advapi32.dll`).
-@link(name: "GetTokenInformation") @link_lib("advapi32")
+@link(name="GetTokenInformation") @link_lib("advapi32")
 pub extern "C" fn win32_get_token_information(
     token_handle: *mut opaque,
     token_info_class: i32,
@@ -2026,7 +2026,7 @@ pub extern "C" fn win32_get_token_information(
 ): i32;
 
 /| CNG `BCryptGenRandom(alg_handle, buf_out, buf_bytes, flags)` CSPRNG prototype (`bcrypt.dll`).
-@link(name: "BCryptGenRandom") @link_lib("bcrypt")
+@link(name="BCryptGenRandom") @link_lib("bcrypt")
 pub extern "C" fn win32_bcrypt_gen_random(
     alg_handle: *mut opaque,
     buf_out: *mut u8,
@@ -2035,7 +2035,7 @@ pub extern "C" fn win32_bcrypt_gen_random(
 ): i32;
 
 /| Win32 `WaitOnAddress(addr, cmp_addr, addr_bytes, timeout_ms)` 4-byte futex park prototype.
-@link(name: "WaitOnAddress") @link_lib("api-ms-win-core-synch-l1-2-0")
+@link(name="WaitOnAddress") @link_lib("api-ms-win-core-synch-l1-2-0")
 pub extern "C" fn win32_wait_on_address(
     addr: *opaque,
     cmp_addr: *opaque,
@@ -2044,15 +2044,15 @@ pub extern "C" fn win32_wait_on_address(
 ): i32;
 
 /| Win32 `WakeByAddressSingle(addr)` single-waiter futex wake prototype.
-@link(name: "WakeByAddressSingle") @link_lib("api-ms-win-core-synch-l1-2-0")
+@link(name="WakeByAddressSingle") @link_lib("api-ms-win-core-synch-l1-2-0")
 pub extern "C" fn win32_wake_by_address_single(addr: *opaque);
 
 /| Win32 `WakeByAddressAll(addr)` broadcast futex wake prototype.
-@link(name: "WakeByAddressAll") @link_lib("api-ms-win-core-synch-l1-2-0")
+@link(name="WakeByAddressAll") @link_lib("api-ms-win-core-synch-l1-2-0")
 pub extern "C" fn win32_wake_by_address_all(addr: *opaque);
 
 /| Win32 `CreateThread(…)` worker OS thread creation prototype (`kernel32`).
-@link(name: "CreateThread")
+@link(name="CreateThread")
 pub extern "C" fn win32_create_thread(
     thread_attrs: *Win32SecurityAttributes,
     stack_size: usize,
@@ -2063,15 +2063,15 @@ pub extern "C" fn win32_create_thread(
 ): *mut opaque;
 
 /| Win32 `SwitchToThread()` scheduler timeslice yield prototype (`kernel32`).
-@link(name: "SwitchToThread")
+@link(name="SwitchToThread")
 pub extern "C" fn win32_switch_to_thread(): i32;
 
 /| Win32 `GetSystemInfo(sys_info_out)` logical processor topology query prototype (`kernel32`).
-@link(name: "GetSystemInfo")
+@link(name="GetSystemInfo")
 pub extern "C" fn win32_get_system_info(sys_info_out: *mut Win32SystemInfo);
 
 /| Win32 `CreateIoCompletionPort(…)` IOCP creation and handle association prototype (`kernel32`).
-@link(name: "CreateIoCompletionPort")
+@link(name="CreateIoCompletionPort")
 pub extern "C" fn win32_create_io_completion_port(
     file_handle: *mut opaque,
     existing_port: *mut opaque,
@@ -2080,7 +2080,7 @@ pub extern "C" fn win32_create_io_completion_port(
 ): *mut opaque;
 
 /| Win32 `GetQueuedCompletionStatusEx(…)` batched IOCP completion dequeue prototype (`kernel32`).
-@link(name: "GetQueuedCompletionStatusEx")
+@link(name="GetQueuedCompletionStatusEx")
 pub extern "C" fn win32_get_queued_completion_status_ex(
     completion_port: *mut opaque,
     entries_out: *mut Win32OverlappedEntry,
@@ -2091,7 +2091,7 @@ pub extern "C" fn win32_get_queued_completion_status_ex(
 ): i32;
 
 /| Win32 `PostQueuedCompletionStatus(…)` cross-thread IOCP wakeup notification prototype (`kernel32`).
-@link(name: "PostQueuedCompletionStatus")
+@link(name="PostQueuedCompletionStatus")
 pub extern "C" fn win32_post_queued_completion_status(
     completion_port: *mut opaque,
     bytes_transferred: u32,
@@ -2100,26 +2100,26 @@ pub extern "C" fn win32_post_queued_completion_status(
 ): i32;
 
 /| Win32 `SetFileCompletionNotificationModes(file_handle, mode_flags)` synchronous-completion elision prototype.
-@link(name: "SetFileCompletionNotificationModes")
+@link(name="SetFileCompletionNotificationModes")
 pub extern "C" fn win32_set_file_completion_notification_modes(
     file_handle: *mut opaque,
     mode_flags: u8,
 ): i32;
 
 /| Winsock2 `WSAStartup(version_req, wsa_data_out)` subsystem initialization prototype (`ws2_32.dll`).
-@link(name: "WSAStartup") @link_lib("ws2_32")
+@link(name="WSAStartup") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_startup(version_req: u16, wsa_data_out: *mut Win32WsaData): i32;
 
 /| Winsock2 `WSACleanup()` subsystem reference decrement prototype (`ws2_32.dll`).
-@link(name: "WSACleanup") @link_lib("ws2_32")
+@link(name="WSACleanup") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_cleanup(): i32;
 
 /| Winsock2 `WSAGetLastError()` thread-local socket error query prototype (`ws2_32.dll`).
-@link(name: "WSAGetLastError") @link_lib("ws2_32")
+@link(name="WSAGetLastError") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_get_last_error(): i32;
 
 /| Winsock2 `WSASocketW(…)` overlapped/non-inheritable socket creation prototype (`ws2_32.dll`).
-@link(name: "WSASocketW") @link_lib("ws2_32")
+@link(name="WSASocketW") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_socket_w(
     af_family: i32,
     sock_type: i32,
@@ -2130,23 +2130,23 @@ pub extern "C" fn win32_wsa_socket_w(
 ): usize;
 
 /| Winsock2 `closesocket(sock_handle)` socket release prototype (`ws2_32.dll`).
-@link(name: "closesocket") @link_lib("ws2_32")
+@link(name="closesocket") @link_lib("ws2_32")
 pub extern "C" fn win32_closesocket(sock_handle: usize): i32;
 
 /| Winsock2 `ioctlsocket(sock_handle, cmd_code, argp_inout)` `FIONBIO` control prototype (`ws2_32.dll`).
-@link(name: "ioctlsocket") @link_lib("ws2_32")
+@link(name="ioctlsocket") @link_lib("ws2_32")
 pub extern "C" fn win32_ioctlsocket(sock_handle: usize, cmd_code: i32, argp_inout: *mut u32): i32;
 
 /| Winsock2 `bind(sock_handle, addr_ptr, addr_len)` local address binding prototype (`ws2_32.dll`).
-@link(name: "bind") @link_lib("ws2_32")
+@link(name="bind") @link_lib("ws2_32")
 pub extern "C" fn win32_bind(sock_handle: usize, addr_ptr: *opaque, addr_len: i32): i32;
 
 /| Winsock2 `listen(sock_handle, backlog)` passive TCP listener setup prototype (`ws2_32.dll`).
-@link(name: "listen") @link_lib("ws2_32")
+@link(name="listen") @link_lib("ws2_32")
 pub extern "C" fn win32_listen(sock_handle: usize, backlog: i32): i32;
 
 /| Winsock2 `accept(sock_handle, addr_out, addr_len_inout)` incoming connection accept prototype (`ws2_32.dll`).
-@link(name: "accept") @link_lib("ws2_32")
+@link(name="accept") @link_lib("ws2_32")
 pub extern "C" fn win32_accept(
     sock_handle: usize,
     addr_out: *mut opaque,
@@ -2154,19 +2154,19 @@ pub extern "C" fn win32_accept(
 ): usize;
 
 /| Winsock2 `connect(sock_handle, addr_ptr, addr_len)` remote endpoint connection prototype (`ws2_32.dll`).
-@link(name: "connect") @link_lib("ws2_32")
+@link(name="connect") @link_lib("ws2_32")
 pub extern "C" fn win32_connect(sock_handle: usize, addr_ptr: *opaque, addr_len: i32): i32;
 
 /| Winsock2 `recv(sock_handle, buf_out, buf_len, flags)` stream/datagram receive prototype (`ws2_32.dll`).
-@link(name: "recv") @link_lib("ws2_32")
+@link(name="recv") @link_lib("ws2_32")
 pub extern "C" fn win32_recv(sock_handle: usize, buf_out: *mut u8, buf_len: i32, flags: i32): i32;
 
 /| Winsock2 `send(sock_handle, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`ws2_32.dll`).
-@link(name: "send") @link_lib("ws2_32")
+@link(name="send") @link_lib("ws2_32")
 pub extern "C" fn win32_send(sock_handle: usize, buf_ptr: *u8, buf_len: i32, flags: i32): i32;
 
 /| Winsock2 `recvfrom(…)` datagram receive with source address prototype (`ws2_32.dll`).
-@link(name: "recvfrom") @link_lib("ws2_32")
+@link(name="recvfrom") @link_lib("ws2_32")
 pub extern "C" fn win32_recvfrom(
     sock_handle: usize,
     buf_out: *mut u8,
@@ -2177,7 +2177,7 @@ pub extern "C" fn win32_recvfrom(
 ): i32;
 
 /| Winsock2 `sendto(…)` datagram transmit to target address prototype (`ws2_32.dll`).
-@link(name: "sendto") @link_lib("ws2_32")
+@link(name="sendto") @link_lib("ws2_32")
 pub extern "C" fn win32_sendto(
     sock_handle: usize,
     buf_ptr: *u8,
@@ -2188,7 +2188,7 @@ pub extern "C" fn win32_sendto(
 ): i32;
 
 /| Winsock2 `setsockopt(…)` socket option configuration prototype (`ws2_32.dll`).
-@link(name: "setsockopt") @link_lib("ws2_32")
+@link(name="setsockopt") @link_lib("ws2_32")
 pub extern "C" fn win32_setsockopt(
     sock_handle: usize,
     level: i32,
@@ -2198,7 +2198,7 @@ pub extern "C" fn win32_setsockopt(
 ): i32;
 
 /| Winsock2 `getsockopt(…)` socket option query prototype (`ws2_32.dll`).
-@link(name: "getsockopt") @link_lib("ws2_32")
+@link(name="getsockopt") @link_lib("ws2_32")
 pub extern "C" fn win32_getsockopt(
     sock_handle: usize,
     level: i32,
@@ -2208,7 +2208,7 @@ pub extern "C" fn win32_getsockopt(
 ): i32;
 
 /| Winsock2 `getsockname(sock_handle, addr_out, addr_len_inout)` bound local address query (`ws2_32.dll`).
-@link(name: "getsockname") @link_lib("ws2_32")
+@link(name="getsockname") @link_lib("ws2_32")
 pub extern "C" fn win32_getsockname(
     sock_handle: usize,
     addr_out: *mut opaque,
@@ -2216,7 +2216,7 @@ pub extern "C" fn win32_getsockname(
 ): i32;
 
 /| Winsock2 `getpeername(sock_handle, addr_out, addr_len_inout)` connected peer address query (`ws2_32.dll`).
-@link(name: "getpeername") @link_lib("ws2_32")
+@link(name="getpeername") @link_lib("ws2_32")
 pub extern "C" fn win32_getpeername(
     sock_handle: usize,
     addr_out: *mut opaque,
@@ -2224,11 +2224,11 @@ pub extern "C" fn win32_getpeername(
 ): i32;
 
 /| Winsock2 `shutdown(sock_handle, how)` half-duplex socket close prototype (`ws2_32.dll`).
-@link(name: "shutdown") @link_lib("ws2_32")
+@link(name="shutdown") @link_lib("ws2_32")
 pub extern "C" fn win32_shutdown(sock_handle: usize, how: i32): i32;
 
 /| Winsock2 `WSAIoctl(…)` extension-pointer and `SIO_UDP_CONNRESET` control prototype (`ws2_32.dll`).
-@link(name: "WSAIoctl") @link_lib("ws2_32")
+@link(name="WSAIoctl") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_ioctl(
     sock_handle: usize,
     io_control_code: u32,
@@ -2242,7 +2242,7 @@ pub extern "C" fn win32_wsa_ioctl(
 ): i32;
 
 /| Winsock2 `WSARecv(…)` overlapped scatter receive prototype (`ws2_32.dll`).
-@link(name: "WSARecv") @link_lib("ws2_32")
+@link(name="WSARecv") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_recv(
     sock_handle: usize,
     buffers_ptr: *mut Win32WsaBuf,
@@ -2254,7 +2254,7 @@ pub extern "C" fn win32_wsa_recv(
 ): i32;
 
 /| Winsock2 `WSASend(…)` overlapped gather send prototype (`ws2_32.dll`).
-@link(name: "WSASend") @link_lib("ws2_32")
+@link(name="WSASend") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_send(
     sock_handle: usize,
     buffers_ptr: *Win32WsaBuf,
@@ -2266,7 +2266,7 @@ pub extern "C" fn win32_wsa_send(
 ): i32;
 
 /| Winsock2 `WSAPoll(fd_array_ptr, fd_count, timeout_ms)` readiness multiplexer prototype (`ws2_32.dll`).
-@link(name: "WSAPoll") @link_lib("ws2_32")
+@link(name="WSAPoll") @link_lib("ws2_32")
 pub extern "C" fn win32_wsa_poll(
     fd_array_ptr: *mut Win32WsaPollFd,
     fd_count: u32,
@@ -2274,7 +2274,7 @@ pub extern "C" fn win32_wsa_poll(
 ): i32;
 
 /| Microsoft `AcceptEx(…)` overlapped connection acceptance prototype (`mswsock.dll`).
-@link(name: "AcceptEx") @link_lib("mswsock")
+@link(name="AcceptEx") @link_lib("mswsock")
 pub extern "C" fn win32_accept_ex(
     listen_sock: usize,
     accept_sock: usize,
@@ -2287,21 +2287,21 @@ pub extern "C" fn win32_accept_ex(
 ): i32;
 
 /| CryptoAPI `CertOpenSystemStoreW(prov_zero, subsystem_protocol_w)` root store open prototype (`crypt32.dll`).
-@link(name: "CertOpenSystemStoreW") @link_lib("crypt32")
+@link(name="CertOpenSystemStoreW") @link_lib("crypt32")
 pub extern "C" fn win32_cert_open_system_store_w(
     prov_zero: usize,
     subsystem_protocol_w: *u16,
 ): *mut opaque;
 
 /| CryptoAPI `CertEnumCertificatesInStore(cert_store, prev_cert_ctx)` certificate iterator (`crypt32.dll`).
-@link(name: "CertEnumCertificatesInStore") @link_lib("crypt32")
+@link(name="CertEnumCertificatesInStore") @link_lib("crypt32")
 pub extern "C" fn win32_cert_enum_certificates_in_store(
     cert_store: *mut opaque,
     prev_cert_ctx: *Win32CertContext,
 ): *Win32CertContext;
 
 /| CryptoAPI `CertCloseStore(cert_store, flags)` certificate store release prototype (`crypt32.dll`).
-@link(name: "CertCloseStore") @link_lib("crypt32")
+@link(name="CertCloseStore") @link_lib("crypt32")
 pub extern "C" fn win32_cert_close_store(cert_store: *mut opaque, flags: u32): i32;
 
 /| Safe wrapper writing `text` to standard output in binary mode (`fd = 1`).

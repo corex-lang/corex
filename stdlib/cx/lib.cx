@@ -271,7 +271,7 @@ fn encode_fill_utf8(raw_cp: u32, out_buf: &mut [u8; 4], /): usize {
 }
 
 /| Emits `repeat_count` copies of `encoded_fill` into `writer` in stack-batched chunks.
-@std_cap_boundary(clears: [alloc, may_panic, blocking_sync])
+@std_cap_boundary(clears=[alloc, may_panic, blocking_sync])
 fn write_repeated_fill(
     writer: &mut FmtWriter,
     encoded_fill: &[u8],
@@ -493,7 +493,7 @@ impl FmtSpec {
     pub fn default_spec(): FmtSpec => FmtSpec.DEFAULT;
 
     /| Extracts the Unicode scalar fill character (`bits 0..20`, defaulting to `' '`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fill_char(self): char {
         let raw_cp: u32 = self.flags_and_fill & 0x1F_FFFF_u32;
         if raw_cp == 0_u32 {
@@ -568,19 +568,19 @@ impl FmtSpec {
 
 impl FmtWriter {
     /| Streams raw `bytes` into the underlying sink callback.
-    @std_cap_boundary(clears: [alloc, may_panic, blocking_sync]) @inline
+    @std_cap_boundary(clears=[alloc, may_panic, blocking_sync]) @inline
     pub fn write_bytes(&mut self, bytes: &[u8], /): unit!FmtError {
         return (self.write_fn)(self.ctx, bytes);
     }
 
     /| Streams UTF-8 `text` into the underlying sink callback.
-    @std_cap_boundary(clears: [alloc, may_panic, blocking_sync]) @inline
+    @std_cap_boundary(clears=[alloc, may_panic, blocking_sync]) @inline
     pub fn write_str(&mut self, text: str, /): unit!FmtError {
         return (self.write_fn)(self.ctx, text.as_bytes());
     }
 
     /| Streams `raw` padded to `spec.width()` UTF-8 codepoints according to `spec.align_mode()`.
-    @std_cap_boundary(clears: [alloc, may_panic, blocking_sync])
+    @std_cap_boundary(clears=[alloc, may_panic, blocking_sync])
     pub fn write_padded(&mut self, raw: &[u8], spec: FmtSpec, /): unit!FmtError {
         let min_width: usize = match spec.width() {
             .Some(width_u16) => width_u16 as usize,
@@ -646,33 +646,31 @@ impl Display for FmtArgs {
 }
 
 // -------------- Assertions, Panics & Diagnostics --------------
-/| Verifies `condition` in all build modes, aborting via `panic(message, loc: loc)` when `false`.
+/| Verifies `condition` in all build modes, aborting via `panic(message, loc=)` when `false`.
 @inline @no_alloc
 pub fn assert(
     condition: bool,
     message: FmtArgs = "",
-    /,
-    *,
+    /, *,
     loc: SourceLoc = @caller_location(),
 ) {
     if not condition {
         notify_test_panic_hook(message, loc, true);
-        panic(message, loc: loc);
+        panic(message, loc=);
     }
 }
 
 /| Verifies `condition` in debug/dev builds (`@cfg(debug)`), eliding checks in `--release`.
-@cfg(debug) @std_cap_boundary(clears: [may_panic]) @inline @no_alloc
+@cfg(debug) @std_cap_boundary(clears=[may_panic]) @inline @no_alloc
 pub fn debug_assert(
     condition: bool,
     message: FmtArgs = "",
-    /,
-    *,
+    /, *,
     loc: SourceLoc = @caller_location(),
 ) {
     if not condition {
         notify_test_panic_hook(message, loc, true);
-        panic(message, loc: loc);
+        panic(message, loc=);
     }
 }
 
@@ -681,8 +679,7 @@ pub fn debug_assert(
 pub fn debug_assert(
     condition: bool,
     message: FmtArgs = "",
-    /,
-    *,
+    /, *,
     loc: SourceLoc = @caller_location(),
 ) {
     _ = condition;
@@ -698,7 +695,7 @@ pub fn panic(message: FmtArgs = "", /, *, loc: SourceLoc = @caller_location()): 
 }
 
 /| Prints `[{loc.file}:{loc.line}] = {value:?}` to `stderr` and returns `value` by move (`DR-22` §2.6).
-@std_cap_boundary(clears: [fs, io_fs])
+@std_cap_boundary(clears=[fs, io_fs])
 pub fn dbg[T: Debug](value: own T, /, *, loc: SourceLoc = @caller_location()): T {
     var writer = FmtWriter {
         ctx: .null,

@@ -496,7 +496,7 @@ test "test_lsp_did_change_coalescing_cancellation_and_diagnostics" {
         "    let LeaseHandle { id_num } = lease;\n" ++
         "    return id_num;\n" ++
         "}\n" ++
-        "@deprecated(since: \"0.1.0\", reason: \"use modern_inc\", upgrade: \"modern_inc($0)\")\n" ++
+        "@deprecated(since=\"0.1.0\", reason=\"use modern_inc\", upgrade=\"modern_inc($0)\")\n" ++
         "pub fn legacy_inc(val: i32): i32 {\n" ++
         "    return val + 1;\n" ++
         "}\n" ++
@@ -1150,8 +1150,8 @@ test "test_lsp_navigation_visibility_references_symbols_and_inlay_hints" {
     const inlay_resp = findFrameByIdFragment(outcome.frames, "\"id\":10").?;
     try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\": Vec2\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\": i32\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\"px:\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\"target:\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\"px=\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inlay_resp, "\"target=\"") != null);
 
     const scope_comp_resp = findFrameByIdFragment(outcome.frames, "\"id\":11").?;
     try std.testing.expect(std.mem.indexOf(u8, scope_comp_resp, "\"label\":\"origin\"") != null);
@@ -1198,7 +1198,7 @@ test "test_lsp_hygienic_rename_code_action_and_range_formatting" {
         "/# Math Consumer Entrypoint\n" ++
         "use cx/mem.as_bytes;\n" ++
         "use ./math_ops.{PairBox, SCALE_FACTOR, compute_delta};\n" ++
-        "@deprecated(since: \"0.2.0\", reason: \"use modern_double\", upgrade: \"modern_double($0)\")\n" ++
+        "@deprecated(since=\"0.2.0\", reason=\"use modern_double\", upgrade=\"modern_double($0)\")\n" ++
         "pub fn legacy_double(input_v: i32): i32 {\n" ++
         "    return input_v * 2;\n" ++
         "}\n" ++
@@ -2102,7 +2102,7 @@ test "test_lsp_dr24_doc_markers_fmt_string_holes_rename_and_attr_completion" {
         "/#   - Preserves indented list item\n" ++
         "\n" ++
         "/| Cache-aligned coordinate pair.\n" ++
-        "@repr(C, align: .CacheLine, zero_pad: true)\n" ++
+        "@repr(C, align=.CacheLine, zero_pad=true)\n" ++
         "pub struct Pair {\n" ++
         "    pub x_val: i32,\n" ++
         "    pub y_val: i32,\n" ++
@@ -2751,7 +2751,7 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
     try writeWorkspaceFile(allocator, io, ws_dir, "corex.toml", toml_v1);
 
     const main_cx =
-        "@expect(unused-binding, reason: \"verified hover target\")\n" ++
+        "@expect(unused-binding, reason=\"verified hover target\")\n" ++
         "pub fn compute_sum(lhs_v: i32, rhs_v: i32): i32 {\n" ++
         "    let kept_unused = 42;\n" ++
         "    return lhs_v + rhs_v;\n" ++
@@ -2915,7 +2915,7 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "<sub>") != null);
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "autofix (`--fix-unsafe`)</sub>") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":4").?, "▸ Run test") != null,
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":4").?, "$(play) Run test") != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":5").?, "\"result\":[]") != null,
@@ -3084,7 +3084,7 @@ test "test_lsp_dr25_suppress_quickfix_roundtrip_single_and_multiline_zero_errors
         single_edit.new_text,
     );
     try std.testing.expectEqualStrings(
-        "    @expect(unicode-trojan-control, reason: \"explain suppression\")\n",
+        "    @expect(unicode-trojan-control, reason=\"explain suppression\")\n",
         multi_edit.new_text,
     );
 
@@ -3186,11 +3186,11 @@ test "test_lsp_dr25_end_to_end_tags_is_preferred_stdlib_nav_rename_and_sub_2ms_m
 
         const main_cx =
             "use ./helper.{active_op, unused_op};\n" ++
-            "@deprecated(since: \"0.2.0\", reason: \"use active_op\", upgrade: \"active_op($0)\")\n" ++
+            "@deprecated(since=\"0.2.0\", reason=\"use active_op\", upgrade=\"active_op($0)\")\n" ++
             "pub fn legacy_op(val_in: u32): u32 {\n" ++
             "    return active_op(val_in);\n" ++
             "}\n" ++
-            "@expect(single-char-ident, reason: \"stale selector probe\")\n" ++
+            "@expect(single-char-ident, reason=\"stale selector probe\")\n" ++
             "pub fn verify_lint_surface(seed_val: u32): str {\n" ++
             "    let unused_slot = 0xdead_beef_u32;\n" ++
             "    let _call_res = legacy_op(seed_val);\n" ++
@@ -4621,7 +4621,7 @@ test "test_lsp_iss007_to_iss009_module_namespaces_literal_prefixes_and_lint_slug
         "use ./fs/sub_dir;\n" ++
         "use ./str.String;\n" ++
         "\n" ++
-        "@expect(unused-pkg-visibility, W0203, reason: \"test slug\")\n" ++
+        "@expect(unused-pkg-visibility, W0203, reason=\"test slug\")\n" ++
         "pub(pkg) fn inspect_fs(s: &String, scope: TaskScope, info: sys.windows.Win32FindDataW): str {\n" ++
         "    let raw_m = r#\"\n" ++
         "        alpha \"q\"\n" ++
@@ -7988,11 +7988,11 @@ test "test_lsp_phase11_4b_hover_navigation_completions_quickfixes_and_sw035_unus
 
     const warn_qf_uri = "file:///C%3A/virt/phase11_4b_warn_quickfixes.cx";
     const warn_qf_src =
-        "@attribute_schema(targets: .Struct)\n" ++
+        "@attribute_schema(targets=.Struct)\n" ++
         "pub struct RouteAttr {\n" ++
         "    pub tag: u32? = .None,\n" ++
         "}\n\n" ++
-        "@route(tag: .Some(5_u32))\n" ++
+        "@route(tag=.Some(5_u32))\n" ++
         "pub struct TaggedItem {\n" ++
         "    pub val: u32,\n" ++
         "}\n\n" ++
@@ -8742,7 +8742,7 @@ test "test_lsp_adr27d_structured_hover_named_arg_signature_help_sem_tokens_and_d
         "/| : lease: Linear channel lease consumed on entry.\n" ++
         "/| : raw_ptr: Raw byte source pointer.\n" ++
         "/| : timeout_ms: Maximum wait budget in milliseconds.\n" ++
-        "/| => Optional decoded payload from [LeaseHandle].\n" ++
+        "/| = Optional decoded payload from [LeaseHandle].\n" ++
         "/| ! Empty: Channel buffer is empty.\n" ++
         "/| ! Io.BrokenPipe: Underlying transport pipe closed.\n" ++
         "/| ! TimedOut: Deadline elapsed before readiness.\n" ++
@@ -8765,7 +8765,7 @@ test "test_lsp_adr27d_structured_hover_named_arg_signature_help_sem_tokens_and_d
         "/| Invokes [open_channel] with a named `timeout_ms` argument and [Ok].\n" ++
         "pub fn invoke_driver(out_buf: &mut [u8], handle: own LeaseHandle, ptr_arg: *u8): u32 {\n" ++
         "    let call_res = unsafe {\n" ++
-        "        open_channel[u32](out_buf, own handle, ptr_arg, timeout_ms: 250_u32)\n" ++
+        "        open_channel[u32](out_buf, own handle, ptr_arg, timeout_ms=250_u32)\n" ++
         "    };\n" ++
         "    _ = errors.StatusCode.Retry;\n" ++
         "    return match call_res {\n" ++
@@ -8849,8 +8849,8 @@ test "test_lsp_adr27d_structured_hover_named_arg_signature_help_sem_tokens_and_d
 
     const open_fn_pos = Utf16PosUtil.locate(driver_cx, "pub unsafe fn open_channel", "pub unsafe fn ".len + 2);
     const param_decl_pos = Utf16PosUtil.locate(driver_cx, "timeout_ms: u32 = 5_000_u32", 3);
-    const named_arg_pos = Utf16PosUtil.locate(driver_cx, "timeout_ms: 250_u32", 3);
-    const sig_help_pos = Utf16PosUtil.locate(driver_cx, "timeout_ms: 250_u32", "timeout_ms: ".len + 1);
+    const named_arg_pos = Utf16PosUtil.locate(driver_cx, "timeout_ms=250_u32", 3);
+    const sig_help_pos = Utf16PosUtil.locate(driver_cx, "timeout_ms=250_u32", "timeout_ms=".len + 1);
     const doc_link_fserr_pos = Utf16PosUtil.locate(driver_cx, "[FsError]", 2);
     const doc_link_field_pos = Utf16PosUtil.locate(driver_cx, "[LeaseHandle.token]", "[LeaseHandle.".len + 1);
     const doc_err_empty_pos = Utf16PosUtil.locate(driver_cx, "! Empty:", "! ".len + 1);
@@ -9017,8 +9017,8 @@ test "test_lsp_adr27d_structured_hover_named_arg_signature_help_sem_tokens_and_d
     try std.testing.expect(std.mem.indexOf(u8, fn_hover, "and `MissingGhost`.") != null);
     try std.testing.expect(std.mem.indexOf(u8, fn_hover, "[`MissingGhost`](") == null);
 
-    const idx_tp = std.mem.indexOf(u8, fn_hover, "**Type Parameters**\\n- `T` – Element payload type.").?;
-    const idx_params = std.mem.indexOf(u8, fn_hover, "**Parameters**\\n- `buf` – Mutable destination byte slice.").?;
+    const idx_tp = std.mem.indexOf(u8, fn_hover, "**Type Parameters**\\n- `T` · Element payload type.").?;
+    const idx_params = std.mem.indexOf(u8, fn_hover, "**Parameters**\\n- `buf` · Mutable destination byte slice.").?;
     const idx_ret = std.mem.indexOf(u8, fn_hover, "**Returns**\\n- Optional decoded payload from [`LeaseHandle`](").?;
     const idx_err = std.mem.indexOf(u8, fn_hover, "**Errors**\\n- [`Empty`](").?;
     const idx_none = std.mem.indexOf(u8, fn_hover, "**None**\\n- Channel closed cleanly without payload.").?;
@@ -9207,7 +9207,7 @@ test "test_lsp_adr27d_structured_hover_named_arg_signature_help_sem_tokens_and_d
 
     const eq_comp = findFrameByIdFragment(outcome.frames, "\"id\":41").?;
     try std.testing.expect(std.mem.indexOf(u8, eq_comp, "\"insertTextFormat\":2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, eq_comp, "=> $0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, eq_comp, "= $0") != null);
 
     const bang_comp = findFrameByIdFragment(outcome.frames, "\"id\":42").?;
     try std.testing.expect(std.mem.indexOf(u8, bang_comp, "! Empty: $0") != null);
@@ -9320,7 +9320,7 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         "    /|\n" ++
         "    /| : payload: Frame value.\n" ++
         "    /| : timeout: Deadline in `timeout` ticks (timeout prose stays intact).\n" ++
-        "    /| => Transmitted byte count.\n" ++
+        "    /| = Transmitted byte count.\n" ++
         "    /| ! NotFound: Endpoint missing.\n" ++
         "    /| ! PermissionDenied: Endpoint rejected credentials.\n" ++
         "    fn send(&self, payload: u32, /, timeout: u32): u32!FsError;\n" ++
@@ -9345,7 +9345,7 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         "    /|\n" ++
         "    /| : payload: TCP payload value.\n" ++
         "    /| : timeout: TCP `timeout` budget.\n" ++
-        "    /| => Sent count.\n" ++
+        "    /| = Sent count.\n" ++
         "    /| ! NotFound: Peer missing.\n" ++
         "    /| ! PermissionDenied: Peer denied access.\n" ++
         "    pub fn send(&self, payload: u32, /, timeout: u32): u32!vfs.FsError {\n" ++
@@ -9359,12 +9359,12 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         "    /| Resets shared endpoint.\n" ++
         "    /|\n" ++
         "    /| : retry_limit: Maximum `retry_limit` attempts.\n" ++
-        "    /| => Effective retry count.\n" ++
+        "    /| = Effective retry count.\n" ++
         "    pub fn reset(&self, retry_limit: u32): u32 => retry_limit +| self.port;\n" ++
         "}\n\n" ++
         "/| Reports [vfs.FsError.NotFound] from [vfs].\n" ++
         "/|\n" ++
-        "/| => Constant status.\n" ++
+        "/| = Constant status.\n" ++
         "/| ! NotFound: Entry absent.\n" ++
         "/| ! PermissionDenied: Entry locked.\n" ++
         "pub fn probe_err(flag_ok: bool, /): u32!vfs.FsError {\n" ++
@@ -9380,14 +9380,14 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         "use ./fs & .Transport;\n" ++
         "use ./service.{TcpConn, UdpConn};\n\n" ++
         "/| Dispatches one probe frame across a generic [Transport].\n" ++
-        "fn send_probe[T: Transport](endpoint: &T): u32 => endpoint.send(7_u32, timeout: 50_u32) catch 0_u32;\n\n" ++
+        "fn send_probe[T: Transport](endpoint: &T): u32 => endpoint.send(7_u32, timeout=50_u32) catch 0_u32;\n\n" ++
         "/| Runs transport calls with named arguments.\n" ++
         "pub fn run_calls(): u32 {\n" ++
         "    let tcp_conn = TcpConn { port: 80_u32 };\n" ++
         "    let udp_conn = UdpConn { port: 53_u32 };\n" ++
         "    return send_probe(&tcp_conn) +|\n" ++
-        "        tcp_conn.reset(retry_limit: 3_u32) +|\n" ++
-        "        udp_conn.reset(retry_limit: 2_u32) +|\n" ++
+        "        tcp_conn.reset(retry_limit=3_u32) +|\n" ++
+        "        udp_conn.reset(retry_limit=2_u32) +|\n" ++
         "        udp_conn.port +|\n" ++
         "        fs.File { fd: 1_u32 }.fd;\n" ++
         "}\n";
@@ -9514,14 +9514,14 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
     try std.testing.expect(std.mem.indexOf(u8, ren_timeout, fs_uri) != null);
     try std.testing.expect(std.mem.indexOf(u8, ren_timeout, service_uri) != null);
     try std.testing.expect(std.mem.indexOf(u8, ren_timeout, caller_uri) != null);
-    try std.testing.expect(std.mem.indexOf(u8, ren_timeout, "timeout: deadline_ms") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ren_timeout, "timeout=deadline_ms") == null);
     try std.testing.expectEqual(@as(usize, 9), PosUtil.countSubstr(ren_timeout, "\"newText\":\"deadline_ms\""));
 
     // Verify `id: 11` (`retry_limit` -> `max_retries` on `impl TcpConn | UdpConn`):
     // - `service.cx`: `: retry_limit:`, `` `retry_limit` ``, `retry_limit: u32`, `=> retry_limit` = 4 deduplicated edits,
     // - `caller.cx`: `tcp_conn.reset(retry_limit: 3_u32)` + `udp_conn.reset(retry_limit: 2_u32)` = 2 label edits (total = 6):
     const ren_multi = findFrameByIdFragment(out_1.frames, "\"id\":11").?;
-    try std.testing.expect(std.mem.indexOf(u8, ren_multi, "retry_limit: max_retries") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ren_multi, "retry_limit=max_retries") == null);
     try std.testing.expectEqual(@as(usize, 6), PosUtil.countSubstr(ren_multi, "\"newText\":\"max_retries\""));
 
     // Verify `id: 12` (`NotFound` -> `MissingEntry`):
@@ -9667,7 +9667,7 @@ test "test_lsp_bidirectional_doc_and_named_arg_rename_dr33_auto_import_and_didch
         "/| Validates [FsError] resilience.\n" ++
         "/|\n" ++
         "/| : code_in: Input code.\n" ++
-        "/| => Checked code.\n" ++
+        "/| = Checked code.\n" ++
         "/| ! NotFound: Code missing.\n" ++
         "/| ! PermissionDenied: Code denied.\n" ++
         "pub fn check_code(code_in: u32): u32!FsError {\n" ++
@@ -9908,15 +9908,15 @@ test "test_phase114c_post_audit_doc_check_w0214_w0416_w0417_w0420_and_cross_file
         "    /| Executes package-internal raw memory poke without requiring external `unsafe:` contract.\n" ++
         "    pub unsafe fn raw_poke(ptr_dst: *mut u8);\n" ++
         "}\n\n" ++
-        "/| Validates capitalized question prose after `: param:` and `=>` (`0` `W0214`).\n" ++
+        "/| Validates capitalized question prose after `: param:` and `=` (`0` `W0214`).\n" ++
         "/|\n" ++
         "/| : allow_empty: Empty? - When true, permits zero-length slices.\n" ++
-        "/| => Ready?: True once initialization completes.\n" ++
+        "/| = Ready?: True once initialization completes.\n" ++
         "pub fn is_prose_question_allowed(allow_empty: bool): bool => allow_empty;\n\n" ++
         "/| Resolves unambiguous unqualified `@from` variant and qualified colliding `@from` variant.\n" ++
         "/|\n" ++
         "/| : flag_val: Selector value.\n" ++
-        "/| => Validated value.\n" ++
+        "/| = Validated value.\n" ++
         "/| ! Left.SharedCollision: Left collision path.\n" ++
         "/| ! UniqueAlpha: Unambiguous `SubErrA` variant.\n" ++
         "/| ! UniqueBeta: Unambiguous `SubErrB` variant.\n" ++
@@ -9953,7 +9953,7 @@ test "test_phase114c_post_audit_doc_check_w0214_w0416_w0417_w0420_and_cross_file
         "/| : limit_val: u32 = 10 - Maximum count.\n" ++
         "/| : offset_val: = 0 - Starting offset.\n" ++
         "/| : box_opt: SpanBox? - Optional in-scope box.\n" ++
-        "/| => Decoded count.\n" ++
+        "/| = Decoded count.\n" ++
         "/| ! CliError.Io.PermissionDenied: Underlying IO permission failure.\n" ++
         "pub fn probe_w0214(limit_val: u32 = 10_u32, offset_val: u32 = 0_u32, box_opt: Option[SpanBox]): u32!CliError {\n" ++
         "    _ = box_opt;\n" ++
@@ -10311,21 +10311,21 @@ test "test_phase114c_post_audit_lsp_fmt_hole_named_arg_impl_self_transitive_err_
         "/|\n" ++
         "/| : base_val: Positional input.\n" ++
         "/| : scale_factor: Named `scale_factor` multiplier.\n" ++
-        "/| => Scaled product.\n" ++
+        "/| = Scaled product.\n" ++
         "pub fn apply_scale(base_val: u32, /, scale_factor: u32): u32 => base_val *| scale_factor;\n\n" ++
         "/| Consumes interpolated runtime format arguments.\n" ++
         "fn consume_fmt_args(_fmt_payload: FmtArgs): usize => 1_usize;\n\n" ++
         "/| Sends frame across transport.\n" ++
         "/|\n" ++
         "/| : seed_val: Input frame tag.\n" ++
-        "/| => Formatted status length.\n" ++
+        "/| = Formatted status length.\n" ++
         "/| ! Net.Io.BrokenPipe: Nested 2-level pipe failure.\n" ++
         "pub fn dispatch_frame(seed_val: u32): usize!ServiceError {\n" ++
         "    if seed_val == 0_u32 {\n" ++
         "        return .Err(ServiceError.Net(NetError.Io(RawIoError.BrokenPipe)));\n" ++
         "    }\n" ++
         "    let pkt_tag = net_err.PacketMeta { tag: seed_val }.tag;\n" ++
-        "    return .Ok(consume_fmt_args(f\"scaled={apply_scale(pkt_tag, scale_factor: 4_u32)} step={seed_val.with_prim_step()}\"));\n" ++
+        "    return .Ok(consume_fmt_args(f\"scaled={apply_scale(pkt_tag, scale_factor=4_u32)} step={seed_val.with_prim_step()}\"));\n" ++
         "}\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/app.cx", app_cx);
 
@@ -10382,7 +10382,7 @@ test "test_phase114c_post_audit_lsp_fmt_hole_named_arg_impl_self_transitive_err_
     const err_mid_io_pos = PosUtil.locate(app_cx, "! Net.Io.BrokenPipe:", "! Net.".len + 1);
     const err_leaf_pos = PosUtil.locate(app_cx, "! Net.Io.BrokenPipe:", "! Net.Io.".len + 2);
 
-    const hole_named_arg_pos = PosUtil.locate(app_cx, "scale_factor: 4_u32", 3);
+    const hole_named_arg_pos = PosUtil.locate(app_cx, "scale_factor=4_u32", 3);
     const holder_elem_pos = PosUtil.locate(app_cx, "Direct `Elem` slot", "Direct `".len + 1);
     const impl_elem_pos = PosUtil.locate(app_cx, "impl[ImplElem]", "impl[".len + 2);
 
@@ -10545,7 +10545,7 @@ test "test_phase114c_post_audit_lsp_fmt_hole_named_arg_impl_self_transitive_err_
     try std.testing.expect(std.mem.indexOf(u8, hover_hole_named, "```corex\\nscale_factor: u32\\n```") != null);
     try std.testing.expect(std.mem.indexOf(u8, hover_hole_named, "Named `scale_factor` multiplier.") != null);
     const ren_hole_named = findFrameByIdFragment(outcome.frames, "\"id\":41").?;
-    try std.testing.expect(std.mem.indexOf(u8, ren_hole_named, "scale_factor: factor_mul") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ren_hole_named, "scale_factor=factor_mul") == null);
     // Updates `: scale_factor:`, `` `scale_factor` `` (x2), `scale_factor: u32`, `* scale_factor`, and hole `scale_factor:` = 6 edits:
     try std.testing.expectEqual(@as(usize, 6), PosUtil.countSubstr(ren_hole_named, "\"newText\":\"factor_mul\""));
 

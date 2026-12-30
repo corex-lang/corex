@@ -28964,7 +28964,7 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
         \\extern "C" fn c_var_direct(fmt_ptr: *u8, ...): i32;
         \\
         \\@export
-        \\@link(name: "cx_c_entry", section: ".cx_ffi")
+        \\@link(name="cx_c_entry", section=".cx_ffi")
         \\pub fn exported_entry(val: i32): i32 {
         \\    if val < 0 {
         \\        @panic("abort across C frame");
@@ -29077,7 +29077,7 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
     // [3] SDK-less `aarch64-windows-msvc` `.obj` and `.lib` static archive emission:
     const arm64_src =
         \\@export
-        \\@link(name: "cx_arm64_llvm_add")
+        \\@link(name="cx_arm64_llvm_add")
         \\pub fn arm64_llvm_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val +% rhs_val;
         \\}
@@ -29137,7 +29137,7 @@ test "test_codegen_llvm_c_abi_variadic_freestanding_wasm_and_arm64_msvc" {
 test "test_dr24_codegen_llvm_packed_cap_align_inline_and_transparent_abi" {
     const allocator = std.testing.allocator;
     const dr24_src =
-        \\@repr(C, packed: 2)
+        \\@repr(C, packed=2)
         \\pub struct PackedCap2 {
         \\    pub a: u8,
         \\    pub b: u32,

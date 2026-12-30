@@ -3157,9 +3157,9 @@ fn auditBodyRedundantMoveCloneW0334(
                                             if (isCallSliceTypeAstTag(ast_ar.getNode(cand_arg).tag)) continue;
                                             var cur_arg = cand_arg;
                                             if (ast_ar.getNode(cur_arg).tag == .named_arg and
-                                                ast_ar.getNode(cur_arg).rhs.tag == .node)
+                                                ast_ar.getNode(cur_arg).lhs.tag == .node)
                                             {
-                                                cur_arg = NodeIndex.fromInt(ast_ar.getNode(cur_arg).rhs.payload);
+                                                cur_arg = NodeIndex.fromInt(ast_ar.getNode(cur_arg).lhs.payload);
                                             }
                                             if (cur_arg == best_mc_id) {
                                                 is_direct_call_arg = true;
@@ -4130,7 +4130,67 @@ fn emitTriviallyCopyPassByRefW0413(
                                         .replacement_id = .empty,
                                     });
                                 } else if (!is_recv_by_rel[rel]) {
-                                    const ref_repl = try std.fmt.allocPrint(out_arena, "&{s}", .{param_name});
+                                    const next_aid = NodeIndex.fromInt(a_i + 1);
+                                    const is_punned_kw_val = next_aid.asInt() < ast_ar.countNodes() and
+                                        ast_ar.isPunnedNamedArg(next_aid) and
+                                        ast_ar.getNode(next_aid).lhs.payload == a_i;
+                                    if (is_punned_kw_val) {
+                                        const pun_node = ast_ar.getNode(next_aid);
+                                        if (pun_node.rhs.tag == .token and
+                                            pun_node.rhs.payload < syn_ctx.tokens.countTokens())
+                                        {
+                                            const eq_tok_rec = syn_ctx.tokens.getToken(
+                                                TokenIndex.fromInt(pun_node.rhs.payload),
+                                            );
+                                            const eq_end = eq_tok_rec.byte_offset + eq_tok_rec.byte_len;
+                                            const ref_repl = try std.fmt.allocPrint(out_arena, "&{s}", .{param_name});
+                                            try body_edits.append(out_arena, .{
+                                                .file_id = srec.decl_span.file_id,
+                                                .start_byte = eq_end,
+                                                .end_byte = eq_end,
+                                                .replacement_id = try mut_interner.intern(ref_repl),
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    var is_shorthand_field = false;
+                                    {
+                                        const cst_ar = syn_ctx.cst;
+                                        const expr_cst = ast_ar.getCstOrigin(aid);
+                                        if (!expr_cst.isNone() and expr_cst.asInt() < cst_ar.countNodes()) {
+                                            const fi_cst: CstNodeIndex = if (cst_ar.getNode(expr_cst).kind == .field_init)
+                                                expr_cst
+                                            else if (expr_cst.asInt() > 0 and
+                                                cst_ar.getNode(CstNodeIndex.fromInt(expr_cst.asInt() - 1)).kind == .field_init)
+                                                CstNodeIndex.fromInt(expr_cst.asInt() - 1)
+                                            else
+                                                .none;
+                                            if (!fi_cst.isNone()) {
+                                                const fi_end = @min(
+                                                    @as(usize, fi_cst.asInt()) +
+                                                        @max(@as(usize, cst_ar.getNode(fi_cst).subtree_size), 1),
+                                                    cst_ar.countNodes(),
+                                                );
+                                                var has_colon = false;
+                                                var fc: usize = fi_cst.asInt() + 1;
+                                                while (fc < fi_end) : (fc += 1) {
+                                                    const fl = cst_ar.getNode(CstNodeIndex.fromInt(@intCast(fc)));
+                                                    if (fl.subtree_size <= 1 and !fl.token.isNone() and
+                                                        fl.token.asInt() < syn_ctx.tokens.countTokens() and
+                                                        syn_ctx.tokens.getToken(fl.token).kind == .colon)
+                                                    {
+                                                        has_colon = true;
+                                                        break;
+                                                    }
+                                                }
+                                                is_shorthand_field = !has_colon;
+                                            }
+                                        }
+                                    }
+                                    const ref_repl = if (is_shorthand_field)
+                                        try std.fmt.allocPrint(out_arena, "{s}: &{s}", .{ param_name, param_name })
+                                    else
+                                        try std.fmt.allocPrint(out_arena, "&{s}", .{param_name});
                                     try body_edits.append(out_arena, .{
                                         .file_id = srec.decl_span.file_id,
                                         .start_byte = id_tok.byte_offset,
@@ -27171,6 +27231,16 @@ fn remapConstPatLocals(
                 );
             }
         },
+        .repeat_pat => |rep| {
+            try remapConstPatLocals(
+                allocator,
+                rep.sub_pat,
+                source_store,
+                temp_store,
+                local_remap,
+                depth + 1,
+            );
+        },
         .tuple => |tup| {
             const safe_end = @min(tup.sub_start + tup.sub_len, temp_store.extra_data.items.len);
             var sub_i = tup.sub_start;
@@ -31228,7 +31298,7 @@ test "test_phase9_surface_drop_impl_and_link_ambient_policy_enforcement" {
 test "test_dr24_mir_sast_w0333_redundant_private_contracts_and_packed_proven_align" {
     const allocator = std.testing.allocator;
     const dr24_src =
-        \\@repr(C, packed: true, align: 64)
+        \\@repr(C, packed=true, align=64)
         \\pub struct AlignedPackedHdr {
         \\    pub first_word: u64,
         \\    pub tag: u8,

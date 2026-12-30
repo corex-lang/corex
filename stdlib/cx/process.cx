@@ -42,7 +42,7 @@ pub struct Stdio {
     /| Selected stream attachment mode.
     pub(pkg) kind: StdioKind,
     /| Owned OS file descriptor or `HANDLE` when `kind == .Fd` (invalid sentinel otherwise).
-    @expect(unused-pkg-visibility, reason: "inspected by cx.test SimReactor and process tests")
+    @expect(unused-pkg-visibility, reason="inspected by cx.test SimReactor and process tests")
     pub(pkg) owned_fd: RawOsFd,
 }
 
@@ -219,7 +219,7 @@ const PROC_SIM_EXIT: u8 = 5;
 const PROC_SIM_STILL_RUNNING: i64 = 0x1_0000_0000;
 
 /| UTF-16 `%%cd:~,%` sequence neutralizing `%` expansion in `cmd.exe /d /v:off /e:on /c`.
-const CMD_PERCENT_ESCAPE_UTF16: [u16; 8] = [
+const CMD_PERCENT_ESCAPE_UTF16: [u16; _] = [
     0x0025,
     0x0025,
     0x0063,
@@ -231,7 +231,7 @@ const CMD_PERCENT_ESCAPE_UTF16: [u16; 8] = [
 ];
 
 /| UTF-16 `/d /v:off /e:on /c "` prefix passed to `cmd.exe` in `Command.cmd_script`.
-const CMD_SCRIPT_SWITCHES_UTF16: [u16; 20] = [
+const CMD_SCRIPT_SWITCHES_UTF16: [u16; _] = [
     0x002F, 0x0064, 0x0020, 0x002F, 0x0076, 0x003A, 0x006F, 0x0066,
     0x0066, 0x0020, 0x002F, 0x0065, 0x003A, 0x006F, 0x006E, 0x0020,
     0x002F, 0x0063, 0x0020, 0x0022,
@@ -259,22 +259,22 @@ const WIN32_PIPE_BUF_HINT: u32 = 65_536;
 
 /| NUL-terminated UTF-16 `.exe\0` extension enforced by `SearchPathW` in `Command.new`.
 @cfg(target.os == "windows")
-const WIN32_DOT_EXE_UTF16: [u16; 5] = [0x002E, 0x0065, 0x0078, 0x0065, 0x0000];
+const WIN32_DOT_EXE_UTF16: [u16; _] = [0x002E, 0x0065, 0x0078, 0x0065, 0x0000];
 
 /| NUL-terminated UTF-16 `NUL\0` device path for `Stdio.null()` on Windows.
 @cfg(target.os == "windows")
-const WIN32_NUL_DEV_UTF16: [u16; 4] = [0x004E, 0x0055, 0x004C, 0x0000];
+const WIN32_NUL_DEV_UTF16: [u16; _] = [0x004E, 0x0055, 0x004C, 0x0000];
 
 /| NUL-terminated UTF-16 `SystemRoot\0` environment variable name used to locate `System32\cmd.exe`.
 @cfg(target.os == "windows")
-const WIN32_SYSTEM_ROOT_KEY_UTF16: [u16; 11] = [
+const WIN32_SYSTEM_ROOT_KEY_UTF16: [u16; _] = [
     0x0053, 0x0079, 0x0073, 0x0074, 0x0065, 0x006D, 0x0052, 0x006F,
     0x006F, 0x0074, 0x0000,
 ];
 
 /| UTF-16 `\System32\cmd.exe` suffix appended to `%SystemRoot%` (`17` code units).
 @cfg(target.os == "windows")
-const WIN32_SYS32_CMD_SUFFIX_UTF16: [u16; 17] = [
+const WIN32_SYS32_CMD_SUFFIX_UTF16: [u16; _] = [
     0x005C, 0x0053, 0x0079, 0x0073, 0x0074, 0x0065, 0x006D, 0x0033,
     0x0032, 0x005C, 0x0063, 0x006D, 0x0064, 0x002E, 0x0065, 0x0078,
     0x0065,
@@ -282,7 +282,7 @@ const WIN32_SYS32_CMD_SUFFIX_UTF16: [u16; 17] = [
 
 /| Fallback NUL-terminated UTF-16 `C:\Windows\System32\cmd.exe\0` path when `%SystemRoot%` is unset.
 @cfg(target.os == "windows")
-const WIN32_FALLBACK_CMD_UTF16: [u16; 28] = [
+const WIN32_FALLBACK_CMD_UTF16: [u16; _] = [
     0x0043, 0x003A, 0x005C, 0x0057, 0x0069, 0x006E, 0x0064, 0x006F,
     0x0077, 0x0073, 0x005C, 0x0053, 0x0079, 0x0073, 0x0074, 0x0065,
     0x006D, 0x0033, 0x0032, 0x005C, 0x0063, 0x006D, 0x0064, 0x002E,
@@ -291,18 +291,18 @@ const WIN32_FALLBACK_CMD_UTF16: [u16; 28] = [
 
 /| NUL-terminated UTF-16 `PATH\0` environment variable name used for safe Win32 executable lookup.
 @cfg(target.os == "windows")
-const WIN32_PATH_KEY_UTF16: [u16; 5] = [0x0050, 0x0041, 0x0054, 0x0048, 0x0000];
+const WIN32_PATH_KEY_UTF16: [u16; _] = [0x0050, 0x0041, 0x0054, 0x0048, 0x0000];
 
 /| UTF-16 `\System32` directory suffix appended to `%SystemRoot%` (`9` code units).
 @cfg(target.os == "windows")
-const WIN32_SYS32_DIR_SUFFIX_UTF16: [u16; 9] = [
+const WIN32_SYS32_DIR_SUFFIX_UTF16: [u16; _] = [
     0x005C, 0x0053, 0x0079, 0x0073, 0x0074, 0x0065, 0x006D, 0x0033,
     0x0032,
 ];
 
 /| Fallback UTF-16 `C:\Windows\System32;C:\Windows` system search path when `%SystemRoot%` is unset.
 @cfg(target.os == "windows")
-const WIN32_FALLBACK_SYS_DIRS_UTF16: [u16; 30] = [
+const WIN32_FALLBACK_SYS_DIRS_UTF16: [u16; _] = [
     0x0043, 0x003A, 0x005C, 0x0057, 0x0069, 0x006E, 0x0064, 0x006F,
     0x0077, 0x0073, 0x005C, 0x0053, 0x0079, 0x0073, 0x0074, 0x0065,
     0x006D, 0x0033, 0x0032, 0x003B, 0x0043, 0x003A, 0x005C, 0x0057,
@@ -541,7 +541,7 @@ fn is_windows_batch_wtf16(wpath: &[u16], /): bool {
 }
 
 /| Returns `true` if `candidate` (`str`, `&[u8]`, or `Path`) targets a Windows `.bat` or `.cmd` batch file.
-@expect(unused-pkg-visibility, reason: "used by cross-OS BatBadBut security tests")
+@expect(unused-pkg-visibility, reason="used by cross-OS BatBadBut security tests")
 pub(pkg) fn is_windows_batch_path[P: str | &[u8] | Path](candidate: P, /): bool {
     return is_windows_batch_bytes(candidate.as_bytes());
 }
@@ -572,7 +572,7 @@ fn append_wtf8_as_wtf16(src: &[u8], out_u16: &mut Vec[u16], /): unit!IoError {
     if src.len() <= 512_usize {
         var stack_buf: [u16; 512] = [0_u16; 512];
         let written: usize = encode_wtf8_to_wtf16(src, &mut stack_buf) catch {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         };
         if written <= 512_usize {
             out_u16.extend_from_slice(stack_buf[0..written]);
@@ -582,7 +582,7 @@ fn append_wtf8_as_wtf16(src: &[u8], out_u16: &mut Vec[u16], /): unit!IoError {
     var dyn_buf = Vec[u16].new();
     grow_zeroed_u16(&mut dyn_buf, src.len());
     let written: usize = encode_wtf8_to_wtf16(src, dyn_buf.as_mut_slice()) catch {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
     };
     let dyn_slice: &[u16] = dyn_buf.as_slice();
     if written <= dyn_slice.len() {
@@ -608,7 +608,7 @@ fn quote_msvcrt_arg_wtf16(arg_wtf16: &[u16], out: &mut Vec[u16], /): unit!IoErro
     while scan_i < arg_len {
         let ch: u16 = unit_at_u16(arg_wtf16, scan_i);
         if ch == 0x0000_u16 {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
         if ch < 64_u16 and ((MSVCRT_QUOTE_LO_MASK >> (ch as u64)) & 1_u64) != 0_u64 {
             needs_quotes = true;
@@ -682,10 +682,10 @@ fn append_cmd_escaped_token_wtf16(
     while scan_i < token_len {
         let ch: u16 = unit_at_u16(token_u16, scan_i);
         if ch == 0x0000_u16 or ch == 0x000A_u16 or ch == 0x000D_u16 {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
         if forbid_quotes and ch == 0x0022_u16 {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
         if needs_cmd_quotes_u16(ch) {
             use_quotes = true;
@@ -756,7 +756,7 @@ fn escape_cmd_exe_script_line(
 ): unit!IoError {
     let batch_bytes: &[u8] = batch_path.as_os_bytes();
     if batch_bytes.is_empty() {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
     }
     var scratch_u16 = Vec[u16].new();
     append_wtf8_as_wtf16(batch_bytes, &mut scratch_u16)?;
@@ -788,33 +788,33 @@ fn validate_command_common(
     /,
 ): unit!IoError {
     if program_bytes.is_empty() or contains_nul_byte(program_bytes) {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
     }
     if allow_windows_batch and contains_crlf_or_quote(program_bytes, true) {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
     }
     for &arg_buf in args_slice {
         let raw_arg: &[u8] = arg_buf.as_os_bytes();
         if contains_nul_byte(raw_arg) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
         if allow_windows_batch and contains_crlf_or_quote(raw_arg, true) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
     }
     if cwd_opt.* is .Some(&cwd_buf) {
         let cwd_bytes: &[u8] = cwd_buf.as_os_bytes();
         if cwd_bytes.is_empty() or contains_nul_byte(cwd_bytes) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
     }
     for &ovr in env_overrides {
         let key_bytes: &[u8] = ovr.key.as_bytes();
         if key_bytes.is_empty() or contains_nul_or_eq(key_bytes) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
         if ovr.val is .Some(&val_str) and contains_nul_byte(val_str.as_bytes()) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Spawn));
         }
     }
     return .Ok(());
@@ -852,7 +852,7 @@ fn contains_crlf_or_quote(bytes: &[u8], reject_quote: bool, /): bool {
 
 // -------------------- SimReactor Dispatch ---------------------
 /| Submits a `SIM_OP_PROC_OP` descriptor to `context.reactor.vtable.submit_io` (`SIM_UNHANDLED_SENTINEL` when inactive).
-@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[ffi, unsafe_op, indirect_opaque])
 fn submit_reactor_proc_op(
     sub_op: u8,
     fd_or_pid: i32,
@@ -952,7 +952,7 @@ fn try_sim_spawn_child(
     }
     if sim_rc < 0_i64 {
         let fault_code = (0_i64 -% sim_rc) as% i32;
-        return .Some(.Err(IoError.from_raw_os(fault_code, domain: .SimFault, op: .Spawn)));
+        return .Some(.Err(IoError.from_raw_os(fault_code, domain=.SimFault, op=.Spawn)));
     }
     let child_in: ChildStdin? = if req.out_stdin_fd >= 0_i32 {
         .Some(ChildStdin { file: File.from_raw_fd(sim_fd_to_raw_os_fd(req.out_stdin_fd)) })
@@ -993,11 +993,11 @@ fn sim_wait_or_kill_child(pid: u32, sub_op: u8, /): ExitStatus!IoError {
         0_usize,
     );
     if sim_rc == SIM_UNHANDLED_SENTINEL {
-        return .Err(IoError.from_kind(.Unsupported, op: .Wait));
+        return .Err(IoError.from_kind(.Unsupported, op=.Wait));
     }
     if sim_rc < 0_i64 {
         let fault_code = (0_i64 -% sim_rc) as% i32;
-        return .Err(IoError.from_raw_os(fault_code, domain: .SimFault, op: .Wait));
+        return .Err(IoError.from_raw_os(fault_code, domain=.SimFault, op=.Wait));
     }
     return .Ok(exit_status_from_sim_code((sim_rc & 0xFFFF_FFFF_i64) as% i32));
 }
@@ -1011,14 +1011,14 @@ fn sim_try_wait_child(pid: u32, /): ExitStatus?!IoError {
         0_usize,
     );
     if sim_rc == SIM_UNHANDLED_SENTINEL {
-        return .Err(IoError.from_kind(.Unsupported, op: .Wait));
+        return .Err(IoError.from_kind(.Unsupported, op=.Wait));
     }
     if sim_rc == PROC_SIM_STILL_RUNNING {
         return .Ok(.None);
     }
     if sim_rc < 0_i64 {
         let fault_code = (0_i64 -% sim_rc) as% i32;
-        return .Err(IoError.from_raw_os(fault_code, domain: .SimFault, op: .Wait));
+        return .Err(IoError.from_raw_os(fault_code, domain=.SimFault, op=.Wait));
     }
     return .Ok(.Some(exit_status_from_sim_code((sim_rc & 0xFFFF_FFFF_i64) as% i32)));
 }
@@ -1042,7 +1042,7 @@ fn grow_zeroed_u64(out_vec: &mut Vec[u64], target_len: usize, /) {
 }
 
 /| Computes UTF-16 C-string length of `wstr_ptr` bounded at `max_units`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[unsafe_op])
 fn bounded_wstr_len(wstr_ptr: *u16, max_units: usize, /): usize {
     if wstr_ptr.is_null() {
         return 0_usize;
@@ -1125,7 +1125,7 @@ fn should_probe_explicit_exe(wpath: &[u16], /): bool {
 }
 
 /| Builds a NUL-terminated UTF-16 `%PATH%;%SystemRoot%\System32;%SystemRoot%` search list excluding parent CWD.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn build_win32_safe_search_path(): Vec[u16] {
     var out = Vec[u16].new();
     let path_key: &[u16] = &WIN32_PATH_KEY_UTF16;
@@ -1182,7 +1182,7 @@ fn build_win32_safe_search_path(): Vec[u16] {
 }
 
 /| Runs a single bounded `SearchPathW` probe into `resolved` (growing once up to `32,767` UTF-16 units).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn win32_search_once(
     search_dir_opt: *u16,
     file_z_ptr: *u16,
@@ -1246,7 +1246,7 @@ fn win32_probe_program_in(
 }
 
 /| Resolves `prog_z` strictly (`cwd_z_opt` first when set, dotted-stem `.exe` support, never `.bat`/`.cmd`).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn win32_resolve_exe_strict(prog_z: &[u16], cwd_z_opt: *u16, /): Vec[u16]!IoError {
     let dot_exe_slice: &[u16] = &WIN32_DOT_EXE_UTF16;
     let dot_exe_ptr: *u16 = dot_exe_slice.as_ptr();
@@ -1334,19 +1334,19 @@ fn win32_resolve_exe_strict(prog_z: &[u16], cwd_z_opt: *u16, /): Vec[u16]!IoErro
             sys.windows.win32_get_last_error()
         };
         let eff_err: u32 = if win_err == 0_u32 => sys.windows.ERROR_FILE_NOT_FOUND else win_err;
-        return .Err(IoError.from_raw_os(@bit_cast[i32](eff_err), domain: .Win32Error, op: .Spawn));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](eff_err), domain=.Win32Error, op=.Spawn));
     }
     resolved.truncate((res_len as usize) +% 1_usize);
     let no_nul_len = res_len as usize;
     let res_slice: &[u16] = resolved.as_slice();
     if no_nul_len <= res_slice.len() and is_windows_batch_wtf16(res_slice[0..no_nul_len]) {
-        return .Err(IoError.from_kind(.InvalidScriptExtension, op: .Spawn));
+        return .Err(IoError.from_kind(.InvalidScriptExtension, op=.Spawn));
     }
     return .Ok(own resolved);
 }
 
 /| Resolves `%SystemRoot%\System32\cmd.exe` as a NUL-terminated `Vec[u16]` for `Command.cmd_script`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn win32_resolve_system_cmd_exe(): Vec[u16] {
     let sys_root_key: &[u16] = &WIN32_SYSTEM_ROOT_KEY_UTF16;
     var root_buf: [u16; 264] = [0_u16; 264];
@@ -1401,7 +1401,7 @@ fn cmp_utf16_env_key(lhs: &[u16], rhs: &[u16], /): i32 {
 }
 
 /| Builds a sorted, double-NUL-terminated UTF-16 environment block on Windows (`STD-02` §3.5B).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn build_win32_env_block_utf16(
     env_clear_all: bool,
     env_overrides: &[EnvOverride],
@@ -1557,7 +1557,7 @@ fn build_win32_env_block_utf16(
 }
 
 /| Opens an inheritable `NUL` handle on Windows (returning raw `usize` bits) for `Stdio.null()`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn open_win32_nul_inheritable(): usize!IoError {
     let nul_dev: [u16; 4] = WIN32_NUL_DEV_UTF16;
     let sa = sys.windows.Win32SecurityAttributes {
@@ -1580,13 +1580,13 @@ fn open_win32_nul_inheritable(): usize!IoError {
         let win_err: u32 = unsafe {
             sys.windows.win32_get_last_error()
         };
-        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain: .Win32Error, op: .Spawn));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain=.Win32Error, op=.Spawn));
     }
     return .Ok(nul_h.addr());
 }
 
 /| Creates a `(read_handle, write_handle)` pipe on Windows with only the child's side marked inheritable.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn create_win32_stdio_pipe(child_reads: bool, /): (*mut opaque, *mut opaque)!IoError {
     let sa = sys.windows.Win32SecurityAttributes {
         byte_length: @size_of[sys.windows.Win32SecurityAttributes]() as% u32,
@@ -1602,7 +1602,7 @@ fn create_win32_stdio_pipe(child_reads: bool, /): (*mut opaque, *mut opaque)!IoE
         let win_err: u32 = unsafe {
             sys.windows.win32_get_last_error()
         };
-        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain: .Win32Error, op: .Spawn));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain=.Win32Error, op=.Spawn));
     }
     let parent_end: *mut opaque = if child_reads => wr_h else rd_h;
     let ok_inh: i32 = unsafe {
@@ -1614,23 +1614,23 @@ fn create_win32_stdio_pipe(child_reads: bool, /): (*mut opaque, *mut opaque)!IoE
         };
         close_raw_fd_if_valid(rd_h);
         close_raw_fd_if_valid(wr_h);
-        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain: .Win32Error, op: .Spawn));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain=.Win32Error, op=.Spawn));
     }
     return .Ok((rd_h, wr_h));
 }
 
 /| Reads `GetLastError()` on Windows and wraps it into an `IoError` (`ERROR_GEN_FAILURE = 31` fallback if `0`).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn last_win32_io_error(op: IoOp, /): IoError {
     let win_err: u32 = unsafe {
         sys.windows.win32_get_last_error()
     };
     let eff_err: u32 = if win_err == 0_u32 => 31_u32 else win_err;
-    return IoError.from_raw_os(@bit_cast[i32](eff_err), domain: .Win32Error, op: op);
+    return IoError.from_raw_os(@bit_cast[i32](eff_err), domain=.Win32Error, op=);
 }
 
 /| Clears `HANDLE_FLAG_INHERIT` (`0`) on `handles[0..count]` whose inheritance flag was temporarily enabled for `CreateProcessW`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn restore_win32_handle_inherit_flags(handles: &[*mut opaque; 3], count: usize, /) {
     var i: usize = 0;
     while i < count and i < 3_usize {
@@ -1649,7 +1649,7 @@ fn restore_win32_handle_inherit_flags(handles: &[*mut opaque; 3], count: usize, 
 }
 
 /| Deduplicates inheritable stdio handles for `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, recording temporarily toggled flags.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn collect_win32_inheritable_handles(
     h_in: *mut opaque,
     h_out: *mut opaque,
@@ -1749,7 +1749,7 @@ fn close_win32_handle_array(handles: &[*mut opaque; 6], count: usize, /) {
 }
 
 /| Spawns a hardened Win32 child process via `CreateProcessW` + `STARTUPINFOEXW` (`STD-02` §3.5B).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_spawn_child(
     program: &PathBuf,
     args_slice: &[PathBuf],
@@ -1815,7 +1815,7 @@ fn host_spawn_child(
         let prog_no_nul: usize = prog_slice.len() -| 1_usize;
         if prog_no_nul <= prog_slice.len() and is_windows_batch_wtf16(prog_slice[0..prog_no_nul]) {
             close_win32_handle_array(&owned_cleanup, cleanup_n);
-            return .Err(IoError.from_kind(.InvalidScriptExtension, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidScriptExtension, op=.Spawn));
         }
         resolved_app = win32_resolve_exe_strict(prog_slice, cwd_ptr) catch |err| {
             close_win32_handle_array(&owned_cleanup, cleanup_n);
@@ -2082,7 +2082,7 @@ fn host_spawn_child(
         close_raw_fd_if_valid(parent_pipes[1]);
         close_raw_fd_if_valid(parent_pipes[2]);
         let eff_err: u32 = if spawn_err == 0_u32 => sys.windows.ERROR_FILE_NOT_FOUND else spawn_err;
-        return .Err(IoError.from_raw_os(@bit_cast[i32](eff_err), domain: .Win32Error, op: .Spawn));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](eff_err), domain=.Win32Error, op=.Spawn));
     }
 
     close_raw_fd_if_valid(proc_info.thread_handle);
@@ -2116,11 +2116,11 @@ fn host_spawn_child(
 }
 
 /| Waits indefinitely for Win32 `os_handle` to exit, reads `GetExitCodeProcess`, and closes `os_handle`.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     _ = pid;
     if not is_valid_raw_os_fd(os_handle) {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Wait));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Wait));
     }
     let wait_rc: u32 = unsafe {
         sys.windows.win32_wait_for_single_object(os_handle, sys.windows.INFINITE_TIMEOUT)
@@ -2130,7 +2130,7 @@ fn host_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
             sys.windows.win32_get_last_error()
         };
         close_raw_fd_if_valid(os_handle);
-        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain: .Win32Error, op: .Wait));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain=.Win32Error, op=.Wait));
     }
     var exit_dword: u32 = 0;
     let ok_code: i32 = unsafe {
@@ -2145,18 +2145,18 @@ fn host_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     };
     close_raw_fd_if_valid(os_handle);
     if ok_code == 0 {
-        return .Err(IoError.from_raw_os(@bit_cast[i32](code_err), domain: .Win32Error, op: .Wait));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](code_err), domain=.Win32Error, op=.Wait));
     }
     return .Ok(ExitStatus { raw_status: @bit_cast[i32](exit_dword) });
 }
 
 /| Checks non-blockingly (`timeout = 0`) whether Win32 `os_handle` has exited, closing `os_handle` on completion.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoError {
     _ = pid;
     let cur_h: RawOsFd = os_handle.*;
     if not is_valid_raw_os_fd(cur_h) {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Wait));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Wait));
     }
     let wait_rc: u32 = unsafe {
         sys.windows.win32_wait_for_single_object(cur_h, 0_u32)
@@ -2168,7 +2168,7 @@ fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoErro
         let win_err: u32 = unsafe {
             sys.windows.win32_get_last_error()
         };
-        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain: .Win32Error, op: .Wait));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](win_err), domain=.Win32Error, op=.Wait));
     }
     var exit_dword: u32 = 0;
     let ok_code: i32 = unsafe {
@@ -2184,16 +2184,16 @@ fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoErro
     close_raw_fd_if_valid(cur_h);
     os_handle.* = invalid_raw_os_fd();
     if ok_code == 0 {
-        return .Err(IoError.from_raw_os(@bit_cast[i32](code_err), domain: .Win32Error, op: .Wait));
+        return .Err(IoError.from_raw_os(@bit_cast[i32](code_err), domain=.Win32Error, op=.Wait));
     }
     return .Ok(.Some(ExitStatus { raw_status: @bit_cast[i32](exit_dword) }));
 }
 
 /| Terminates Win32 `os_handle` (`TerminateProcess(1)`) and reaps its exit status, tolerating already-exited races.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     if not is_valid_raw_os_fd(os_handle) {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Wait));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Wait));
     }
     let ok_term: i32 = unsafe {
         sys.windows.win32_terminate_process(os_handle, 1_u32)
@@ -2208,7 +2208,7 @@ fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError
         if not already_done and term_err != sys.windows.ERROR_ACCESS_DENIED {
             close_raw_fd_if_valid(os_handle);
             return .Err(
-                IoError.from_raw_os(@bit_cast[i32](term_err), domain: .Win32Error, op: .Wait),
+                IoError.from_raw_os(@bit_cast[i32](term_err), domain=.Win32Error, op=.Wait),
             );
         }
     }
@@ -2216,7 +2216,7 @@ fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError
 }
 
 /| Returns `true` when Win32 `pipe_handle` has `>= 1` queued bytes or reached EOF (`FSCTL_PIPE_PEEK`).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn win32_pipe_has_data_or_eof(pipe_handle: RawOsFd, /): bool {
     if not is_valid_raw_os_fd(pipe_handle) {
         return true;
@@ -2244,7 +2244,7 @@ fn win32_pipe_has_data_or_eof(pipe_handle: RawOsFd, /): bool {
 
 // -------------------- POSIX Spawn Backend ---------------------
 /| Reads current thread `errno` on Linux (`EIO` fallback if null).
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_last_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.linux.linux_errno_location()
@@ -2258,7 +2258,7 @@ fn posix_last_errno(): i32 {
 }
 
 /| Reads current thread `errno` on macOS Darwin (`EIO` fallback if null).
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_last_errno(): i32 {
     let ptr: *mut i32 = unsafe {
         sys.macos.darwin_errno_location()
@@ -2296,7 +2296,7 @@ fn posix_esrch_code(): i32 {
 }
 
 /| Opens `/dev/null` with `O_RDWR | O_CLOEXEC` on Linux.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_open_dev_null(): i32!IoError {
     let fd: i32 = unsafe {
         sys.linux.linux_openat_mode(
@@ -2307,13 +2307,13 @@ fn posix_open_dev_null(): i32!IoError {
         )
     };
     if fd < 0_i32 {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     return .Ok(fd);
 }
 
 /| Opens `/dev/null` with `O_RDWR | O_CLOEXEC` on macOS.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_open_dev_null(): i32!IoError {
     let fd: i32 = unsafe {
         sys.macos.darwin_openat_mode(
@@ -2324,33 +2324,33 @@ fn posix_open_dev_null(): i32!IoError {
         )
     };
     if fd < 0_i32 {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     return .Ok(fd);
 }
 
 /| Creates an atomic `O_CLOEXEC` `(read_fd, write_fd)` pipe pair on Linux.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_create_cloexec_pipe(): (i32, i32)!IoError {
     var fds: [i32; 2] = [-1_i32, -1_i32];
     let rc: i32 = unsafe {
         sys.linux.linux_pipe2(&raw mut fds[0], sys.linux.O_CLOEXEC)
     };
     if rc != 0_i32 {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     return .Ok((fds[0], fds[1]));
 }
 
 /| Creates a `(read_fd, write_fd)` pipe pair with `FD_CLOEXEC` set on both ends on macOS.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_create_cloexec_pipe(): (i32, i32)!IoError {
     var fds: [i32; 2] = [-1_i32, -1_i32];
     let rc: i32 = unsafe {
         sys.macos.darwin_pipe(&raw mut fds[0])
     };
     if rc != 0_i32 {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     let rc0: i32 = unsafe {
         sys.macos.darwin_fcntl_int(fds[0], DARWIN_F_SETFD, DARWIN_FD_CLOEXEC)
@@ -2362,31 +2362,31 @@ fn posix_create_cloexec_pipe(): (i32, i32)!IoError {
         let err_code: i32 = posix_last_errno();
         close_raw_fd_if_valid(fds[0]);
         close_raw_fd_if_valid(fds[1]);
-        return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Spawn));
     }
     return .Ok((fds[0], fds[1]));
 }
 
 /| Duplicates `src_fd` to `>= 3` with `FD_CLOEXEC` on Linux so `dup2(src, 0..2)` always clears `FD_CLOEXEC`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_dup_above_stderr(src_fd: i32, /): i32!IoError {
     let rc: isize = unsafe {
         sys.linux.linux_syscall(LINUX_SYS_FCNTL, src_fd, LINUX_F_DUPFD_CLOEXEC, 3_i32)
     };
     if rc < 0_isize {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     return .Ok(rc as% i32);
 }
 
 /| Duplicates `src_fd` to `>= 3` with `FD_CLOEXEC` on macOS so `dup2(src, 0..2)` always clears `FD_CLOEXEC`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_dup_above_stderr(src_fd: i32, /): i32!IoError {
     let rc: i32 = unsafe {
         sys.macos.darwin_fcntl_int(src_fd, DARWIN_F_DUPFD_CLOEXEC, 3_i32)
     };
     if rc < 0_i32 {
-        return .Err(IoError.from_raw_os(posix_last_errno(), domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(posix_last_errno(), domain=.PosixErrno, op=.Spawn));
     }
     return .Ok(rc);
 }
@@ -2432,7 +2432,7 @@ fn close_posix_fd_array(fds: &[i32; 16], count: usize, /) {
 }
 
 /| Computes C-string length of non-null `cstr_ptr` bounded at `max_bytes`.
-@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn bounded_cstr_len(cstr_ptr: *u8, max_bytes: usize, /): usize {
     if cstr_ptr.is_null() {
         return 0_usize;
@@ -2492,11 +2492,11 @@ fn apply_posix_env_overrides(entries: &mut Vec[Vec[u8]], env_overrides: &[EnvOve
 }
 
 /| Process-global POSIX `char **environ` pointer on Linux (`glibc` and `musl`).
-@cfg(target.os == "linux") @link(name: "environ")
+@cfg(target.os == "linux") @link(name="environ")
 extern "C" var linux_environ: *mut *mut u8;
 
 /| Snapshots active `KEY=VAL` environment entries on Linux via POSIX `environ`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn collect_posix_parent_env(entries: &mut Vec[Vec[u8]], /) {
     let env_vec: *mut *mut u8 = unsafe {
         linux_environ
@@ -2528,7 +2528,7 @@ fn collect_posix_parent_env(entries: &mut Vec[Vec[u8]], /) {
 }
 
 /| Snapshots active `KEY=VAL` environment entries on macOS via `_NSGetEnviron()`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn collect_posix_parent_env(entries: &mut Vec[Vec[u8]], /) {
     let env_slot: *mut *mut *mut u8 = unsafe {
         sys.macos.darwin_ns_get_environ()
@@ -2566,7 +2566,7 @@ fn collect_posix_parent_env(entries: &mut Vec[Vec[u8]], /) {
 }
 
 /| Packs NUL-terminated strings into a single immutable-address `slab` + `ptrs` vector ending with `null`.
-@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn pack_cstr_pointer_table(
     items: &[Vec[u8]],
     slab_out: &mut Vec[u8],
@@ -2598,7 +2598,7 @@ fn pack_cstr_pointer_table(
 }
 
 /| Invokes `posix_spawn` / `posix_spawnp` with `PosixSpawnFileActions` on Linux.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn exec_posix_spawn_actions(
     prog_cstr: *u8,
     has_slash: bool,
@@ -2691,7 +2691,7 @@ fn exec_posix_spawn_actions(
 }
 
 /| Invokes `posix_spawn` / `posix_spawnp` with `PosixSpawnFileActions` on macOS Darwin.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn exec_posix_spawn_actions(
     prog_cstr: *u8,
     has_slash: bool,
@@ -2784,7 +2784,7 @@ fn exec_posix_spawn_actions(
 }
 
 /| Spawns a POSIX child process on Linux or macOS (`O_CLOEXEC` pipes + `posix_spawn` / `posix_spawnp`).
-@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux" or target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_spawn_child(
     program: &PathBuf,
     args_slice: &[PathBuf],
@@ -3061,7 +3061,7 @@ fn host_spawn_child(
         close_raw_fd_if_valid(parent_pipes[0]);
         close_raw_fd_if_valid(parent_pipes[1]);
         close_raw_fd_if_valid(parent_pipes[2]);
-        return .Err(IoError.from_raw_os(spawn_rc, domain: .PosixErrno, op: .Spawn));
+        return .Err(IoError.from_raw_os(spawn_rc, domain=.PosixErrno, op=.Spawn));
     }
 
     let out_stdin: ChildStdin? = if parent_pipes[0] >= 0_i32 {
@@ -3094,7 +3094,7 @@ fn host_spawn_child(
 }
 
 /| Calls `waitpid` on Linux (`options = 0` or `WNOHANG`), retrying transparently on `EINTR`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_waitpid_retry(child_pid: i32, wait_opts: i32, status_out: &mut i32, /): i32!IoError {
     while true {
         let rc: i32 = unsafe {
@@ -3107,13 +3107,13 @@ fn posix_waitpid_retry(child_pid: i32, wait_opts: i32, status_out: &mut i32, /):
         if err_code == posix_eintr_code() {
             continue;
         }
-        return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Wait));
+        return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Wait));
     }
     return .Ok(0_i32);
 }
 
 /| Calls `waitpid` on macOS (`options = 0` or `WNOHANG`), retrying transparently on `EINTR`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_waitpid_retry(child_pid: i32, wait_opts: i32, status_out: &mut i32, /): i32!IoError {
     while true {
         let rc: i32 = unsafe {
@@ -3126,7 +3126,7 @@ fn posix_waitpid_retry(child_pid: i32, wait_opts: i32, status_out: &mut i32, /):
         if err_code == posix_eintr_code() {
             continue;
         }
-        return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Wait));
+        return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Wait));
     }
     return .Ok(0_i32);
 }
@@ -3153,7 +3153,7 @@ fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoErro
 }
 
 /| Sends `SIGKILL` (`9`) on Linux and reaps `pid` via `waitpid`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     let target_pid = @bit_cast[i32](pid);
     let kill_rc: i32 = unsafe {
@@ -3162,14 +3162,14 @@ fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError
     if kill_rc != 0_i32 {
         let err_code: i32 = posix_last_errno();
         if err_code != posix_esrch_code() {
-            return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Wait));
+            return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Wait));
         }
     }
     return host_wait_child(pid, os_handle);
 }
 
 /| Sends `SIGKILL` (`9`) on macOS and reaps `pid` via `waitpid`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     let target_pid = @bit_cast[i32](pid);
     let kill_rc: i32 = unsafe {
@@ -3178,7 +3178,7 @@ fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError
     if kill_rc != 0_i32 {
         let err_code: i32 = posix_last_errno();
         if err_code != posix_esrch_code() {
-            return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Wait));
+            return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Wait));
         }
     }
     return host_wait_child(pid, os_handle);
@@ -3217,7 +3217,7 @@ fn host_spawn_child(
     if err_kind == .Fd {
         close_raw_fd_if_valid(err_owned_fd);
     }
-    return .Err(IoError.from_kind(.Unsupported, op: .Spawn));
+    return .Err(IoError.from_kind(.Unsupported, op=.Spawn));
 }
 
 /| Host `wait` stub returning `.Unsupported` on WASI and freestanding targets.
@@ -3225,7 +3225,7 @@ fn host_spawn_child(
 fn host_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     _ = pid;
     close_raw_fd_if_valid(os_handle);
-    return .Err(IoError.from_kind(.Unsupported, op: .Wait));
+    return .Err(IoError.from_kind(.Unsupported, op=.Wait));
 }
 
 /| Host `try_wait` stub returning `.Unsupported` on WASI and freestanding targets.
@@ -3233,7 +3233,7 @@ fn host_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
 fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoError {
     _ = pid;
     _ = os_handle;
-    return .Err(IoError.from_kind(.Unsupported, op: .Wait));
+    return .Err(IoError.from_kind(.Unsupported, op=.Wait));
 }
 
 /| Host `kill_and_wait` stub returning `.Unsupported` on WASI and freestanding targets.
@@ -3241,7 +3241,7 @@ fn host_try_wait_child(pid: u32, os_handle: &mut RawOsFd, /): ExitStatus?!IoErro
 fn host_kill_and_wait_child(pid: u32, os_handle: RawOsFd, /): ExitStatus!IoError {
     _ = pid;
     close_raw_fd_if_valid(os_handle);
-    return .Err(IoError.from_kind(.Unsupported, op: .Wait));
+    return .Err(IoError.from_kind(.Unsupported, op=.Wait));
 }
 
 // ------------------- Concurrent Pipe Drain --------------------
@@ -3266,7 +3266,7 @@ fn read_single_pipe_step(
             return .Ok(true);
         }
         if read_n > max_output_bytes -| total_bytes.* {
-            return .Err(IoError.from_kind(.StreamTooLong, op: .Read));
+            return .Err(IoError.from_kind(.StreamTooLong, op=.Read));
         }
         total_bytes.* +%= read_n;
         dst.extend_from_slice(out_buf.filled());
@@ -3293,7 +3293,7 @@ fn drain_pipe_until_eof(
 }
 
 /| Polls two open POSIX pipe descriptors (`poll(fds, 2, -1)`) on Linux, retrying on `EINTR`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_poll_two_pipes(fd0: i32, fd1: i32, /): (i16, i16)!IoError {
     var fds: [sys.linux.PosixPollFd; 2] = [
         sys.linux.PosixPollFd { file_desc: fd0, events: sys.linux.POLLIN, revents: 0 },
@@ -3312,13 +3312,13 @@ fn posix_poll_two_pipes(fd0: i32, fd1: i32, /): (i16, i16)!IoError {
         if err_code == posix_eintr_code() {
             continue;
         }
-        return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Read));
+        return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Read));
     }
     return .Ok((0_i16, 0_i16));
 }
 
 /| Polls two open POSIX pipe descriptors (`poll(fds, 2, -1)`) on macOS, retrying on `EINTR`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn posix_poll_two_pipes(fd0: i32, fd1: i32, /): (i16, i16)!IoError {
     var fds: [sys.macos.PosixPollFd; 2] = [
         sys.macos.PosixPollFd { file_desc: fd0, events: sys.macos.POLLIN, revents: 0 },
@@ -3337,13 +3337,13 @@ fn posix_poll_two_pipes(fd0: i32, fd1: i32, /): (i16, i16)!IoError {
         if err_code == posix_eintr_code() {
             continue;
         }
-        return .Err(IoError.from_raw_os(err_code, domain: .PosixErrno, op: .Read));
+        return .Err(IoError.from_raw_os(err_code, domain=.PosixErrno, op=.Read));
     }
     return .Ok((0_i16, 0_i16));
 }
 
 /| Drains `out_pipe` and `err_pipe` concurrently without deadlock on Windows (`FSCTL_PIPE_PEEK` + 1 ms `WaitForSingleObject`).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn drain_dual_pipes_host(
     os_handle: RawOsFd,
     out_pipe: &mut ChildStdout,
@@ -3514,7 +3514,7 @@ impl Stdio {
     }
 
     /| Consumes an unused `@linear Stdio`, closing `owned_fd` iff `kind == .Fd`.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn discard_unused(own self) {
         let Stdio { kind, owned_fd } = own self;
         if kind == .Fd {
@@ -3534,7 +3534,7 @@ impl TrivialDrop for ExitStatus {}
 
 impl ExitStatus {
     /| Wraps a platform-raw status word (`waitpid` status on POSIX, exit `DWORD` on Windows) into `ExitStatus`.
-    @expect(unused-pkg-visibility, reason: "used by cx.test SimReactor and cross-OS unit tests")
+    @expect(unused-pkg-visibility, reason="used by cx.test SimReactor and cross-OS unit tests")
     pub(pkg) fn from_raw(raw_status: i32, /): ExitStatus {
         return ExitStatus { raw_status };
     }
@@ -3610,13 +3610,13 @@ impl Debug for ExitStatus {
 // ------------------ Child Handles & Command -------------------
 impl ChildStdin {
     /| Writes a non-empty prefix of `buf` to the child's `stdin` pipe and returns bytes accepted.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn write(&mut self, buf: &[u8], /): usize!IoError {
         return self.file.write(buf);
     }
 
     /| Writes all bytes in `buf` to the child's `stdin` pipe.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn write_all(&mut self, buf: &[u8], /): unit!IoError {
         return self.file.write_all(buf);
     }
@@ -3626,7 +3626,7 @@ impl ChildStdin {
     pub fn as_writer(&mut self): Writer => self.file.as_writer();
 
     /| Closes the parent write end of the child's `stdin` pipe so the child observes EOF.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn close(own self) {
         let ChildStdin { file } = own self;
         (own file).close();
@@ -3642,13 +3642,13 @@ impl Scoped for ChildStdin {
 
 impl ChildStdout {
     /| Reads available bytes from the child pipe into uninitialized `out` without `memset` (`0` = EOF).
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn read_out(&mut self, out: &mut OutBuf, /): usize!IoError {
         return self.file.read_out(out);
     }
 
     /| Reads available bytes from the child pipe into `buf` (`0` = EOF).
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn read(&mut self, buf: &mut [u8], /): usize!IoError {
         if buf.is_empty() {
             return .Ok(0_usize);
@@ -3662,7 +3662,7 @@ impl ChildStdout {
     pub fn as_reader(&mut self): Reader => self.file.as_reader();
 
     /| Closes the parent read end of the child pipe.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn close(own self) {
         let ChildStdout { file } = own self;
         (own file).close();
@@ -3678,7 +3678,7 @@ impl Scoped for ChildStdout {
 
 impl ChildProcess {
     /| Closes remaining stdio handles and waits blockingly for the child to exit (`STD-02` §2.6).
-    @std_cap_boundary(emits: [process, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[process, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn wait(own self): ExitStatus!IoError {
         let ChildProcess {
             pid,
@@ -3705,7 +3705,7 @@ impl ChildProcess {
     }
 
     /| Checks whether the child has exited without blocking, caching `ExitStatus` once reaped.
-    @std_cap_boundary(emits: [process], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[process], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn try_wait(&mut self): ExitStatus?!IoError {
         if self.reaped_status is .Some(cached_status) {
             return .Ok(.Some(cached_status));
@@ -3725,11 +3725,14 @@ impl ChildProcess {
     }
 
     /| Closes `stdin`, drains `stdout` and `stderr` concurrently without deadlock, and reaps `ExitStatus`.
-    @std_cap_boundary(emits: [process, fs, alloc, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[process, fs, alloc, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+        ],
+    )
     pub fn wait_with_output(
         own self,
         *,
@@ -3829,7 +3832,7 @@ impl ChildProcess {
     }
 
     /| Forcefully terminates the child (`SIGKILL` / `TerminateProcess`) and reaps its `ExitStatus`.
-    @std_cap_boundary(emits: [process, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[process, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn kill_and_wait(own self): ExitStatus!IoError {
         let ChildProcess {
             pid,
@@ -3856,7 +3859,7 @@ impl ChildProcess {
     }
 
     /| Releases parent pipe/process handles without terminating or waiting on the child process.
-    @std_cap_boundary(emits: [process], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[process], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn detach(own self) {
         let ChildProcess {
             pid,
@@ -3886,7 +3889,7 @@ impl ChildProcess {
 
 impl Scoped for ChildProcess {
     /| Terminates and reaps `self` if still running, closing its OS process handle on `with` exit.
-    @std_cap_boundary(emits: [process, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+    @std_cap_boundary(emits=[process, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn close_scoped(own self) {
         _ = (self.kill_and_wait()).ok();
     }
@@ -4000,12 +4003,15 @@ impl Command {
     }
 
     /| Spawns the configured child process and returns a `@linear ChildProcess` handle (`STD-02` §2.6).
-    @std_cap_boundary(emits: [process, fs, env, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[process, fs, env, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            indirect_opaque,
+        ],
+    )
     pub fn spawn(own self): ChildProcess!IoError {
         let Command {
             program_path,
@@ -4022,7 +4028,7 @@ impl Command {
 
         // [1] Enforce `BatBadBut` (`CVE-2024-24576`) `.bat`/`.cmd` rejection and input hygiene across all targets + `--sim`:
         if not allow_windows_batch and has_rejected_script_ext {
-            return .Err(IoError.from_kind(.InvalidScriptExtension, op: .Spawn));
+            return .Err(IoError.from_kind(.InvalidScriptExtension, op=.Spawn));
         }
         validate_command_common(
             program_path.as_os_bytes(),
@@ -4067,23 +4073,29 @@ impl Command {
     }
 
     /| Spawns `self` and waits blockingly for its `ExitStatus`.
-    @std_cap_boundary(emits: [process, fs, env, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[process, fs, env, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            indirect_opaque,
+        ],
+    )
     pub fn status(own self): ExitStatus!IoError {
         let child: ChildProcess = (own self).spawn()?;
         return (own child).wait();
     }
 
     /| Forces `stdout` and `stderr` to `Stdio.piped()` (defaulting `stdin` to `Stdio.null()` when inherited), spawns `self`, and collects `Output`.
-    @std_cap_boundary(emits: [process, fs, env, alloc, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[process, fs, env, alloc, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+        ],
+    )
     pub fn output(
         var self: own Command,
         *,
@@ -4095,13 +4107,12 @@ impl Command {
         replace_stdio_slot(&mut self.stdout_slot, Stdio.piped());
         replace_stdio_slot(&mut self.stderr_slot, Stdio.piped());
         let child: ChildProcess = (own self).spawn()?;
-        return (own child).wait_with_output(max_output_bytes: max_output_bytes);
+        return (own child).wait_with_output(max_output_bytes=);
     }
 }
 
 /| Terminates the current process immediately with `code` (notifying `SimReactor` first when active).
-@std_cap_boundary(emits: [process], clears: [ffi, unsafe_op, alloc, indirect_opaque])
-@cold @no_alloc
+@std_cap_boundary(emits=[process], clears=[ffi, unsafe_op, alloc, indirect_opaque]) @cold @no_alloc
 pub fn exit(code: i32, /): never {
     _ = submit_reactor_proc_op(PROC_SIM_EXIT, code, .null, 0_usize);
     @sys_exit(code);
@@ -4125,7 +4136,7 @@ struct MockProcSimState {
 }
 
 /| C-ABI `ReactorVTable.submit_io` callback servicing `SIM_OP_PROC_OP` in cross-OS unit tests.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 extern "C" fn mock_proc_submit_io(ctx: *mut opaque, sub_ptr: *IoSubmission): i64 {
     if ctx.is_null() {
         return SIM_UNHANDLED_SENTINEL;

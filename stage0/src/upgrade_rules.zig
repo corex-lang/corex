@@ -113,7 +113,7 @@ pub const UpgradeRuleId = enum(u8) {
     ur_22_02_parameter_and_ownership_modes = 10,
     /// `UR-22-03`: Rewrites `Result[$ok, $err]` to `$ok!$err` and `Option[$t]` to `$t?` with precedence parens.
     ur_22_03_postfix_option_and_infix_result = 11,
-    /// `UR-22-04`: Rewrites `@$attr($k = $v)` to `@$attr($k: $v)`, `bit_field $N: $U`, `enum $N: $I`, `,` fields, and omits `-> unit`.
+    /// `UR-22-04`: Rewrites `@$attr($k: $v)` to `@$attr($k=$v)`, `bit_field $N: $U`, `enum $N: $I`, `,` fields, and omits `-> unit`.
     ur_22_04_attributes_enums_and_bitfields = 12,
     /// `UR-22-05`: Rewrites `*const $ty` to `*$ty`, `c_void` targets to `opaque`, `extern "c"` to `"C"`, and `@test fn` to `test "…"`.
     ur_22_05_ffi_pointers_and_prose_tests = 13,
@@ -151,7 +151,7 @@ pub const UpgradeRuleId = enum(u8) {
     ur_29_00_colon_return_types = 29,
     /// `UR-29-01`: Rewrites return-typed closures `|$p| -> $R { $e }` to `|$p|: $R => $e` or `|$p|: $R { $stmts }` (`E0245`).
     ur_29_01_typed_closure_fat_arrow = 30,
-    /// `UR-29-02`: Rewrites legacy `/| ->` return docstring sigils and embedded code fences to `/| =>`.
+    /// `UR-29-02`: Rewrites legacy `/| ->` and `/| =>` return docstring sigils and embedded code fences to `/| =`.
     ur_29_02_return_docstring_fat_arrow = 31,
     /// `UR-30-00`: Relocates `root.cx`/`src/mod.cx` to `lib.cx` and nested `**/mod.cx` to `<dir>.cx` with `@cfg(…);` headers (`E0023`).
     ur_30_00_relocate_mod_and_root_files = 32,
@@ -410,8 +410,8 @@ pub const UPGRADE_RULE_CATALOG: [UPGRADE_RULE_COUNT]UpgradeRuleDescriptor = .{
         .edit_priority = .syntax_canonicalization,
         .applicability = .machine_applicable,
         .is_mandatory_syntax = true,
-        .related_diagnostic = .e0223_retired_attribute_eq,
-        .summary = "Rewrite '@$attr($k = $v)' to '@$attr($k: $v)', 'bit_field $N: $U', 'enum $N: $I', ',' fields, and omit '-> unit'.",
+        .related_diagnostic = .e0223_retired_attribute_colon,
+        .summary = "Rewrite '@$attr($k: $v)' to '@$attr($k=$v)', 'bit_field $N: $U', 'enum $N: $I', ',' fields, and omit '-> unit'.",
     },
     .{
         .id = .ur_22_05_ffi_pointers_and_prose_tests,
@@ -647,7 +647,7 @@ pub const UPGRADE_RULE_CATALOG: [UPGRADE_RULE_COUNT]UpgradeRuleDescriptor = .{
         .applicability = .machine_applicable,
         .is_mandatory_syntax = false,
         .related_diagnostic = null,
-        .summary = "Rewrite legacy '/| ->' return docstring sigils and embedded CoreX code fences to '/| =>'.",
+        .summary = "Rewrite legacy '/| ->' and '/| =>' return docstring sigils and embedded CoreX code fences to '/| ='.",
     },
 
     // `DR-30` §4.2 (`UR-30-00`–`UR-30-05`):

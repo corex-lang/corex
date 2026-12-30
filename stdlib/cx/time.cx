@@ -79,7 +79,7 @@ pub enum Weekday: u8 {
 }
 
 /| Exact 4-byte proleptic Gregorian calendar date (`year` in `-32_767..=32_767`).
-@repr(C, align: 2, zero_pad: true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
+@repr(C, align=2, zero_pad=true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
 pub struct CivilDate {
     /| Proleptic Gregorian year (`-32_767..=32_767`; `0` = 1 BCE, `-1` = 2 BCE).
     pub year: i16,
@@ -90,7 +90,7 @@ pub struct CivilDate {
 }
 
 /| Exact 8-byte wall-clock time within a day (`00:00:00.000000000` .. `23:59:60.999999999`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
 pub struct CivilTime {
     /| Hour of day (`0..=23`).
     pub hour: u8,
@@ -103,14 +103,14 @@ pub struct CivilTime {
 }
 
 /| Exact 4-byte signed offset east of UTC (`local_wall_secs - utc_unix_secs`, `-86_399..=86_399`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Comparable, Clone, Hash, Debug)
 pub struct UtcOffset {
     /| Signed seconds east of UTC (`0` = `Z`, `+3_600` = `+01:00`, `-18_000` = `-05:00`).
     seconds: i32,
 }
 
 /| Exact 16-byte GPR-pair civil timestamp pairing [CivilDate], [UtcOffset], and [CivilTime].
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Hash, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Hash, Debug)
 pub struct DateTime {
     /| Proleptic Gregorian local calendar date (`offsets 0..4`).
     pub date: CivilDate,
@@ -128,10 +128,10 @@ pub enum DateTimeFormat: u8 {
     /| RFC 9557 strict validation mode (rejects non-ISO `u-ca` or mismatched numeric `[+-HH:MM]` even without `!`).
     Rfc9557Strict = 1,
     /| TOML v1.1.0 Offset Date-Time (`4`-digit unsigned year, `T`/`t`/`' '`, optional `:SS`, no `[…]` suffixes).
-    @expect(W0201, reason: "matches locked STD-08 DateTimeFormat variant name")
+    @expect(W0201, reason="matches locked STD-08 DateTimeFormat variant name")
     TomlV1_1 = 2,
     /| Strict TOML v1.0.0 Offset Date-Time (requires `:SS`, returning [TimeParseError.SecondsRequired] if omitted).
-    @expect(W0201, reason: "matches locked STD-08 DateTimeFormat variant name")
+    @expect(W0201, reason="matches locked STD-08 DateTimeFormat variant name")
     TomlV1_0 = 3,
 }
 
@@ -218,7 +218,7 @@ struct Win32TzRuleDate {
 }
 
 /| Bounded lock-free thread-local POSIX zoneinfo cache stored via `@tls_alloc_state()` word `31`.
-@cfg(target.os == "macos" or (not sim_mode and target.os == "linux")) @repr(C, align: 8)
+@cfg(target.os == "macos" or (not sim_mode and target.os == "linux")) @repr(C, align=8)
 struct PosixTzTlsCache {
     /| Cached Darwin `mach_timebase_info` numerator (`0` on Linux or before initialization).
     mach_numer: u32,
@@ -405,7 +405,7 @@ fn active_reactor_ctx(): *mut opaque {
 }
 
 /| Returns `true` when `context.reactor` installs a virtual clock or `SimWorld` (`--sim`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn is_sim_clock_active(): bool {
     let vt_ptr: *ReactorVTable = active_reactor_vtable();
     if vt_ptr.is_null() {
@@ -567,7 +567,7 @@ fn subslice_bytes(bytes: &[u8], start: usize, end: usize, /): &[u8] =>
     bytes.get_range(start, end) orelse b"";
 
 /| Reinterprets an ASCII-validated byte subslice `bytes[start..end]` as `str` with zero allocations.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn ascii_subslice_as_str(bytes: &[u8], start: usize, end: usize, /): str {
     let sub_slice: &[u8] = bytes.get_range(start, end) orelse return "";
     if sub_slice.is_empty() {
@@ -1815,7 +1815,7 @@ fn host_monotonic_nanos(): u64 {
 }
 
 /| Queries `mach_continuous_time()` on macOS, sharing word `31` cleanly with `PosixTzTlsCache`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn host_monotonic_nanos(): u64 {
     let raw_ticks: u64 = unsafe {
         core.sys.macos.darwin_mach_continuous_time()
@@ -2024,7 +2024,7 @@ fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
 
 /| Lazily maps or retrieves the thread-local `PosixTzTlsCache` slab in `@tls_alloc_state()` word `31`.
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn get_or_alloc_posix_tz_cache(): *mut PosixTzTlsCache {
     let tls_raw: *mut opaque = @tls_alloc_state();
     if tls_raw.is_null() {
@@ -2063,7 +2063,7 @@ fn get_or_alloc_posix_tz_cache(): *mut PosixTzTlsCache {
 
 /| Scans a NUL-terminated C string up to `max_len` bytes, returning `.None` if null or unterminated.
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn posix_cstr_bounded_slice(raw_ptr: *u8, max_len: usize, /): (&[u8])? {
     if raw_ptr.is_null() {
         return .None;
@@ -2133,7 +2133,7 @@ fn is_utc_zone_alias(tz_bytes: &[u8], /): bool {
 
 /| Builds NUL-terminated `<dir>/<rel>\0` inside `out_buf` via `Path.join_beneath` (`CWE-22` safe), returning `true` when it fits.
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
-@std_cap_boundary(clears: [alloc])
+@std_cap_boundary(clears=[alloc])
 fn join_nul_zoneinfo_path(
     out_buf: &mut [u8; 512],
     dir_bytes: &[u8],
@@ -2212,7 +2212,7 @@ fn posix_stat_regular_tzif(cpath_ptr: *u8, /): (u64, i64, i64, i64)? {
 }
 
 /| Reads up to `dst_buf.len()` bytes from `cpath_ptr` on Linux, returning total bytes read (`>= 44`).
-@cfg(not sim_mode and target.os == "linux") @std_cap_boundary(clears: [unsafe_op])
+@cfg(not sim_mode and target.os == "linux") @std_cap_boundary(clears=[unsafe_op])
 fn posix_read_tzif_bytes(cpath_ptr: *u8, dst_buf: &mut [u8], /): usize? {
     let file_desc: i32 = unsafe {
         core.sys.linux.linux_openat_mode(
@@ -2263,7 +2263,7 @@ fn posix_read_tzif_bytes(cpath_ptr: *u8, dst_buf: &mut [u8], /): usize? {
 }
 
 /| Reads up to `dst_buf.len()` bytes from `cpath_ptr` on macOS, returning total bytes read (`>= 44`).
-@cfg(not sim_mode and target.os == "macos") @std_cap_boundary(clears: [unsafe_op])
+@cfg(not sim_mode and target.os == "macos") @std_cap_boundary(clears=[unsafe_op])
 fn posix_read_tzif_bytes(cpath_ptr: *u8, dst_buf: &mut [u8], /): usize? {
     let file_desc: i32 = unsafe {
         core.sys.macos.darwin_openat_mode(
@@ -2338,7 +2338,7 @@ fn resolve_zoneinfo_cpath_and_stat(
             and posix_stat_regular_tzif(out_cpath.as_ptr()) is .Some(meta) {
             return .Some(meta);
         }
-        let search_roots: [&[u8]; 4] = [
+        let search_roots: [&[u8]; _] = [
             "/usr/share/zoneinfo".as_bytes(),
             "/var/db/timezone/zoneinfo".as_bytes(),
             "/usr/share/lib/zoneinfo".as_bytes(),
@@ -2363,7 +2363,7 @@ fn resolve_zoneinfo_cpath_and_stat(
 
 /| Resolves the host POSIX local `UtcOffset` at `unix_secs` via `$TZ` rules and thread-local cached `TZif`.
 @cfg(not sim_mode and (target.os == "linux" or target.os == "macos"))
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn host_local_offset_at(unix_secs: i64, /): UtcOffset {
     let tz_ptr: *u8 = posix_getenv_cstr(b"TZ\0");
     var raw_tz_opt: (&[u8])? = .None;
@@ -2643,24 +2643,24 @@ fn host_sleep_nonzero(dur: Duration, /) {
         let sub = core.sys.wasi.WasiSubscription {
             userdata: 0_u64,
             event_tag: core.sys.wasi.WASI_EVENTTYPE_CLOCK,
-            pad0: [0_u8; 7],
+            pad0: [0_u8; _],
             clock_or_fd: core.sys.wasi.WasiSubscriptionClock {
                 clock_id: core.sys.wasi.WASI_CLOCKID_MONOTONIC,
                 pad0: 0_u32,
                 timeout: remaining.nanos,
                 precision: 1_000_u64,
                 flags: 0_u16,
-                pad1: [0_u16; 3],
+                pad1: [0_u16; _],
             },
         };
         var evt = core.sys.wasi.WasiEvent {
             userdata: 0_u64,
             error_code: 0_u16,
             event_type: 0_u8,
-            pad0: [0_u8; 5],
+            pad0: [0_u8; _],
             nbytes: 0_u64,
             rw_flags: 0_u16,
-            pad1: [0_u16; 3],
+            pad1: [0_u16; _],
         };
         var nevents: usize = 0;
         let poll_rc: u16 = unsafe {
@@ -2801,14 +2801,17 @@ impl TrivialDrop for Duration {}
 // -------------------------- Instant ---------------------------
 impl Instant {
     /| Queries the active `context.reactor` virtual clock or host OS monotonic clock.
-    @std_cap_boundary(emits: [clock], clears: [
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-        alloc,
-        may_panic,
-        blocking_sync,
-    ])
+    @std_cap_boundary(
+        emits=[clock],
+        clears=[
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+            alloc,
+            may_panic,
+            blocking_sync,
+        ],
+    )
     @inline @no_alloc @no_panic
     pub fn now(): Instant {
         // [1] Route through `context.reactor` when a virtual/proactor clock hook is installed:
@@ -2833,7 +2836,7 @@ impl Instant {
     fn from_raw_nanos(mono_ns: u64, /): Instant => Instant { mono_ns };
 
     /| Extracts the raw monotonic nanosecond count (`cx` package internal).
-    @expect(unused-pkg-visibility, reason: "used by cx.fs and cx.bench in Phase 11.2a–11.3")
+    @expect(unused-pkg-visibility, reason="used by cx.fs and cx.bench in Phase 11.2a–11.3")
     pub(pkg) fn as_raw_nanos(self): u64 => self.mono_ns;
 
     /| Returns the time elapsed from `earlier` to `self`, saturating to [Duration.ZERO] if `self < earlier`.
@@ -2931,14 +2934,17 @@ impl SystemTime {
     }
 
     /| Queries the active `context.reactor` virtual wall clock or host OS real-time clock.
-    @std_cap_boundary(emits: [clock], clears: [
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-        alloc,
-        may_panic,
-        blocking_sync,
-    ])
+    @std_cap_boundary(
+        emits=[clock],
+        clears=[
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+            alloc,
+            may_panic,
+            blocking_sync,
+        ],
+    )
     @inline @no_alloc @no_panic
     pub fn now(): SystemTime {
         // [1] Route through `context.reactor` when a virtual wall-clock hook is installed:
@@ -3067,17 +3073,23 @@ impl TrivialDrop for SystemTime {}
 
 // ------------------- Clock Scaling & Sleep --------------------
 /| Scales `ticks` at `freq_hz` to nanoseconds with zero `u64` overflow across `584.5` years (`STD-02` §3.5A).
-@expect(unused-pkg-visibility, reason: "tested across all host OSes and shared with cx.bench in Phase 11.3")
+@expect(
+    unused-pkg-visibility,
+    reason="tested across all host OSes and shared with cx.bench in Phase 11.3",
+)
 pub(pkg) fn scale_ticks_to_nanos_hz(ticks: u64, freq_hz: u64, /): u64 =>
     scale_ticks_to_nanos_hz_inner(ticks, freq_hz);
 
 /| Scales Darwin Mach `ticks` by `(numer / denom)` to saturating `u64` nanoseconds (`STD-02` §3.5A).
-@expect(unused-pkg-visibility, reason: "tested across all host OSes and shared with cx.bench in Phase 11.3")
+@expect(
+    unused-pkg-visibility,
+    reason="tested across all host OSes and shared with cx.bench in Phase 11.3",
+)
 pub(pkg) fn scale_mach_ticks_to_nanos(ticks: u64, numer: u32, denom: u32, /): u64 =>
     scale_mach_ticks_to_nanos_inner(ticks, numer, denom);
 
 /| Suspends the current thread (or advances `SimReactor` virtual time in `0 ns`) for at least `dur`.
-@std_cap_boundary(emits: [clock, blocking_sync], clears: [ffi, unsafe_op, indirect_opaque])
+@std_cap_boundary(emits=[clock, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
 pub fn sleep(dur: Duration, /) {
     // [1] Consult `context.reactor` first so `--sim` virtual clocks observe even zero-duration sleeps:
     let vt_ptr: *ReactorVTable = active_reactor_vtable();
@@ -3471,8 +3483,7 @@ impl CivilTime {
     @no_alloc @no_panic @must_use
     pub fn parse_iso(
         input: str,
-        /,
-        *,
+        /, *,
         allow_missing_seconds: bool = false,
     ): Self!TimeParseError {
         let bytes: &[u8] = input.as_bytes();
@@ -3491,8 +3502,7 @@ impl CivilTime {
     pub fn format_iso_into(
         self,
         buf: &mut [u8; 18],
-        /,
-        *,
+        /, *,
         frac_digits: u8? = .None,
     ): str {
         var pos: usize = push_2digits_ascii(&mut buf.*, 0_usize, self.hour);
@@ -3512,7 +3522,7 @@ impl Display for CivilTime {
         var raw_buf: [u8; 18] = [0_u8; 18];
         return out.write_padded(
             self.*
-                .format_iso_into(&mut raw_buf, frac_digits: fmt_spec_frac_digits(spec.precision()))
+                .format_iso_into(&mut raw_buf, frac_digits=fmt_spec_frac_digits(spec.precision()))
                 .as_bytes(),
             spec,
         );
@@ -3573,16 +3583,19 @@ impl UtcOffset {
     pub fn is_utc(self): bool => self.seconds == 0_i32;
 
     /| Queries the host OS local UTC offset at `unix_secs`, returning `UtcOffset.UTC` under `corex test --sim`.
-    @std_cap_boundary(emits: [clock], clears: [
-        fs,
-        env,
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-        alloc,
-        may_panic,
-        blocking_sync,
-    ])
+    @std_cap_boundary(
+        emits=[clock],
+        clears=[
+            fs,
+            env,
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+            alloc,
+            may_panic,
+            blocking_sync,
+        ],
+    )
     @no_alloc @no_panic @must_use
     pub fn local_at_unix_secs(unix_secs: i64, /): Self {
         if is_sim_clock_active() {
@@ -3633,8 +3646,7 @@ impl UtcOffset {
     pub fn format_into(
         self,
         buf: &mut [u8; 9],
-        /,
-        *,
+        /, *,
         use_z_for_utc: bool = true,
     ): str {
         let end_pos: usize = push_utc_offset_ascii(&mut buf.*, 0_usize, self.seconds, use_z_for_utc);
@@ -3648,7 +3660,7 @@ impl Display for UtcOffset {
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         var raw_buf: [u8; 9] = [0_u8; 9];
         return out.write_padded(
-            self.*.format_into(&mut raw_buf, use_z_for_utc: not spec.has_alt_prefix()).as_bytes(),
+            self.*.format_into(&mut raw_buf, use_z_for_utc=not spec.has_alt_prefix()).as_bytes(),
             spec,
         );
     }
@@ -3726,16 +3738,19 @@ impl DateTime {
     }
 
     /| Queries the current wall clock in UTC (routing through `context.reactor` under `--sim`).
-    @std_cap_boundary(emits: [clock], clears: [
-        fs,
-        env,
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-        alloc,
-        may_panic,
-        blocking_sync,
-    ])
+    @std_cap_boundary(
+        emits=[clock],
+        clears=[
+            fs,
+            env,
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+            alloc,
+            may_panic,
+            blocking_sync,
+        ],
+    )
     @no_alloc @no_panic @must_use
     pub fn now_utc(): Self {
         let now_st = SystemTime.now();
@@ -3748,16 +3763,19 @@ impl DateTime {
     }
 
     /| Queries the current wall clock in the host local timezone (`UTC+0` deterministically under `--sim`).
-    @std_cap_boundary(emits: [clock], clears: [
-        fs,
-        env,
-        ffi,
-        unsafe_op,
-        indirect_opaque,
-        alloc,
-        may_panic,
-        blocking_sync,
-    ])
+    @std_cap_boundary(
+        emits=[clock],
+        clears=[
+            fs,
+            env,
+            ffi,
+            unsafe_op,
+            indirect_opaque,
+            alloc,
+            may_panic,
+            blocking_sync,
+        ],
+    )
     @no_alloc @no_panic @must_use
     pub fn now_local(): Self {
         let now_st = SystemTime.now();
@@ -3808,8 +3826,7 @@ impl DateTime {
     @no_alloc @no_panic @must_use
     pub fn parse_rfc3339(
         input: str,
-        /,
-        *,
+        /, *,
         format: DateTimeFormat = .Rfc9557,
     ): Self!TimeParseError {
         let bytes: &[u8] = input.as_bytes();
@@ -3858,8 +3875,7 @@ impl DateTime {
     pub fn format_rfc3339_into(
         self,
         buf: &mut [u8; 40],
-        /,
-        *,
+        /, *,
         frac_digits: u8? = .None,
     ): str {
         var pos: usize = push_iso_year_ascii(&mut buf.*, 0_usize, self.date.year);
@@ -3888,7 +3904,7 @@ impl Display for DateTime {
             self.*
                 .format_rfc3339_into(
                     &mut raw_buf,
-                    frac_digits: fmt_spec_frac_digits(spec.precision()),
+                    frac_digits=fmt_spec_frac_digits(spec.precision()),
                 )
                 .as_bytes(),
             spec,
@@ -3925,13 +3941,13 @@ impl TrivialDrop for TimeParseError {}
 impl TrivialDrop for ParsedTomlTemporal {}
 
 /| Evaluates an RFC 8536 binary `TZif` (`v1`–`v4` + trailing POSIX `TZ` footer) image at `unix_secs`.
-@expect(unused-pkg-visibility, reason: "fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
+@expect(unused-pkg-visibility, reason="fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
 @must_use
 pub(pkg) fn resolve_tzif_offset_secs(raw_tzif: &[u8], unix_secs: i64, /): i32? =>
     resolve_tzif_offset_secs_inner(raw_tzif, unix_secs);
 
 /| Evaluates a POSIX.1 / RFC 8536 §3.3.1 `$TZ` rule string at `unix_secs` (`-86_399..=86_399`).
-@expect(unused-pkg-visibility, reason: "fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
+@expect(unused-pkg-visibility, reason="fuzzed directly by tests/fuzz/phase114e_std08_fuzz.zig")
 @must_use
 pub(pkg) fn eval_posix_tz_str_offset_secs(rule: str, unix_secs: i64, /): i32? =>
     eval_posix_tz_rule(rule.as_bytes(), unix_secs);
@@ -3956,8 +3972,7 @@ pub fn is_valid_toml_ymd_prefix(bytes: &[u8], /): bool {
 @no_alloc @no_panic @must_use
 pub fn parse_toml_temporal(
     input: str,
-    /,
-    *,
+    /, *,
     allow_omitted_seconds: bool = true,
 ): ParsedTomlTemporal!TimeParseError {
     let bytes: &[u8] = input.as_bytes();
@@ -4171,7 +4186,7 @@ test "Duration constants, comptime constructors, subsec accessors, and arithmeti
     assert(fine_dur.subsec_millis() == 4_u32);
     assert(fine_dur.subsec_micros() == 4_005_u32);
     assert(fine_dur.subsec_nanos() == 4_005_006_u32);
-    assert(cx.math.approx_eq_abs(Duration.from_millis(1_500).as_secs_f64(), 1.5, tol: 1.0e-12));
+    assert(cx.math.approx_eq_abs(Duration.from_millis(1_500).as_secs_f64(), 1.5, tol=1.0e-12));
 
     assert(Duration.from_secs(u64.MAX) == Duration.MAX);
     assert(Duration.from_millis(u64.MAX) == Duration.MAX);
@@ -4515,7 +4530,7 @@ test "CivilTime zero-pad struct literal, UtcOffset, and DateTime Euclidean pre-1
     var off_buf: [u8; 9] = [0_u8; 9];
     assert(neg_off.format_into(&mut off_buf) == "-04:45:12");
     assert(UtcOffset.UTC.format_into(&mut off_buf) == "Z");
-    assert(UtcOffset.UTC.format_into(&mut off_buf, use_z_for_utc: false) == "+00:00");
+    assert(UtcOffset.UTC.format_into(&mut off_buf, use_z_for_utc=false) == "+00:00");
     assert(UtcOffset.parse_iso("Z") == .Ok(UtcOffset.UTC));
     assert(UtcOffset.parse_iso("z") == .Ok(UtcOffset.UTC));
     assert(UtcOffset.parse_iso("-00:00") == .Ok(UtcOffset.UTC));
@@ -4631,25 +4646,25 @@ test "RFC 3339 / RFC 9557 IXDTF critical tags, 5-digit signed years, and Display
             == .Err(.CriticalExtensionRejected),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[+02:00]", format: .Rfc9557) is .Ok(_),
+        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[+02:00]", format=.Rfc9557) is .Ok(_),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[+02:00]", format: .Rfc9557Strict)
+        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[+02:00]", format=.Rfc9557Strict)
             == .Err(.CriticalExtensionRejected),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[!+02:00]", format: .Rfc9557)
+        DateTime.parse_rfc3339("2026-12-25T20:30:19+01:00[!+02:00]", format=.Rfc9557)
             == .Err(.CriticalExtensionRejected),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[u-ca=hebrew]", format: .Rfc9557) is .Ok(_),
+        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[u-ca=hebrew]", format=.Rfc9557) is .Ok(_),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[u-ca=hebrew]", format: .Rfc9557Strict)
+        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[u-ca=hebrew]", format=.Rfc9557Strict)
             == .Err(.CriticalExtensionRejected),
     );
     assert(
-        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[!u-ca=hebrew]", format: .Rfc9557)
+        DateTime.parse_rfc3339("2026-12-25T20:30:19Z[!u-ca=hebrew]", format=.Rfc9557)
             == .Err(.CriticalExtensionRejected),
     );
     assert(
@@ -4976,7 +4991,7 @@ test "TOML v1.0 vs v1.1 temporal parser unification (parse_toml_temporal & is_va
             ),
     );
     assert(
-        parse_toml_temporal("1979-05-27t07:32", allow_omitted_seconds: true)
+        parse_toml_temporal("1979-05-27t07:32", allow_omitted_seconds=true)
             == .Ok(
                 .LocalDateTime {
                     date: CivilDate { year: 1979, month: 5, day: 27 },
@@ -4990,11 +5005,11 @@ test "TOML v1.0 vs v1.1 temporal parser unification (parse_toml_temporal & is_va
             ),
     );
     assert(
-        parse_toml_temporal("1979-05-27", allow_omitted_seconds: false)
+        parse_toml_temporal("1979-05-27", allow_omitted_seconds=false)
             == .Ok(.LocalDate(CivilDate { year: 1979, month: 5, day: 27 })),
     );
     assert(
-        parse_toml_temporal("07:32", allow_omitted_seconds: true)
+        parse_toml_temporal("07:32", allow_omitted_seconds=true)
             == .Ok(
                 .LocalTime(
                     CivilTime {
@@ -5009,20 +5024,20 @@ test "TOML v1.0 vs v1.1 temporal parser unification (parse_toml_temporal & is_va
 
     // [2] TOML v1.0 strict `.SecondsRequired` vs. `.InvalidSyntax` diagnostic distinction:
     assert(
-        parse_toml_temporal("07:32", allow_omitted_seconds: false) == .Err(.SecondsRequired),
+        parse_toml_temporal("07:32", allow_omitted_seconds=false) == .Err(.SecondsRequired),
     );
     assert(
-        parse_toml_temporal("1979-05-27T07:32Z", allow_omitted_seconds: false)
+        parse_toml_temporal("1979-05-27T07:32Z", allow_omitted_seconds=false)
             == .Err(.SecondsRequired),
     );
     assert(
-        DateTime.parse_rfc3339("1979-05-27T07:32Z", format: .TomlV1_0) == .Err(.SecondsRequired),
+        DateTime.parse_rfc3339("1979-05-27T07:32Z", format=.TomlV1_0) == .Err(.SecondsRequired),
     );
     assert(
-        DateTime.parse_rfc3339("1979-05-27T07:32Z", format: .TomlV1_1) is .Ok(_),
+        DateTime.parse_rfc3339("1979-05-27T07:32Z", format=.TomlV1_1) is .Ok(_),
     );
     assert(
-        parse_toml_temporal("1979-05-27T07:32XYZ", allow_omitted_seconds: false)
+        parse_toml_temporal("1979-05-27T07:32XYZ", allow_omitted_seconds=false)
             == .Err(.InvalidSyntax),
     );
     assert(

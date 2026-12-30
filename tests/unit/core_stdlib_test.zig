@@ -333,7 +333,7 @@ test "test_core_stdlib_cross_target_tier_a_and_tier_b_compilation" {
         "    let clamped: i32 = clamp_i32(raw_input, -50, 50);\n" ++
         "    let counter = AtomicU32.new(10);\n" ++
         "    let prev_count: u32 = counter.fetch_add(5);\n" ++
-        "    fence(order: Ordering.Acquire);\n" ++
+        "    fence(order=Ordering.Acquire);\n" ++
         "    var slot_left: i32 = 3;\n" ++
         "    var slot_right: i32;\n" ++
         "    init_slot(&out slot_right, clamped);\n" ++
@@ -483,7 +483,7 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
         "\n" ++
         "    let flag_cell = AtomicBool.new(false);\n" ++
         "    let ord_mode: Ordering = MemoryOrder.SeqCst;\n" ++
-        "    let was_set: bool = flag_cell.swap(true, order: ord_mode);\n" ++
+        "    let was_set: bool = flag_cell.swap(true, order=ord_mode);\n" ++
         "    assert_true(not was_set and flag_cell.load(), \"initial atomic bool must swap false -> true\");\n" ++
         "\n" ++
         "    let counter = AtomicU32.new(10);\n" ++
@@ -493,7 +493,7 @@ test "test_core_stdlib_four_tier_differential_oracle_end_to_end" {
         "    assert_true(counter.compare_exchange(35, 40) is .Ok(35), \"cmpxchg expected 35 -> 40\");\n" ++
         "    assert_true(counter.compare_exchange(35, 99) is .Err(40), \"cmpxchg mismatch observes 40\");\n" ++
         "    fence();\n" ++
-        "    let final_u32: u32 = counter.load(order: .Acquire);\n" ++
+        "    let final_u32: u32 = counter.load(order=.Acquire);\n" ++
         "\n" ++
         "    let v4_sum = mul_v4i32(add_v4i32(splat_v4i32(2), splat_v4i32(3)), splat_v4i32(2));\n" ++
         "    let v16_sum = add_v16u8(splat_v16u8(1), splat_v16u8(2));\n" ++
@@ -567,9 +567,9 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
     const io = std.testing.io;
 
     const linux_src =
-        "/# Regression probe for `core/sys/linux` `@link(name: \"write\"/\"_exit\")` dedup\n" ++
+        "/# Regression probe for `core/sys/linux` `@link(name=\"write\"/\"_exit\")` dedup\n" ++
         "use core/sys/linux.{linux_posix_exit, linux_posix_write};\n\n" ++
-        "@link(name: \"write\")\n" ++
+        "@link(name=\"write\")\n" ++
         "extern \"C\" fn local_dup_linux_write(fd: i32, buf: *u8, count: usize): isize;\n\n" ++
         "pub fn exercise_posix_externs(flag: i32): isize {\n" ++
         "    if flag == -777 {\n" ++
@@ -581,9 +581,9 @@ test "test_regression_core_sys_externs_dedup_and_compile_to_object" {
         "}\n";
 
     const macos_src =
-        "/# Regression probe for `core/sys/macos` `@link(name: \"write\"/\"_exit\")` dedup\n" ++
+        "/# Regression probe for `core/sys/macos` `@link(name=\"write\"/\"_exit\")` dedup\n" ++
         "use core/sys/macos.{darwin_exit, darwin_write};\n\n" ++
-        "@link(name: \"write\")\n" ++
+        "@link(name=\"write\")\n" ++
         "extern \"C\" fn local_dup_darwin_write(fd: i32, buf: *u8, count: usize): isize;\n\n" ++
         "pub fn exercise_posix_externs(flag: i32): isize {\n" ++
         "    if flag == -888 {\n" ++

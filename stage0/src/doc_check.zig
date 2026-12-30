@@ -533,7 +533,7 @@ fn isRuleActiveAndUnsuppressed(
     return true;
 }
 
-/// Maps canonical and recovered `@tag` / `->` entries to their effective canonical `DocEntryKind`.
+/// Maps canonical and recovered `@tag` / `=>` / `->` entries to their effective canonical `DocEntryKind`.
 fn effectiveDocEntryKind(entry: doc_ast.DocEntry) ?doc_ast.DocEntryKind {
     return switch (entry.kind) {
         .param => .param,
@@ -543,7 +543,7 @@ fn effectiveDocEntryKind(entry: doc_ast.DocEntry) ?doc_ast.DocEntryKind {
         .unsafe_contract => .unsafe_contract,
         .foreign_tag_recovery => switch (entry.recovery) {
             .at_param => if (entry.name_byte_len > 0) .param else null,
-            .at_returns, .legacy_arrow_returns => .returns,
+            .at_returns, .legacy_arrow_returns, .legacy_fat_arrow_returns => .returns,
             .at_throws => if (entry.name_byte_len > 0) .error_variant else null,
             .at_safety => .unsafe_contract,
             .none, .other_foreign_tag => null,
@@ -558,7 +558,7 @@ fn isUnconvertibleForeignDocTag(entry: doc_ast.DocEntry) bool {
     return switch (entry.recovery) {
         .other_foreign_tag, .none => true,
         .at_param, .at_throws => entry.name_byte_len == 0,
-        .at_returns, .legacy_arrow_returns, .at_safety => false,
+        .at_returns, .legacy_arrow_returns, .legacy_fat_arrow_returns, .at_safety => false,
     };
 }
 
@@ -1385,7 +1385,7 @@ fn splitTypeCandidateDefaultSuffix(cand: []const u8) struct {
 }
 
 /// Detects a redundant post-sigil type or default-value annotation (`: x: <T> [= def] - desc`,
-/// `: x: = def - desc`, or `=> <T>: desc`), returning `(type_span_start, trim_after_sep_end, matched_type_slice)`
+/// `: x: = def - desc`, or `= <T>: desc`), returning `(type_span_start, trim_after_sep_end, matched_type_slice)`
 /// only when verified against the item's written/resolved type or unambiguous CoreX type syntax.
 fn detectPostSigilRedundantType(
     source: []const u8,
@@ -4335,7 +4335,7 @@ pub fn checkFileItemDocs(
                         .code = .w0417_invalid_doc_marker,
                         .rule_id = .invalid_doc_marker,
                         .primary_span = ent_span,
-                        .message = "structured contract markers (`:`, `=>`, `!`, `?`, `unsafe:`) are not valid in `/#` " ++
+                        .message = "structured contract markers (`:`, `=`, `!`, `?`, `unsafe:`) are not valid in `/#` " ++
                             "module docstrings (`invalid-doc-marker`)",
                         .labels = try makeSinglePrimaryLabel(
                             arena_alloc,
@@ -4545,7 +4545,7 @@ pub fn checkFileItemDocs(
                 const foreign_lbl: []const u8 = switch (ent.recovery) {
                     .at_param => "write `/| : param_name: …`",
                     .at_throws => "write one `/| ! Variant: …` entry per error variant",
-                    else => "use plain `/|` prose or canonical `:`, `=>`, `!`, `?`, `unsafe:` contract sigils",
+                    else => "use plain `/|` prose or canonical `:`, `=`, `!`, `?`, `unsafe:` contract sigils",
                 };
                 try pending_diags.append(allocator, .{
                     .code = .w0417_invalid_doc_marker,
@@ -4573,9 +4573,9 @@ pub fn checkFileItemDocs(
                     .param => {},
                     .returns => if (ret_shape.forbids_returns_marker) {
                         is_invalid_marker = true;
-                        invalid_msg = "return contract marker `=>` is not valid on callables returning `unit`, `never`, " ++
+                        invalid_msg = "return contract marker `=` is not valid on callables returning `unit`, `never`, " ++
                             "or `unit!E` (`invalid-doc-marker`)";
-                        invalid_lbl = "omit `=>` when no non-`unit` success value is returned";
+                        invalid_lbl = "omit `=` when no non-`unit` success value is returned";
                     },
                     .error_variant => if (!ret_shape.allows_error_marker) {
                         is_invalid_marker = true;
@@ -4647,13 +4647,13 @@ pub fn checkFileItemDocs(
                     },
                     .returns, .option_none, .foreign_tag_recovery => {
                         is_invalid_marker = true;
-                        invalid_msg = "return markers (`=>`, `?`) are only valid on callable declarations (`invalid-doc-marker`)";
+                        invalid_msg = "return markers (`=`, `?`) are only valid on callable declarations (`invalid-doc-marker`)";
                         invalid_lbl = "not a function or `subscript` declaration";
                     },
                 }
             } else {
                 is_invalid_marker = true;
-                invalid_msg = "structured contract markers (`:`, `=>`, `!`, `?`, `unsafe:`) are not valid on this item kind (`invalid-doc-marker`)";
+                invalid_msg = "structured contract markers (`:`, `=`, `!`, `?`, `unsafe:`) are not valid on this item kind (`invalid-doc-marker`)";
                 invalid_lbl = "write free-form `/|` prose without contract markers here";
             }
 
@@ -4673,13 +4673,13 @@ pub fn checkFileItemDocs(
                 .returns => {
                     if (first_returns_span) |first_sp| {
                         const labels = try arena_alloc.alloc(LabeledSpan, 2);
-                        labels[0] = .{ .span = hdr_span, .label = "duplicate `=>` return entry", .style = .primary };
-                        labels[1] = .{ .span = first_sp, .label = "first `=>` entry declared here", .style = .secondary };
+                        labels[0] = .{ .span = hdr_span, .label = "duplicate `=` return entry", .style = .primary };
+                        labels[1] = .{ .span = first_sp, .label = "first `=` entry declared here", .style = .secondary };
                         try pending_diags.append(allocator, .{
                             .code = .w0213_duplicate_doc_entry,
                             .rule_id = .duplicate_doc_entry,
                             .primary_span = hdr_span,
-                            .message = "duplicate `/| =>` return contract entry in docstring block (`duplicate-doc-entry`)",
+                            .message = "duplicate `/| =` return contract entry in docstring block (`duplicate-doc-entry`)",
                             .labels = labels,
                         });
                     } else {
@@ -4859,7 +4859,7 @@ pub fn checkFileItemDocs(
                 }
             }
 
-            // [3.C.4] Rule `W0214` (`redundant-doc-type`) on `: param:` and `=>`:
+            // [3.C.4] Rule `W0214` (`redundant-doc-type`) on `: param:` and `=`:
             if (eff_kind == .param or eff_kind == .returns) {
                 if (ent.flags.has_pasted_type_syntax and ent.kind == .param) {
                     var pre_fixes: []const SuggestedFix = &.{};
@@ -4929,7 +4929,7 @@ pub fn checkFileItemDocs(
                     });
                 }
 
-                // Check post-sigil `: x: <T> - …` or `=> <T>: …` strictly matching actual or unambiguous type syntax:
+                // Check post-sigil `: x: <T> - …` or `= <T>: …` strictly matching actual or unambiguous type syntax:
                 if (ent.first_line_rel < block_lines.len) {
                     const line_zero = block_lines[ent.first_line_rel];
                     const written_ty = if (eff_kind == .param)
@@ -5549,7 +5549,7 @@ pub fn checkFileItemDocs(
                 .labels = try makeSinglePrimaryLabel(
                     arena_alloc,
                     block_span,
-                    "expected Summary -> Details -> blank `/|` -> `: param:` -> `=>` -> `!` -> `?` -> `unsafe:`",
+                    "expected Summary -> Details -> blank `/|` -> `: param:` -> `=` -> `!` -> `?` -> `unsafe:`",
                 ),
                 .suggestions = w0215_fixes,
             });

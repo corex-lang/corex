@@ -7,7 +7,7 @@ use ../crypto.{CryptoError, constant_time_eq, zeroize};
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| RFC 8439 `"expand 32-byte k"` state header words.
-const CHACHA_CONSTS: [u32; 4] = [
+const CHACHA_CONSTS: [u32; _] = [
     0x6170_7865_u32,
     0x3320_646E_u32,
     0x7962_2D32_u32,
@@ -47,7 +47,7 @@ fn quarter_round(
 
 /| Computes one 64-byte ChaCha20 keystream block at 32-bit `counter`.
 fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], /): [u8; 64] {
-    var init_state: [u32; 16] = [0; 16];
+    var init_state: [u32; 16] = [0_u32; _];
     init_state[0] = CHACHA_CONSTS[0];
     init_state[1] = CHACHA_CONSTS[1];
     init_state[2] = CHACHA_CONSTS[2];
@@ -83,7 +83,7 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12], /): [u8; 64] {
         r_i +%= 1;
     }
 
-    var out: [u8; 64] = [0; 64];
+    var out: [u8; 64] = [0_u8; _];
     var w_i: usize = 0;
     while w_i < 16 {
         let sum_le: [u8; 4] = @to_le_bytes(work[w_i] +% init_state[w_i]);
@@ -239,14 +239,14 @@ fn compute_aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[
     let r2 = (((t1 >> 20_u32) | (t2 << 12_u32)) & 0x03FF_C0FF_u32) as u64;
     let r3 = (((t2 >> 14_u32) | (t3 << 18_u32)) & 0x03F0_3FFF_u32) as u64;
     let r4 = ((t3 >> 8_u32) & 0x000F_FFFF_u32) as u64;
-    let r_limbs: [u64; 5] = [r0, r1, r2, r3, r4];
-    let s_5r: [u64; 4] = [r1 *% 5_u64, r2 *% 5_u64, r3 *% 5_u64, r4 *% 5_u64];
+    let r_limbs: [u64; _] = [r0, r1, r2, r3, r4];
+    let s_5r: [u64; _] = [r1 *% 5_u64, r2 *% 5_u64, r3 *% 5_u64, r4 *% 5_u64];
 
-    var acc: [u64; 5] = [0; 5];
+    var acc: [u64; 5] = [0_u64; _];
     poly1305_padded_slice(&mut acc, &r_limbs, &s_5r, aad);
     poly1305_padded_slice(&mut acc, &r_limbs, &s_5r, ciphertext);
 
-    var lens_blk: [u8; 16] = [0; 16];
+    var lens_blk: [u8; 16] = [0_u8; _];
     let aad_le: [u8; 8] = @to_le_bytes(aad.len() as u64);
     let ct_le: [u8; 8] = @to_le_bytes(ciphertext.len() as u64);
     var l_i: usize = 0;

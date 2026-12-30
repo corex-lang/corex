@@ -113,7 +113,7 @@ pub const CxdDocEntryKind = enum(u8) {
     type_param = 0,
     /// Formal value parameter metadata and optional `/| : param: …` prose (`1`).
     value_param = 1,
-    /// Return type `(ok, err)` metadata and optional `/| => …` prose (`2`).
+    /// Return type `(ok, err)` metadata and optional `/| = …` prose (`2`).
     returns = 2,
     /// Callable-specific `/| ! Variant: …` or `/| ! Outer.Inner: …` error condition (`3`).
     error_variant = 3,

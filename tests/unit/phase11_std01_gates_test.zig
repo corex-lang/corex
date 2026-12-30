@@ -626,7 +626,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "\n" ++
         // [2] Seam 1 & 2 + CRITICAL-02: `Pool[u64]` multi-slot checkout without E0305/UAF:
         "    var pool_err: i32 = 0;\n" ++
-        "    var pool = Pool[u64].new(items_per_slab: 8_u32);\n" ++
+        "    var pool = Pool[u64].new(items_per_slab=8_u32);\n" ++
         "    let item_a = pool.alloc(10_u64);\n" ++
         "    let item_b = pool.alloc(20_u64);\n" ++
         "    if item_a.as_ref().* + item_b.as_ref().* != 30_u64 { pool_err = 2; }\n" ++
@@ -692,7 +692,7 @@ test "test_phase11_std01_red_team_stage4_regressions_and_stage0_seams" {
         "    let neg_zero_rad: f64 = math.degrees_to_radians(-0.0);\n" ++
         "    if @bit_cast[u64](neg_zero_rad) != 0x8000_0000_0000_0000_u64 { return 17; }\n" ++
         "    if not math.is_finite(math.degrees_to_radians(1.0e302)) { return 18; }\n" ++
-        "    if math.approx_eq_rel(-1.0e308, 0.9e308, rel_tol: 1.85) { return 19; }\n" ++
+        "    if math.approx_eq_rel(-1.0e308, 0.9e308, rel_tol=1.85) { return 19; }\n" ++
         "    let canceled_exp: f64 = str.parse_float[f64](\"0." ++ (&zeros_400) ++ "1e401\") catch { return 20; };\n" ++
         "    if canceled_exp != 1.0 { return 21; }\n" ++
         "\n" ++
@@ -781,7 +781,7 @@ test "test_phase11_std01_gate1_zero_pre_main_static_initializers" {
         "use cx/str;\n" ++
         "\n" ++
         "@export\n" ++
-        "@link(name: \"cx_gate1_entry\")\n" ++
+        "@link(name=\"cx_gate1_entry\")\n" ++
         "pub fn cx_gate1_entry(): u64 {\n" ++
         "    var arena = Arena.new();\n" ++
         "    var looked_up: u64 = 0_u64;\n" ++
@@ -812,7 +812,7 @@ test "test_phase11_std01_gate1_zero_pre_main_static_initializers" {
         "use cx/str;\n" ++
         "\n" ++
         "@export\n" ++
-        "@link(name: \"cx_gate1_entry\")\n" ++
+        "@link(name=\"cx_gate1_entry\")\n" ++
         "pub fn cx_gate1_entry(): u64 {\n" ++
         "    var first_item: u64 = 0_u64;\n" ++
         "    var arena = Arena.new();\n" ++
@@ -1245,7 +1245,7 @@ test "test_phase11_std01_gate3_scratch_exclusivity_e0328_and_sim_determinism" {
         "    }\n" ++
         "}\n" ++
         "\n" ++
-        "@repr(align: 16)\n" ++
+        "@repr(align=16)\n" ++
         "pub struct AlignedBacking512 {\n" ++
         "    pub bytes: [u8; 512],\n" ++
         "}\n" ++
@@ -1271,7 +1271,7 @@ test "test_phase11_std01_gate3_scratch_exclusivity_e0328_and_sim_determinism" {
         "        order_digest = (order_digest *% 0x100000001b3_u64) +% elem_ref.*;\n" ++
         "    }\n" ++
         "    var dig_buf: [u8; 32] = [0_u8; 32];\n" ++
-        "    let dig_str = str.format_int(&mut dig_buf, order_digest, radix: 16) catch { return 1; };\n" ++
+        "    let dig_str = str.format_int(&mut dig_buf, order_digest, radix=16) catch { return 1; };\n" ++
         "    _ = @sys_write(1, dig_str.as_bytes());\n" ++
         "    _ = @sys_write(1, \"\\n\".as_bytes());\n" ++
         "\n" ++

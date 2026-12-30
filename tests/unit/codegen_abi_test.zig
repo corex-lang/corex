@@ -179,17 +179,17 @@ test "test_type_layout_resolver_struct_reordering_repr_c_packed_cache_aligned_so
         \\    pub count: u64,
         \\    pub tag_b: u8,
         \\}
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct PackedStruct {
         \\    pub flag: bool,
         \\    pub count: u64,
         \\    pub tag_b: u8,
         \\}
-        \\@repr(align: .CacheLine)
+        \\@repr(align=.CacheLine)
         \\pub struct CacheLineCounter {
         \\    pub val: u64,
         \\}
-        \\@repr(align: 32)
+        \\@repr(align=32)
         \\pub struct ExplicitAligned {
         \\    pub byte_val: u8,
         \\}
@@ -198,7 +198,7 @@ test "test_type_layout_resolver_struct_reordering_repr_c_packed_cache_aligned_so
         \\    pub flags: u8,
         \\}
         \\@extern("C")
-        \\@link(name: "puts")
+        \\@link(name="puts")
         \\pub fn c_puts(msg: *u8): i32;
     ;
 
@@ -827,7 +827,7 @@ test "test_dr24_codegen_abi_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub ptr: &i32,
         \\    pub tag_zst: (),
         \\}
-        \\@repr(C, packed: 2, align: 16, zero_pad: true)
+        \\@repr(C, packed=2, align=16, zero_pad=true)
         \\pub struct PackedCapAligned {
         \\    pub head: u8,
         \\    pub word: u32,

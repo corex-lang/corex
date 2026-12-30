@@ -37,7 +37,7 @@ pub const TranslateOptions = struct {
     is_internal_core: bool = false,
     /// Emits a 3-part `/#` module header comment at the top of the translated `.cx` buffer.
     has_header_comment: bool = false,
-    /// Preserves original C nominal/symbol identifiers (adding `@allow(non-canonical-case, reason: "C FFI binding")` where needed).
+    /// Preserves original C nominal/symbol identifiers (adding `@allow(non-canonical-case, reason="C FFI binding")` where needed).
     is_preserving_c_names: bool = true,
     /// Runs `fmt_engine.formatSource` over the generated `.cx` output for guaranteed `corex fmt` idempotency.
     is_formatted: bool = true,
@@ -846,7 +846,7 @@ const CTranslator = struct {
         // [1] Incomplete forward-declared `struct Handle;` -> opaque zero-sized nominal struct:
         if (!rec.is_complete) {
             if (!isCanonicalPascalTypeIdent(cx_name)) {
-                try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try writer.writeSlices(&.{
                 "@repr(C)\npub ",
@@ -891,17 +891,17 @@ const CTranslator = struct {
         try self.emitBitfieldOrPackedStructBody(rec_id, cx_name, fields, rec.layout_attrs);
     }
 
-    /// Emits a consolidated `@repr(C[, packed: …][, align: …])` attribute line (`ADR-24C`).
+    /// Emits a consolidated `@repr(C[, packed=…][, align=…])` attribute line (`ADR-24C`, `ADR-34A`).
     fn emitReprCAttr(writer: ByteWriter, packed_cap: u32, align_bytes: u64) !void {
         try writer.writeAll("@repr(C");
         if (packed_cap == 1) {
-            try writer.writeAll(", packed: true");
+            try writer.writeAll(", packed=true");
         } else if (packed_cap > 1) {
-            try writer.writeAll(", packed: ");
+            try writer.writeAll(", packed=");
             try writer.writeUnsigned(packed_cap);
         }
         if (align_bytes > 1) {
-            try writer.writeAll(", align: ");
+            try writer.writeAll(", align=");
             try writer.writeUnsigned(align_bytes);
         }
         try writer.writeAll(")\n");
@@ -939,7 +939,7 @@ const CTranslator = struct {
 
         const writer = self.bodyWriter();
         if (!isCanonicalPascalTypeIdent(cx_name)) {
-            try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+            try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
         }
         const union_align: u64 = if (layout_attrs.explicit_align > 1 or
             (has_raw_bytes_layout and summary.align_bytes > 1))
@@ -971,7 +971,7 @@ const CTranslator = struct {
             const fname = try self.dedupMemberName(raw_fname, &used_field_names);
             const fty = try self.lowerType(fld.type_id, fld.contract.nullability, false, 0);
             if (!isCanonicalSnakeValueIdent(fname)) {
-                try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("    @allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try self.emitInlineFieldContractAttrs(fld.contract);
             try writer.writeSlices(&.{ "    pub ", fname, ": ", fty, ",\n" });
@@ -1022,7 +1022,7 @@ const CTranslator = struct {
     ) !void {
         const writer = self.bodyWriter();
         if (!isCanonicalPascalTypeIdent(cx_name)) {
-            try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+            try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
         }
         const eff_packed_cap: u32 = if (layout_attrs.is_packed or layout_attrs.pragma_pack == 1)
             1
@@ -1056,7 +1056,7 @@ const CTranslator = struct {
             const fname = try self.dedupMemberName(raw_fname, &used_field_names);
             const fty = try self.lowerType(fld.type_id, fld.contract.nullability, false, 0);
             if (!isCanonicalSnakeValueIdent(fname)) {
-                try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("    @allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try self.emitInlineFieldContractAttrs(fld.contract);
             try writer.writeSlices(&.{ "    pub ", fname, ": ", fty, ",\n" });
@@ -1218,7 +1218,7 @@ const CTranslator = struct {
         // [2] Emit struct header and physical fields (`_bf_N`, `_pad_N`, and regular members):
         const writer = self.bodyWriter();
         if (!isCanonicalPascalTypeIdent(cx_name)) {
-            try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+            try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
         }
         try emitReprCAttr(writer, if (is_packed_struct_needed) 1 else 0, if (max_align > 1) max_align else 0);
         try writer.writeSlices(&.{ "pub struct ", cx_name, " {\n" });
@@ -1316,7 +1316,7 @@ const CTranslator = struct {
                     const fname = try self.dedupMemberName(raw_fname, &used_field_names);
                     const fty = try self.lowerType(reg.field.type_id, reg.field.contract.nullability, false, 0);
                     if (!isCanonicalSnakeValueIdent(fname)) {
-                        try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                        try writer.writeAll("    @allow(non-canonical-case, reason=\"C FFI binding\")\n");
                     }
                     try self.emitInlineFieldContractAttrs(reg.field.contract);
                     try writer.writeSlices(&.{ "    pub ", fname, ": ", fty, ",\n" });
@@ -1368,7 +1368,7 @@ const CTranslator = struct {
 
             // Getter (`pub fn <field>(&self): <FieldTy>`):
             if (!isCanonicalSnakeValueIdent(acc.field_cx_name)) {
-                try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("    @allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try writer.writeAll("    @inline @no_alloc @no_panic\n");
             try writer.writeSlices(&.{
@@ -1472,7 +1472,7 @@ const CTranslator = struct {
                 .{acc.field_cx_name},
             );
             if (!isCanonicalSnakeValueIdent(setter_name)) {
-                try writer.writeAll("    @allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("    @allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try writer.writeAll("    @inline @no_alloc @no_panic\n");
             try writer.writeSlices(&.{
@@ -1602,14 +1602,14 @@ const CTranslator = struct {
         // Incomplete or empty enum -> integer type alias:
         if (!en_item.is_complete or variants.len == 0) {
             if (!isCanonicalPascalTypeIdent(cx_name)) {
-                try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+                try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
             }
             try writer.writeSlices(&.{ "pub type ", cx_name, " = ", backing_ty, ";\n\n" });
             return;
         }
 
         if (!isCanonicalPascalTypeIdent(cx_name)) {
-            try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+            try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
         }
         try writer.writeSlices(&.{ "@repr(C)\npub enum ", cx_name, ": ", backing_ty, " {\n" });
 
@@ -1707,7 +1707,7 @@ const CTranslator = struct {
 
         const writer = self.bodyWriter();
         if (!isCanonicalPascalTypeIdent(cx_name)) {
-            try writer.writeAll("@allow(non-canonical-case, reason: \"C FFI binding\")\n");
+            try writer.writeAll("@allow(non-canonical-case, reason=\"C FFI binding\")\n");
         }
         try writer.writeSlices(&.{ "pub type ", cx_name, " = ", target_cx, ";\n\n" });
     }
@@ -1736,7 +1736,7 @@ const CTranslator = struct {
         try self.emitted_top_names.put(self.allocator, sym_info.cx_name, {});
         const writer = self.bodyWriter();
 
-        // Emit stacked return-level FFI contract and `@link(name: …)` attributes:
+        // Emit stacked return-level FFI contract and `@link(name=…)` attributes:
         if (fd.ret_contract.free_with_fn.len > 0) {
             try writer.writeSlices(&.{
                 "@free_with(",
@@ -1749,7 +1749,7 @@ const CTranslator = struct {
             });
         }
         if (sym_info.has_link_name_override) {
-            try writer.writeAll("@link(name: ");
+            try writer.writeAll("@link(name=");
             try appendEscapedCxStringLiteral(self.allocator, &self.body_buf, fd.name);
             try writer.writeAll(")\n");
         }
@@ -1864,7 +1864,7 @@ const CTranslator = struct {
         const writer = self.bodyWriter();
         try writer.writeAll("extern \"C\" {\n");
         if (sym_info.has_link_name_override) {
-            try writer.writeAll("    @link(name: ");
+            try writer.writeAll("    @link(name=");
             try appendEscapedCxStringLiteral(self.allocator, &self.body_buf, vd.name);
             try writer.writeAll(")\n");
         }
@@ -2512,10 +2512,10 @@ test "test_c_translate_pointers_opaque_structs_sal_contracts_and_fmt_idempotency
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "args: VaListParam") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "c_ulong") == null);
 
-    // [3] Verify opaque `sqlite3`, deduplicated `Packet`, keyword escape `type_` & `@link(name: "match")`:
+    // [3] Verify opaque `sqlite3`, deduplicated `Packet`, keyword escape `type_` & `@link(name="match")`:
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "_opaque: [u8; 0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub type_: c_int") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name: \"match\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name=\"match\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub extern \"C\" fn match_(") != null);
 
     // [4] Verify `ADR-22F` pointer & callback lowering + SAL / `malloc` contracts:
@@ -2566,9 +2566,9 @@ test "test_c_translate_c23_enums_duplicate_discriminants_nested_unions_and_core_
     defer allocator.free(cx_out);
     try std.testing.expectEqual(@as(u32, 0), sink.error_count);
 
-    // Verify `use core/ffi.` and `@link(name: "SDL_Init")` on normalized `sdl_init`:
+    // Verify `use core/ffi.` and `@link(name="SDL_Init")` on normalized `sdl_init`:
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "use core/ffi.{c_int, c_uint};") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name: \"SDL_Init\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name=\"SDL_Init\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub extern \"C\" fn sdl_init(") != null);
 
     // Verify the emitted enum + duplicate-discriminant constant alias + nested union typecheck cleanly:
@@ -3046,8 +3046,8 @@ test "test_dr24_c_translate_consolidated_repr_link_doc_header_and_literal_braces
 
     try std.testing.expect(std.mem.startsWith(u8, cx_out, "/# Auto-Translated"));
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "//!") == null);
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@repr(C, packed: 2, align: 8)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name: \"fn\")") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@repr(C, packed=2, align=8)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cx_out, "@link(name=\"fn\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "pub const JSON_TEMPLATE: str = \"{\\\"ok\\\":1}\";") != null);
     try std.testing.expect(std.mem.indexOf(u8, cx_out, "{{") == null);
 

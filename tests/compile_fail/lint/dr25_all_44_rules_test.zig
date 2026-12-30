@@ -79,13 +79,13 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_slug = "unused-suppression",
         .expected_applicability = .machine_applicable,
         .negative_src =
-        \\@expect(W0123, reason: "stale hex expectation")
+        \\@expect(W0123, reason="stale hex expectation")
         \\pub fn mask_val(): u32 {
         \\    return 0xDEAD_BEEF_u32;
         \\}
         ++ "\n",
         .positive_src =
-        \\@expect(W0123, reason: "legacy wire constant")
+        \\@expect(W0123, reason="legacy wire constant")
         \\pub fn mask_val(): u32 {
         \\    return 0xdead_beef_u32;
         \\}
@@ -104,7 +104,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
         .positive_src =
-        \\@expect(W0123, reason: "documented hex fixture")
+        \\@expect(W0123, reason="documented hex fixture")
         \\pub fn mask_val(): u32 {
         \\    return 0xdead_beef_u32;
         \\}
@@ -117,7 +117,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_slug = "prefer-expect-over-allow",
         .expected_applicability = .machine_applicable,
         .negative_src =
-        \\@allow(W0203, reason: "short math parameter")
+        \\@allow(W0203, reason="short math parameter")
         \\pub fn step_coord(c: i32): i32 {
         \\    return c + 1;
         \\}
@@ -126,7 +126,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\// corex check: file-allow(W0203) -- module math conventions
         \\
         \\@cfg(target.ptr_width == 64)
-        \\@allow(W0123, reason: "target-gated mask")
+        \\@allow(W0123, reason="target-gated mask")
         \\pub fn step_coord(c: u32): u32 {
         \\    return c ^ 0xdead_beef_u32;
         \\}
@@ -917,7 +917,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         .expected_slug = "deprecated-use",
         .expected_applicability = .machine_applicable,
         .negative_src =
-        \\@deprecated(reason: "use modern_calc", upgrade: "modern_calc($0)")
+        \\@deprecated(reason="use modern_calc", upgrade="modern_calc($0)")
         \\pub fn legacy_calc(val: i32): i32 {
         \\    return modern_calc(val);
         \\}
@@ -931,7 +931,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\}
         ++ "\n",
         .positive_src =
-        \\@deprecated(reason: "use modern_calc", upgrade: "modern_calc($0)")
+        \\@deprecated(reason="use modern_calc", upgrade="modern_calc($0)")
         \\pub fn legacy_calc(val: i32): i32 {
         \\    return modern_calc(val);
         \\}
@@ -1299,7 +1299,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    pub rename: str? = .None,
         \\}
         \\
-        \\@TagAttr(rename: .Some("user-id"))
+        \\@TagAttr(rename=.Some("user-id"))
         \\pub struct Payload {
         \\    pub id: u64,
         \\}
@@ -1310,7 +1310,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\    pub rename: str? = .None,
         \\}
         \\
-        \\@TagAttr(rename: "user-id")
+        \\@TagAttr(rename="user-id")
         \\pub struct Payload {
         \\    pub id: u64,
         \\}
@@ -1361,7 +1361,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| : lhs: Left operand.
         \\/| : lhs: Duplicate left operand.
         \\/| : rhs: Right operand.
-        \\/| => Sum of both operands.
+        \\/| = Sum of both operands.
         \\pub fn add_dup(lhs: i32, rhs: i32): i32 => lhs + rhs;
         ++ "\n",
         .positive_src =
@@ -1369,7 +1369,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/|
         \\/| : lhs: Left operand.
         \\/| : rhs: Right operand.
-        \\/| => Sum of both operands.
+        \\/| = Sum of both operands.
         \\pub fn add_dup(lhs: i32, rhs: i32): i32 => lhs + rhs;
         ++ "\n",
     },
@@ -1383,14 +1383,14 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Scales an integer by two.
         \\/|
         \\/| : value (i32): Input integer.
-        \\/| => Scaled integer.
+        \\/| = Scaled integer.
         \\pub fn scale_two(value: i32): i32 => value * 2;
         ++ "\n",
         .positive_src =
         \\/| Scales an integer by two.
         \\/|
         \\/| : value: Input integer.
-        \\/| => Scaled integer.
+        \\/| = Scaled integer.
         \\pub fn scale_two(value: i32): i32 => value * 2;
         ++ "\n",
     },
@@ -1412,7 +1412,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/|
         \\/| : first: First operand.
         \\/| : second: Second operand.
-        \\/| => Combined sum.
+        \\/| = Combined sum.
         \\pub fn combine_pair(first: i32, second: i32): i32 => first + second;
         ++ "\n",
     },
@@ -1426,14 +1426,14 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Clamps requested byte capacity.
         \\/|
         \\/| : capactiy: Requested byte capacity.
-        \\/| => Clamped capacity.
+        \\/| = Clamped capacity.
         \\pub fn clamp_cap(capacity: usize): usize => capacity;
         ++ "\n",
         .positive_src =
         \\/| Clamps requested byte capacity.
         \\/|
         \\/| : capacity: Requested byte capacity.
-        \\/| => Clamped capacity.
+        \\/| = Clamped capacity.
         \\pub fn clamp_cap(capacity: usize): usize => capacity;
         ++ "\n",
     },
@@ -1447,7 +1447,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Multiplies count by byte stride.
         \\/|
         \\/| : count: Element count.
-        \\/| => Total byte span.
+        \\/| = Total byte span.
         \\pub fn span_bytes(count: usize, stride: usize): usize => count * stride;
         ++ "\n",
         .positive_src =
@@ -1465,7 +1465,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Resets counter slot to zero.
         \\/|
         \\/| : slot: Mutable counter target.
-        \\/| => Nothing returned.
+        \\/| = Nothing returned.
         \\pub fn reset_slot(slot: &mut i32) {
         \\    slot.* = 0;
         \\}
@@ -1498,7 +1498,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Validates a positive integer count.
         \\/|
         \\/| : raw_val: Input integer.
-        \\/| => Validated count.
+        \\/| = Validated count.
         \\/| ! Overflwo: Input exceeded limit.
         \\pub fn check_count(raw_val: i32): i32!ParseFault =>
         \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Overflow);
@@ -1516,7 +1516,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Validates a positive integer count.
         \\/|
         \\/| : raw_val: Input integer.
-        \\/| => Validated count.
+        \\/| = Validated count.
         \\/| ! Overflow: Input exceeded limit.
         \\pub fn check_count(raw_val: i32): i32!ParseFault =>
         \\    if raw_val > 0 => .Ok(raw_val) else .Err(.Overflow);
@@ -1541,7 +1541,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Validates a positive integer count.
         \\/|
         \\/| : raw_val: Input integer.
-        \\/| => Validated count.
+        \\/| = Validated count.
         \\/| ! Overflow: Input exceeded limit.
         \\/| ! Empty: Input was zero.
         \\pub fn check_count(raw_val: i32): i32!ParseFault =>
@@ -1560,7 +1560,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Validates a positive integer count.
         \\/|
         \\/| : raw_val: Input integer.
-        \\/| => Validated count.
+        \\/| = Validated count.
         \\/| ! Empty: Input was zero.
         \\/| ! Overflow: Input exceeded limit.
         \\pub fn check_count(raw_val: i32): i32!ParseFault =>
@@ -1607,7 +1607,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Checks whether a [PacketHeadr] carries payload bytes.
         \\/|
         \\/| : hdr: Frame header.
-        \\/| => `true` when payload bytes are present.
+        \\/| = `true` when payload bytes are present.
         \\pub fn has_payload(hdr: PacketHeader): bool => hdr.payload_len > 0_u32;
         ++ "\n",
         .positive_src =
@@ -1621,7 +1621,7 @@ const ALL_64_RULE_CASES = [RuleId.COUNT]RuleVerificationCase{
         \\/| Checks whether a [PacketHeader] carries payload bytes.
         \\/|
         \\/| : hdr: Frame header.
-        \\/| => `true` when payload bytes are present.
+        \\/| = `true` when payload bytes are present.
         \\pub fn has_payload(hdr: PacketHeader): bool => hdr.payload_len > 0_u32;
         ++ "\n",
     },
@@ -2243,7 +2243,7 @@ test "test_dr25_cascading_stale_expect_cleanup_after_pass1_warning_fix" {
         \\    BadDigit,
         \\}
         \\
-        \\@expect(single-char-ident, reason: "error binding inside manual match")
+        \\@expect(single-char-ident, reason="error binding inside manual match")
         \\pub fn propagate_step(res: i32!StepErr): i32!StepErr {
         \\    let unwrapped = match res {
         \\        .Ok(num) => num,
@@ -2312,7 +2312,7 @@ test "test_dr25_crlf_four_scope_suppression_deletion_and_docstring_hoisting" {
         const crlf_scopes_src =
             "// corex check: file-expect(W0123, W0122) -- crlf file preamble\r\n\r\n" ++
             "/| Computes masked header word.\r\n" ++
-            "@expect(W0101, reason: \"crlf stale standalone attr\")\r\n" ++
+            "@expect(W0101, reason=\"crlf stale standalone attr\")\r\n" ++
             "pub fn mask_header(seed: u32): u32 {\r\n" ++
             "    let base = 0xdead_beef_u32;\r\n" ++
             "    let clean = seed ^ base; // corex check: expect(W0208) -- crlf stale trailing\r\n" ++
@@ -2411,7 +2411,7 @@ test "test_dr25_crlf_four_scope_suppression_deletion_and_docstring_hoisting" {
         const attr_pos = std.mem.indexOf(
             u8,
             hoisted,
-            "@expect(single-char-ident, reason: \"crlf hoist below docstrings\")",
+            "@expect(single-char-ident, reason=\"crlf hoist below docstrings\")",
         ).?;
         const fn_pos = std.mem.indexOf(u8, hoisted, "pub fn eval_offset(c: i32): i32").?;
         try std.testing.expect(doc_pos < attr_pos);

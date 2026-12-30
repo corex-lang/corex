@@ -445,13 +445,15 @@ fn generateFuzzedDocAndUseSource(
             "stretching past column one hundred and fifty for greedy hanging-indent reflow verification.",
         "/| : T: Generic payload type parameter.",
         "/| : first: First value parameter.",
-        "/|     Continuation line with +4 spaces and multi-byte α ─ 𐍈 text.",
+        "/|   Continuation line with +2 spaces and multi-byte α ─ 𐍈 text.",
         "/| : CAP: Compile-time capacity bound.",
         "/| : stray_param: Unmatched parameter preserved losslessly after matched signature params.",
         if (rng.boolean())
-            "/| => Computed output value in `[0, CAP)`."
+            "/| = Computed output value in `[0, CAP)`."
+        else if (rng.boolean())
+            "/| => Legacy fat-arrow return upgraded to equals."
         else
-            "/| -> Legacy thin-arrow return upgraded to fat-arrow.",
+            "/| -> Legacy thin-arrow return upgraded to equals.",
         "/| ! Overflow: Magnitude exceeded [ScaleErr.Overflow] ceiling with unbreakable_" ++
             "identifier_token_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
             "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx tail.",
@@ -553,8 +555,8 @@ test "test_phase114c_doc_ast_soa_sizes_bijection_and_fmt_normalization" {
         "/| Computes span delta.\r\n" ++
         "/|\r\n" ++
         "/| : box_val: Input [SpanBox] window with UTF-8 α ─ 𐍈\r\n" ++
-        "/|     and +4-space continuation line.\r\n" ++
-        "/| => Byte width.\n" ++
+        "/|   and +2-space continuation line.\r\n" ++
+        "/| = Byte width.\n" ++
         "pub fn span_width(box_val: SpanBox): u32 => box_val.undocumented_hi -% box_val.lo;\n" ++
         "pub fn bare_undocumented(): u32 => 0_u32;\n";
 
@@ -651,7 +653,7 @@ test "test_phase114c_doc_ast_soa_sizes_bijection_and_fmt_normalization" {
     const pos_val_second = std.mem.indexOf(u8, out_txt, "/| : second_val: Second signature parameter").?;
     const pos_typo_one = std.mem.indexOf(u8, out_txt, "/| : typo_after_second: Unmatched parameter entry one").?;
     const pos_typo_two = std.mem.indexOf(u8, out_txt, "/| : typo_after_first: Unmatched parameter entry two").?;
-    const pos_returns = std.mem.indexOf(u8, out_txt, "/| => Decoded element count in `[0, CAP)`.").?;
+    const pos_returns = std.mem.indexOf(u8, out_txt, "/| = Decoded element count in `[0, CAP)`.").?;
     const pos_err = std.mem.indexOf(u8, out_txt, "/| ! Overflow: Value exceeded maximum ceiling.").?;
     const pos_opt = std.mem.indexOf(u8, out_txt, "/| ? Input window is empty after trimming.").?;
     const pos_unsafe = std.mem.indexOf(u8, out_txt, "/| unsafe: Caller must guarantee `raw_ptr`").?;
@@ -668,10 +670,10 @@ test "test_phase114c_doc_ast_soa_sizes_bijection_and_fmt_normalization" {
     try std.testing.expect(pos_err < pos_opt);
     try std.testing.expect(pos_opt < pos_unsafe);
 
-    // Atomic inline code & link spans must survive unbroken, wrapped onto `/|     ` (`+4`-space) lines `<= 150` cols:
+    // Atomic inline code & link spans must survive unbroken, wrapped onto `/|   ` (`+2`-space) lines `<= 150` cols:
     try std.testing.expect(std.mem.indexOf(u8, out_txt, "`atomic_code_span_alpha_beta_gamma_delta(1, 2)`") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_txt, "[`VeryLongModule.TargetSymbolName`]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out_txt, "\n/|     ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_txt, "\n/|   ") != null);
 
     var line_iter = std.mem.splitScalar(u8, out_txt, '\n');
     while (line_iter.next()) |phys_line| {
@@ -708,8 +710,8 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         \\/|
         \\/| : count: First param doc.
         \\/| : count: Duplicate param doc.
-        \\/| => First return doc.
-        \\/| => Duplicate return doc.
+        \\/| = First return doc.
+        \\/| = Duplicate return doc.
         \\/| ! Bad: First error doc.
         \\/| ! Bad: Duplicate error doc.
         \\/| ? First none doc.
@@ -746,7 +748,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| : count: usize - Leading element count.
             \\/| : width (u32): Column width.
             \\/| : {u32} limit: Upper ceiling.
-            \\/| => u32: Validated sum.
+            \\/| = u32: Validated sum.
             \\/| ! ParseError.Overflow: Sum exceeded [u32.MAX].
             \\pub fn parse_parts(count: usize, width: u32, limit: u32): u32!ParseError {
             \\    if width > limit {
@@ -767,7 +769,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| : count: Leading element count.") != null);
         try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| : width: Column width.") != null);
         try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| : limit: Upper ceiling.") != null);
-        try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| => Validated sum.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| = Validated sum.") != null);
         try std.testing.expect(std.mem.indexOf(u8, one_pass.patched_source, "/| ! Overflow: Sum exceeded [u32.MAX].") != null);
 
         _ = try db.setInput(fid, one_pass.patched_source, .low);
@@ -865,7 +867,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         const fixed_txt = fused_patch.patched_source;
         const p_raw = std.mem.indexOf(u8, fixed_txt, "/| : raw_ptr: Source pointer.").?;
         const p_cap = std.mem.indexOf(u8, fixed_txt, "/| : capacity: Buffer byte capacity.").?;
-        const p_ret = std.mem.indexOf(u8, fixed_txt, "/| => Decoded byte count from [FrameHeader].").?;
+        const p_ret = std.mem.indexOf(u8, fixed_txt, "/| = Decoded byte count from [FrameHeader].").?;
         const p_e1 = std.mem.indexOf(u8, fixed_txt, "/| ! EmptyPayload: Zero bytes supplied.").?;
         const p_e2 = std.mem.indexOf(u8, fixed_txt, "/| ! Io.PermissionDenied: Read permission rejected.").?;
         const p_e3 = std.mem.indexOf(u8, fixed_txt, "/| ! Io.BrokenPipe: Stream closed early.").?;
@@ -903,7 +905,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| Exempts `_` and `@caller_location()` parameters when `active_val` is documented.
             \\/|
             \\/| : active_val: Primary input integer.
-            \\/| => Incremented value.
+            \\/| = Incremented value.
             \\pub fn exempt_special_params(
             \\    active_val: i32,
             \\    _ignored: i32,
@@ -914,7 +916,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| Canonical section order but inverted `! Beta:` before `! Alpha:`.
             \\/|
             \\/| : seed: Input seed.
-            \\/| => Validated seed.
+            \\/| = Validated seed.
             \\/| ! Beta: Seed exceeded ceiling.
             \\/| ! Alpha: Seed was negative.
             \\pub fn standalone_err_sort(seed: i32): i32!StepErr {
@@ -971,7 +973,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
         const w0417_src =
             \\/# Module Header With Invalid Marker
             \\/#
-            \\/# => Module headers cannot declare return contracts.
+            \\/# = Module headers cannot declare return contracts.
             \\
             \\/| Error type for `unit!E` check (`enum` forbids `! Variant:` on container header).
             \\/|
@@ -1008,23 +1010,23 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\    _: 7 = 0,
             \\}
             \\
-            \\/| Unit procedure forbids `=>`.
+            \\/| Unit procedure forbids `=`.
             \\/|
-            \\/| => Forbidden on `unit` return.
+            \\/| = Forbidden on `unit` return.
             \\pub fn unit_proc(seed: u32) {
             \\    _ = seed;
             \\}
             \\
-            \\/| Diverging `never` function forbids `=>`.
+            \\/| Diverging `never` function forbids `=`.
             \\/|
-            \\/| => Forbidden on `never` return.
+            \\/| = Forbidden on `never` return.
             \\pub fn always_traps(): never {
             \\    @trap();
             \\}
             \\
-            \\/| Fallible `unit!HaltErr` procedure forbids `=>`.
+            \\/| Fallible `unit!HaltErr` procedure forbids `=`.
             \\/|
-            \\/| => Forbidden on `unit!HaltErr`.
+            \\/| = Forbidden on `unit!HaltErr`.
             \\/| ! Halt: Halted cleanly.
             \\pub fn unit_result_proc(flag: bool): unit!HaltErr {
             \\    if flag {
@@ -1035,7 +1037,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\
             \\/| Safe infallible non-optional function forbids `!`, `?`, and `unsafe:`.
             \\/|
-            \\/| => Doubled integer.
+            \\/| = Doubled integer.
             \\/| ! Halt: Not a `T!E` function.
             \\/| ? Not an optional `T?` function.
             \\/| unsafe: Not an `unsafe` function.
@@ -1079,7 +1081,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| Documented `pub unsafe fn` satisfies `W0420`.
             \\/|
             \\/| : ptr: Valid aligned non-null pointer.
-            \\/| => Dereferenced `u32` word.
+            \\/| = Dereferenced `u32` word.
             \\/| unsafe: `ptr` must be non-null and aligned to 4 bytes.
             \\pub unsafe fn documented_contract(ptr: *u32): u32 {
             \\    if ptr != .null {
@@ -1104,7 +1106,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| References private helper so `W0402` stays clean.
             \\/|
             \\/| : ptr: Non-null word pointer.
-            \\/| => Loaded word.
+            \\/| = Loaded word.
             \\/| unsafe: `ptr` must point to an initialized `u32`.
             \\pub unsafe fn call_internal(ptr: *u32): u32 => internal_helper(ptr);
         ++ "\n";
@@ -1131,7 +1133,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/|
             \\/| : seed: First parameter description.
             \\/| : seed: Second parameter description.
-            \\@expect(duplicate-doc-entry, reason: "verifying Scope-3 @expect across DocBlock")
+            \\@expect(duplicate-doc-entry, reason="verifying Scope-3 @expect across DocBlock")
             \\pub fn guarded_dup(seed: i32): i32 => seed;
         ++ "\n",
             &.{},
@@ -1149,7 +1151,7 @@ test "test_phase114c_all_10_docstring_lint_rules_fix_fusion_and_suppression_hygi
             \\/| Clean single entry makes `@expect` stale.
             \\/|
             \\/| : seed: Unique parameter description.
-            \\@expect(duplicate-doc-entry, reason: "now stale after removing duplicate")
+            \\@expect(duplicate-doc-entry, reason="now stale after removing duplicate")
             \\pub fn stale_dup_expect(seed: i32): i32 => seed;
         ++ "\n",
             &.{.w0002_unused_suppression},
@@ -1222,7 +1224,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| Trims `src` window.
             \\/|
             \\/| : src: [Span] - Active window.
-            \\/| => [Span]: Trimmed.
+            \\/| = [Span]: Trimmed.
             \\pub fn trim_span(src: Span): Span => src;
         ++ "\n",
             &.{},
@@ -1249,7 +1251,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| Trims `src` window.
             \\/|
             \\/| : src: [Span] - Active window.
-            \\/| => [Spna]: Trimmed.
+            \\/| = [Spna]: Trimmed.
             \\pub fn trim_span(src: Span): Span => src;
         ++ "\n";
         _ = try db.setInput(fid, high1_typo_src, .low);
@@ -1263,7 +1265,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
         defer allocator.free(patch_res.patched_source);
         try std.testing.expectEqual(@as(u32, 0), patch_res.skipped_conflict_count);
         try std.testing.expectEqual(@as(u32, 1), patch_res.applied_count);
-        try std.testing.expect(std.mem.indexOf(u8, patch_res.patched_source, "/| => [Span]: Trimmed.") != null);
+        try std.testing.expect(std.mem.indexOf(u8, patch_res.patched_source, "/| = [Span]: Trimmed.") != null);
 
         _ = try db.setInput(fid, patch_res.patched_source, .low);
         const post_sink = try db.projectFileDiagnostics(fid);
@@ -1293,7 +1295,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| Counts batch items.
             \\/|
             \\/| : items ([Itme]): Input batch.
-            \\/| => Batch length.
+            \\/| = Batch length.
             \\pub fn count_batch(items: &[Item]): usize => items.len();
         ++ "\n";
         _ = try db.setInput(fid, high2_src, .low);
@@ -1334,7 +1336,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
         \\/| ```
         \\/|
         \\/| : raw_ptr: Non-null aligned word pointer.
-        \\/| => Loaded word.
+        \\/| = Loaded word.
         \\/| unsafe: `raw_ptr` must reference a live aligned `u32` allocation.
         \\pub unsafe fn read_fenced_word(raw_ptr: *u32): u32 => raw_ptr.*;
     ++ "\n",
@@ -1704,7 +1706,7 @@ test "test_phase114c_stage3_red_team_regressions_high1_to_low3" {
             \\/| : lhs: Left operand.
             \\/|
             \\/| : rhs: Right operand.
-            \\/| => Sum of `lhs` and `rhs`.
+            \\/| = Sum of `lhs` and `rhs`.
             \\pub fn add_pair(lhs: i32, rhs: i32): i32 => lhs +% rhs;
         ++ "\n";
         var low3_bundle = try buildStandaloneDocBundle(allocator, FileId.fromInt(312), low3_src);
@@ -1760,7 +1762,7 @@ test "test_phase114c_compiler_db_barrier1_early_cutoff_and_cross_file_invalidati
         \\/| Computes validated positive integer from `raw_val`.
         \\/|
         \\/| : raw_val: Signed input candidate.
-        \\/| => Non-negative scaled integer.
+        \\/| = Non-negative scaled integer.
         \\/| ! Empty: `raw_val` was zero.
         \\/| ! InvalidDigit: `raw_val` was negative.
         \\/| ! Overflow: `raw_val` exceeded `1_000`.
@@ -1822,7 +1824,7 @@ test "test_phase114c_compiler_db_barrier1_early_cutoff_and_cross_file_invalidati
         \\/| Updated docstring summary for `compute` with refined contract prose!
         \\/|
         \\/| : raw_val: Updated description of signed input candidate.
-        \\/| => Doubled positive integer within `[2, 2_000]`.
+        \\/| = Doubled positive integer within `[2, 2_000]`.
         \\/| ! Empty: `raw_val` equaled zero.
         \\/| ! InvalidDigit: `raw_val` fell below zero.
         \\/| ! Overflow: `raw_val` exceeded `1_000`.
@@ -1942,7 +1944,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\
         \\/| Default upper ceiling used across scaling steps.
         \\/|
-        \\/| => Constant ceiling `100`.
+        \\/| = Constant ceiling `100`.
         \\pub fn default_ceiling(): i32 => 100_i32;
         \\
         \\/| Multiplies `base` by `factor` under `mode` against `ceiling`.
@@ -1951,7 +1953,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\/| : factor: Non-negative multiplier applied to `base`.
         \\/| : ceiling: Maximum permitted result before clamping or failing.
         \\/| : mode: Overflow policy ([Mode.Strict] or [Mode.Clamp]).
-        \\/| => Scaled integer bounded by `ceiling`.
+        \\/| = Scaled integer bounded by `ceiling`.
         \\/| ! NegativeFactor: `factor` is less than `0`.
         \\/| ! LimitExceeded: Product exceeds `ceiling` while `mode` is [Mode.Strict].
         \\pub fn compute_scaled(base: i32, factor: i32, ceiling: i32, mode: Mode): i32!ScaleError {
@@ -1979,7 +1981,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\/|
         \\/| : seed: Base integer scaled against [math_mod.default_ceiling].
         \\/| : factor: Multiplier forwarded to [math_mod.compute_scaled].
-        \\/| => Strict scaled product bounded by [math_mod.default_ceiling].
+        \\/| = Strict scaled product bounded by [math_mod.default_ceiling].
         \\/| ! NegativeFactor: `factor` was negative.
         \\/| ! LimitExceeded: Product exceeded [math_mod.default_ceiling].
         \\pub fn run_step_a(seed: i32, factor: i32): i32!ScaleError {
@@ -1998,7 +2000,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\/| : seed: Base integer operand.
         \\/| : factor: Multiplier tested against [m.default_ceiling].
         \\/| : mode: Policy forwarded to [compute_scaled].
-        \\/| => Biased scaled integer when scaling succeeds.
+        \\/| = Biased scaled integer when scaling succeeds.
         \\/| ? `factor` was negative or [Mode.Strict] overflowed [m.default_ceiling].
         \\pub fn run_step_b(seed: i32, factor: i32, mode: Mode): i32? {
         \\    return match compute_scaled(seed, factor, m.default_ceiling(), mode) {
@@ -2018,7 +2020,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\
         \\/| Aggregates strict, clamped, and fallible scaling checks across all execution backends.
         \\/|
-        \\/| => Computed verification total (`142`).
+        \\/| = Computed verification total (`142`).
         \\pub fn verify_all_imports(): i32 {
         \\    var total = 0_i32;
         \\    total +%= run_step_a(10_i32, 3_i32) catch 0_i32;
@@ -2030,7 +2032,7 @@ test "test_phase114c_dr33_four_tier_diff_backends_six_execution_modes_parity" {
         \\
         \\/| Entrypoint verifying identical `0` return code across all 4 backends in `--dev` and `--release`.
         \\/|
-        \\/| => Exit status `0` on exact parity (`142`), or `1` on divergence.
+        \\/| = Exit status `0` on exact parity (`142`), or `1` on divergence.
         \\pub fn main(): i32 {
         \\    if verify_all_imports() != 142_i32 {
         \\        return 1_i32;
@@ -2485,7 +2487,7 @@ test "test_phase114c_post_phase_lint_filter_160_line_doc_and_doc_ast_edge_cases"
         }
         try long_doc_builder.appendSlice(
             allocator,
-            "@expect(non-canonical-doc-order, reason: \"verifying O(1) 160-line DocBlock @expect range\")\n" ++
+            "@expect(non-canonical-doc-order, reason=\"verifying O(1) 160-line DocBlock @expect range\")\n" ++
                 "pub fn expected_large_doc(seed: i32): i32 => seed;\n",
         );
 
@@ -2612,6 +2614,7 @@ test "test_phase114c_post_phase_lint_filter_160_line_doc_and_doc_ast_edge_cases"
         try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : limit: Upper element bound.\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : sep: Delimiter string containing colon.\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| : step: Stride between items.\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, patch_one.patched_source, "/| = Encoded length.\n") != null);
 
         _ = try db.setInput(fid, patch_one.patched_source, .low);
         const post_sink = try db.projectFileDiagnostics(fid);
@@ -2667,9 +2670,9 @@ test "test_phase114c_post_phase_lint_filter_160_line_doc_and_doc_ast_edge_cases"
                 "/| : count: Must satisfy `count` > 0 for issue #123 with closure |x| x + 1",
             ) != null,
         );
-        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     - First bullet item\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     | Col | Meaning |\n") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|     ### Notes\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|   - First bullet item\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|   | Col | Meaning |\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cont_p1.formatted_text, "\n/|   ### Notes\n") != null);
 
         var cont_p2 = try corex.formatSource(allocator, cont_p1.formatted_text, FileId.fromInt(457));
         defer cont_p2.deinit(allocator);

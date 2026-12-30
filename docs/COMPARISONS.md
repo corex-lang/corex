@@ -17,7 +17,7 @@ It serves two roles:
 
 ## 2. Cross-Language Capability Matrix
 
-Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4g`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
+Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `stage0/` + `core/` + `stdlib/cx/` + `vscode-ext-corex` (`Phases 0–11.4h`); **`[v0.0.1]`** = scheduled in `Phase 12` prior to initial release; **`[0.x]`** = scheduled in `Phase 13.0–13.4` prior to `v1.0.0`.
 
 | Dimension | CoreX | Rust | Zig | C23 / C++23 | Go | Python |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -85,12 +85,12 @@ Status legend inside CoreX cells: **`[Live]`** = implemented and verified in `st
 CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swift, and modern ML languages – redesigned to compile to 100% static, zero-allocation machine code:
 
 -   **Flow-Sensitive `is` / `is not` & Strict Left-to-Right Bounded `:=` (`SE-01`, `SE-02`, `SW-035`):** `if (pkt := next_packet()) is .Some(header) and header.tag == 1 { … }` binds and narrows types in strict written left-to-right order across `if`/`while` conditions, standalone positive `and` chains, `match (x := expr) { … }` headers, `f"…"` holes (`{x := expr}`), and call/initializer lists – with zero outer-scope leakage and automatic reverse-LIFO `AutoDrop` cleanup (`E0304` on unconsumed `@linear`).
--   **Universal `: ReturnType`, `=>` Expression Functions, Explicit Braced `return` & `/` / `*` Parameter Zones (`SE-07`, `SE-11`, `DR-26`, `DR-29`, `SW-033`):** Every declaration, callable type (`fn(A): B`, `|A|: B`), and typed closure (`|x: i32|: i32 => x + 1`) uses one uniform `: ReturnType` sigil (retiring `->`), single-expression value functions write `pub fn len(&self): usize => self.count;`, braced `{ … }` non-`unit` functions state explicit `return expr;` (keeping value tail expressions inside `if`/`else`, `match` arms, closures, and `let x = { … };`), and `pub fn open(path: str, /, *, read: bool = true, create: bool = false): File!IoError` prevents boolean-trap call sites (`open("a.txt", read: true)`).
+-   **Universal `: ReturnType`, `=>` Expression Functions, Explicit Braced `return`, `/` / `*` Parameter Zones & Compact `=` Call Punning (`SE-07`, `SE-11`, `DR-26`, `DR-29`, `DR-34`, `SW-033`):** Every declaration, callable type (`fn(A): B`, `|A|: B`), and typed closure (`|x: i32|: i32 => x + 1`) uses one uniform `: ReturnType` sigil (retiring `->`), single-expression value functions write `pub fn len(&self): usize => self.count;`, braced `{ … }` non-`unit` functions state explicit `return expr;`, and `pub fn open(path: str, /, *, read: bool = true, create: bool = false): File!IoError` pairs compact `=` keyword arguments with postfix `key=` same-name punning (`open("a.txt", read=true)`, `panic_at(msg, fatal=true, loc=)`; reserving `:` strictly for types and `{ field: val }` records while inferring `[T; _]` / `[0_u8; _]` fixed-array lengths locally).
 -   **`1 File == 1 Module` Topology, Inline `[pub] mod Name { … }` Sub-Namespaces, Spaced `& .` Dual `use` & Universal Single-Symbol Unwrapping (`DR-30`, `DR-33`, `SW-047`):** Every `.cx` file is automatically a module (`0` out-of-line `mod foo;` files, `0` `mod.cx` / `index.cx` barrels, file-top `@cfg(expr);` Early-Cutoff OS pruning, and file-local `[pub] mod Name { … }` lexical sub-namespaces eliminating dummy ZST structs). Header-only `use` separates filesystem/package navigation (`/`, `./`, `../`, `pkg/`) from in-module symbol projection (`.`), supports selective `@attribute_schema` imports (`use cx/cli.{cli_command, arg, flag};`), binds both a module namespace and direct symbols in one statement via spaced `& .` (`use cx/fs & .{BufReader, File};`, `use ./fs as vfs & .FsError;`, retiring `as fs.{…}`, `{self}`, and `*` globs), wraps projections in `{…}` strictly when `arity >= 2` (`use cx/http.StatusCode.Ok;`), and enforces `**/internal/**` directory jailing (`E0025`, `E0252`–`E0254`, `W0202`, `W0216`–`W0217`, `W0404`).
 -   **Plain `"…"` Literals, Explicit `f"{expr=}"` / `f#"…"#` Formatting & `"<newline> … "` Multiline Strings (`SE-12`, `SE-13`, `DR-24`):** Unprefixed `"…"` is 100% plain `Copy` `str` (so JSON, SQL, regexes, and C codegen need zero `{{`/`}}` escaping), while `f"state: {count=}, {mask=:#010x}"` and `#`-guarded `f#"…"#` compile format specs into 8-byte `FmtSpec` descriptors (`0` heap allocations when passed to `FmtArgs` sinks like `@panic(f"bad {code=:#06x}")` or `Writer.print`). Any string form spans multiple dedented lines simply by following its opening `"` with a newline (`"<newline> … "`), retiring `"""` clutter.
--   **Fat-Arrow `if cond => a else b`, Consolidated `@repr` / `@link` & Verified `/#` / `/|` Contract Docstrings (`DR-24`, `DR-27`, `DR-29`):** Condition-first `if cond => a else b` supports full `SE-01` `is` and `SE-02` `:=` narrowing without `{ }` noise; `@repr(C, packed: true, align: 64, zero_pad: true)` and `@link(name: "…", section: "…")` pack horizontally on one `<= 100`-column line while solving Rust's `packed` + `align` conflict (`E0587`); and `/#` (module) + `/|` (item) + `//` (comment) pair zero-copy `@soa` `DocAst` operator-mirrored contract sigils (`: name:`, `=>`, `! Variant:`, `?`, `unsafe:`, `[SymbolPath]`) with `corex fmt` signature-order auto-sorting and `W0213`–`W0215` / `W0415`–`W0421` verification (`0` body/MIR rebuilds on doc edits via Barrier-1 Early Cutoff).
+-   **Fat-Arrow `if cond => a else b`, Consolidated `@repr` / `@link` & Verified `/#` / `/|` Contract Docstrings (`DR-24`, `DR-27`, `DR-29`, `DR-34`):** Condition-first `if cond => a else b` supports full `SE-01` `is` and `SE-02` `:=` narrowing without `{ }` noise; `@repr(C, packed=true, align=64, zero_pad=true)` and `@link(name="…", section="…")` pack horizontally on one `<= 100`-column line while solving Rust's `packed` + `align` conflict (`E0587`); and `/#` (module) + `/|` (item) + `//` (comment) pair zero-copy `@soa` `DocAst` operator-mirrored contract sigils (`: name:`, `=`, `! Variant:`, `?`, `unsafe:`, `[SymbolPath]`, `+2`-space `/|   ` continuations) with `corex fmt` signature-order auto-sorting and `W0213`–`W0215` / `W0415`–`W0421` verification (`0` body/MIR rebuilds on doc edits via Barrier-1 Early Cutoff).
 -   **Zero-Call MVS `subscript` Accessors & First-Class `@soa` Views (`SE-21`, `DR-31`):** `pub subscript(row: usize, col: usize): T { & => …, &mut => &mut … }` (plus braced `& { … yield …; }` / `&mut { … yield &mut …; }` virtual projections) compiles multi-dimensional indexing (`grid[r, c] += 1`) directly into inlined pointer projections with SAST post-`yield` writeback safety, while `@soa Vec[T]` and `&[mut] @soa [T]` transpose structs into contiguous SIMD-friendly columns with zero proc-macro boilerplate.
--   **`@constructor` & `@builder` Trailing Blocks (`SE-22`):** Enables SwiftUI/Kotlin-clean declarative DSLs (`Row(gap: 8) { Button("Save"); }`) that desugar to flat sequential `&mut Scope` calls with zero vtables or temporary VDOM heap trees.
+-   **`@constructor` & `@builder` Trailing Blocks (`SE-22`):** Enables SwiftUI/Kotlin-clean declarative DSLs (`Row(gap=8) { Button("Save"); }`) that desugar to flat sequential `&mut Scope` calls with zero vtables or temporary VDOM heap trees.
 -   **Symmetric `^label` Jumps, `^fsm match` State Machines, Scoped `with` / `for … in own?` Context Managers & Unified Pattern Ergonomics (`SE-23`, `DR-32`, `SW-050`):** `^fsm match state { .Idle => continue ^fsm .Header, … }`, `with file := (root / "in.cx").open()?, mut out := stdout_locked() { … }`, and `for entry in own? root.rglob("*.cx")? { … }` pair symmetric byte-adjacent `^label` anchors with reverse-LIFO lexical `@linear` `Scoped` finalization (across normal exit, `break`, `return`, and `?`), multi-level nested Maranget `match` exhaustiveness, `whole := [0x43, ..&body, crc]` sub-pattern & borrowed slice-rest bindings, `Pat where cond =>` match guards, and braceless `defer handle.close();` cleanup.
 -   **Simultaneous Tuple Swaps, Multi-Target `impl` & Explicit Overflow Assignments (`SE-14`, `SE-15`, `DR-26`):** `(left, right) = (right, left);` executes in 3 interference-free phases, `Config { port: 8080, ..base_cfg }` and `Packet { header: h, ..own prev_pkt }` enforce MVS partial-move and `@linear` leak laws statically, `impl Trait for u8 | u16 | u32 | u64` eliminates macro repetition, and `+%=` / `-%=` / `*%=` / `+|=` / `-|=` / `*|=` make wrapping and saturating updates explicit in place.
 -   **Unified `pathlib`-Grade `Path` / `PathBuf` & Zero-LUT `PURE` Batteries (`STD-09`):** `@constructor Path` (`16 B` `Copy`, `8 B` on `wasm32`) and `24 B` inline-SSO `PathBuf` (`<= 23 B` inline with `0` heap allocations) unify cross-OS path construction onto sealed `Path("a") / "b"` (folding temporary rvalue chains in place) and `buf /= "c.cx"` (`E0405` quick-fix on `str / str`), split `100% PURE` Tier-2 `cx/path` (including `CWE-22` `join_beneath` and `64 B` 2-level Russ Cox `O(|P| + |S|)` non-backtracking `CompiledGlob`) from Tier-3 `FS`/`ENV` `cx/fs` (`16 B` `PathInfo` `walk`, `remove_tree`, `Path.which`, and `32 B` `@linear` `TempDir` / `TempFile`), and pair with `0 B`-LUT constant-time `cx/encoding` (`Hex` & `RFC 4648` §3.5 `Base64`), Histogram + Myers `cx/diff`, and `48 B` zero-copy `RFC 3986` / `8089` `cx/uri`.
@@ -109,14 +109,14 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 ### 3.9 Built-In `< 10 ms` Language Server, Capability Auditor & Zero-Legacy Migration Suite (`[Live]`)
 
--   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`, `DR-27`, `DR-33`, `STD-08`, `Phase 11.4g`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, full `@attribute(key: …)` schema-field hover/definition/completion/`F2` rename, func-cyan `SEM_TOK_METHOD` semantic tokens on custom method-backed operators (`/`, `/=`, `|`, `|=`, `[]`), `DiagnosticTag.Unnecessary` + `unusedRanges` fading on `W0401` unreachable statements after `: never` calls / `return` / `break` / `continue`, context-aware `/|` contract snippet completion, semantic-token delta (with bit-8 `documentation` + MVS parameter/link overlays and quiet `use` punctuation), native `textDocument/documentColor` & `textDocument/colorPresentation` inline color swatches across all 13 `cx/color` + `cx/ansi` constructors (including inside `f"…"` holes), bidirectional atomic `F2` rename across code, call-site `.named_arg` labels, and `/|`/`/#` docstrings, `use ./fs & .FsError;` auto-import merging, and structured hover cards combining `**Type Parameters**` / `**Parameters**` / `**Returns**` / `**Errors**` / `**None**` / `**Safety**` sections above `DR-17` inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
--   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`–`DR-33`):** Evaluates 64 zero-false-positive warning-only rules (`W00xx`–`W05xx`, filling `RuleMask64` `64 / 64` and bijectively mapped to `kebab-case` names, including `10` structured `/|` contract & `[SymbolPath]` intra-doc link rules `W0213`–`W0215` and `W0415`–`W0421`) in the single shared `CompilerDb` pass with `40` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason: "…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
+-   **Sub-Millisecond `corex lsp` Over `CompilerDb` (`DR-12`, `DR-17`, `DR-27`, `DR-33`, `DR-34`, `STD-08`, `Phase 11.4h`):** Built directly into the single `corex` binary with zero external daemons, delivering `< 10 ms` P99 keystroke-to-diagnostic, full `@attribute(key=…)` schema-field & 63-built-in-attribute key/atom hover/definition/completion/`F2` rename, func-cyan semantic tokens across all 90 callable `@intrinsic`s and custom method-backed operators (`/`, `/=`, `|`, `|=`, `[]`), dual hover + sound `F2` rename expansion/contraction (`loc=` ↔ `loc=new_local` / `new_param=loc`) on `DR-34` call punning, `_ = N_usize` inferred-length hover on `[T; _]`, `DiagnosticTag.Unnecessary` + `unusedRanges` fading on `W0401` unreachable statements after `: never` calls / `return` / `break` / `continue`, context-aware `/|` contract snippet completion (`: `, `= `, `! `), semantic-token delta (with bit-8 `documentation` + MVS parameter/link overlays and quiet `use`/`=` punctuation), native `textDocument/documentColor` & `textDocument/colorPresentation` inline color swatches across all 13 `cx/color` + `cx/ansi` constructors (including inside `f"…"` holes), `use ./fs & .FsError;` auto-import merging, and structured ` · ` hover cards combining `**Type Parameters**` / `**Parameters**` / `**Returns**` / `**Errors**` / `**None**` / `**Safety**` sections above `DR-17` inferred capabilities (`[fs, net, unsafe_op]` or `none (pure)`), `@no_alloc`/`@no_panic` verification status, and exact `@max_stack(N)` frame byte budgets on 100,000-LOC workspaces.
+-   **Compiler-Integrated Linter & Supply-Chain Capability Auditor (`corex check`, `DR-25`–`DR-34`):** Evaluates 64 zero-false-positive warning-only rules (`W00xx`–`W05xx`, filling `RuleMask64` `64 / 64` and bijectively mapped to `kebab-case` names, including `W0202` `k=k` → `k=` & `{ f: f }` → `{ f }` folding and `10` structured `/|` contract & `[SymbolPath]` intra-doc link rules `W0213`–`W0215` and `W0415`–`W0421`) in the single shared `CompilerDb` pass with `40` `Auto` (`--fix`) and `7` `Unsafe` (`--fix-unsafe`) transactional multi-pass rewrites, self-cleaning 4-scope `@expect(rule, reason="…")` (`W0002` when stale; `W0004` preferring `@expect` over unconditional `@allow`), `[lint]` `disable = […]` package opt-out, `--deny-warnings`, `corex check --caps` package capability matrices, and `corex check --explain-caps` shortest BFS call-chain witnesses (`[Live]`).
 -   **4-Tier Zero-Legacy `corex upgrade` Engine (`DR-14`, `UR-21-00`–`UR-32-05`, `49` rules):** Automatically relocates retired `mod.cx` / `root.cx` hubs and extracts inline `mod` blocks (`Tier 0`), upgrades lexical tokens and docstrings (`Tier 1`), rewrites lossless CST surface constructs (`Tier 2`), and modernizes `TypeId`-resolved idioms, `@deprecated` / `@fix_inline` library calls, and `corex.toml` / `corex.lock` manifests (`Tier 3`, `--accept-caps` without ever overriding `deny_caps`) while preserving 100% of comments and rolling back atomically if syntax errors increase.
--   **Zero-Dependency `< 40 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` structured `: name:` / `=>` / `! Variant:` / `?` / `unsafe:` / `[SymbolPath]` contracts, `/` + `.` + `& .` dual-axis `use` headers, `@soa`, symmetric `^label`s, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring `SnippetString` docstring & `f"…"` hole IntelliSense, native inline color swatches & color-picker edits (`registerColorProvider`), `▸ Run test` / `▸ Run bench` CodeLens, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST + `*.documentation` semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
+-   **Zero-Dependency `< 40 KB` Official VS Code & OpenVSX Extension (`vscode-ext-corex` `v1.0.0`):** Ships a non-backtracking CoreX v1.0 TextMate grammar (highlighting `/#` & `/|` structured `: name:` / `=` / `! Variant:` / `?` / `unsafe:` / `[SymbolPath]` contracts, func-cyan `@intrinsic`s, compact `@attr(key=val)` & `call(key=val, pun=)` arguments, `[T; _]` length holes, `/` + `.` + `& .` dual-axis `use` headers, `@soa`, symmetric `^label`s, bright-red `{placeholder}` spans in plain `"…"`, and nested `{expr}` scopes in `f"…"` / `f#"…"#`) paired with a zero-runtime-dependency `corex lsp` and `corex fmt` client featuring `SnippetString` docstring & `f"…"` hole IntelliSense, native inline color swatches & color-picker edits (`registerColorProvider`), Codicon `$(play)` `Run test` / `Run all tests` / `Run bench` / `Run all benchmarks` / `Run` & `trait` `N implementations` peek CodeLenses (`corex.codeLens.enable`), native `LogOutputChannel` diagnostics with Windows `NTSTATUS` exit decoding, `1px` multiline strip-margin guides, `0.58` opacity dimming on `_ = ident;` discards and `_unused` bindings, custom MVS/SAST + `*.documentation` semantic token modifiers, and Workspace Trust gating (`[Live]` locally; Marketplace release in Stage `L1`).
 
 ### 3.10 Perceptual Terminal UX, Zero-Allocation CLI v2, Civil Calendar, SIMD Codecs & Deterministic Verification (`[Live]`)
 
--   **Perceptual `4 B` `cx/color`, Compositional `16 B` `cx/ansi` & `XulbuX`-Grade `cx/cli` v2 (`STD-08`, `SW-034`):** Pairs `4 B` `@repr(C, align: 4, zero_pad: true)` `Color` (`comptime` `Color.hex`, Björn Ottosson `Oklab`/`Oklch`, asymmetric `APCA-W3` + WCAG 2.1 contrast, and `0 B`-table Redmean ANSI-256/16 quantizers) with `16 B` `Style` + `132 B` 8-frame `StyleStack` (nested `SGR 22` restore transitions without `\x1b[0m` clobbering, TrueColor → 256 → 16 → `NO_COLOR` auto-downgrade, ANSI-preserving `UAX #29` `visible_width`/`truncate_in`/`wrap_ansi_streaming`, `OSC 8` hyperlinks, and `@linear` `DECSET 2026` `SyncUpdateGuard` / `RawModeGuard`), `XulbuX`-grade `write_banner` / `write_box` (`{hr}`) / `write_log`, `40 Hz` stdout/stderr-intercepting `@linear` `ProgressBarGuard` (`▏▎▍▌▋▊▉█`) & `ThrobberGuard`, cross-OS `read_key` & interactive prompts (`confirm`, `prompt_input`, `prompt_parsed`, `password`, `select`, `multi_select`), zero-heap `@cli_command` v2 (`comptime` `{cmd}` auto-colored help, counted `-vvv`, `--color[=WHEN]` `default_missing`, `choices`, cluster-collision-checked `-nt` `short_alias`, `195 B` OSA typo hints, 8-lane diagnostics, Myers diffs, and `< 10 KB` freestanding `.wasm`), and zero-alloc `cx/str.plural`.
+-   **Perceptual `4 B` `cx/color`, Compositional `16 B` `cx/ansi` & `XulbuX`-Grade `cx/cli` v2 (`STD-08`, `SW-034`):** Pairs `4 B` `@repr(C, align=4, zero_pad=true)` `Color` (`comptime` `Color.hex`, Björn Ottosson `Oklab`/`Oklch`, asymmetric `APCA-W3` + WCAG 2.1 contrast, and `0 B`-table Redmean ANSI-256/16 quantizers) with `16 B` `Style` + `132 B` 8-frame `StyleStack` (nested `SGR 22` restore transitions without `\x1b[0m` clobbering, TrueColor → 256 → 16 → `NO_COLOR` auto-downgrade, ANSI-preserving `UAX #29` `visible_width`/`truncate_in`/`wrap_ansi_streaming`, `OSC 8` hyperlinks, and `@linear` `DECSET 2026` `SyncUpdateGuard` / `RawModeGuard`), `XulbuX`-grade `write_banner` / `write_box` (`{hr}`) / `write_log`, `40 Hz` stdout/stderr-intercepting `@linear` `ProgressBarGuard` (`▏▎▍▌▋▊▉█`) & `ThrobberGuard`, cross-OS `read_key` & interactive prompts (`confirm`, `prompt_input`, `prompt_parsed`, `password`, `select`, `multi_select`), zero-heap `@cli_command` v2 (`comptime` `{cmd}` auto-colored help, counted `-vvv`, `--color[=WHEN]` `default_missing`, `choices`, cluster-collision-checked `-nt` `short_alias`, `195 B` OSA typo hints, 8-lane diagnostics, Myers diffs, and `< 10 KB` freestanding `.wasm`), and zero-alloc `cx/str.plural`.
 -   **Sub-Nanosecond Neri–Schneider EAF Civil Calendar & Zero-`libc` Timezones (`cx/time`, `STD-08`, `SW-005`):** Implements Cassio Neri & Lorenz Schneider Euclidean Affine Functions (`EAF`) $O(1)$ division-minimized proleptic Gregorian conversions (`CivilDate` `4 B`, `CivilTime` `8 B`, `UtcOffset` `4 B`, `DateTime` `16 B`, `Weekday` `1 B`) across all `7,304,484` days in `-9999-01-01..=9999-12-31`, zero-`libc` POSIX `TZif` (`v1`–`v4`) + Win32 `GetDynamicTimeZoneInformation` local offsets (`UtcOffset.UTC` deterministic under `--sim`), and zero-allocation RFC 3339 / RFC 9557 (`[TimeZone]` / `[u-ca=…]`) parsing & formatting unified directly with `cx/serde/toml`.
 -   **`simdjson`-Class 64-Byte Tape JSON, Lossless `@soa` TOML v1.1 & `@secret`-Safe `@derive` (`cx/serde`):** Unifies zero-copy `8 B` `TapeWord` JSON (`4 x Simd[u8, 16]` + borrow-free SWAR, `Schubfach` / `Eisel–Lemire` floats, bounded LSP `Content-Length` framing), lossless `@soa` `8 B` `TomlToken` + `16 B` `TomlCstNode` TOML v1.1 (`TomlEditor` surgical edits preserving every `#` comment), and OOM-DoS-capped LEB128/ZigZag binary wire encoding – while rejecting `@secret` serialization at compile time (`E0402`).
 -   **FoundationDB-Style `--sim`, `SanCov` + `TORC8` `--fuzz` & `1.4826 * MAD` `corex bench` (`cx/test`, `cx/bench`):** Executes multi-seed deterministic virtual-clock, `SimVfs` crash-rollback, and `0..N_alloc` `System`+`Arena` OOM countdown simulations (`W0332` under `--sim-strict`), graybox `SanCov` + `TORC8` I2S fuzzing with `@derive(Arbitrary)` `ChoiceSpan` 5-pass internal shortlex shrinking, and `@no_alloc` MAD-trimmed microbenchmarks reporting `allocs/op`, `Peak Mem`, and untrimmed `P95`/`P99` tail latencies.
@@ -148,7 +148,7 @@ CoreX systematically adopts the highest-leverage ergonomic wins from Python, Swi
 
 -   **Where C / C++ Hurt:** Silent Use-After-Free, double-free, uninitialized stack reads, spatial buffer overflows, signed overflow UB, preprocessor macro traps, sluggish C++ header/template compilation, implicit copy-constructor landmines, and lack of a built-in package manager, formatter, test runner, or fuzz/sim harness.
 -   **How CoreX Wins:**
-    -   **Eliminates UAF, double-free, uninitialized reads (`&out` `E0422`), exclusivity bugs (`E0305`), misaligned packed borrows (`E0441`), silent `CWE-195`/`CWE-197` cast truncation (`E0451`), and static OOB (`E0307`) at compile time** while keeping C-identical struct layout control (`@repr(C, packed: true, align: 64, zero_pad: true)`, auto-width `bit_field Name: u32` / `[u8; N]` with `Int[W]` & `_: W = 0`, `enum Name: u8`, `*opaque`) (`[Live]`).
+    -   **Eliminates UAF, double-free, uninitialized reads (`&out` `E0422`), exclusivity bugs (`E0305`), misaligned packed borrows (`E0441`), silent `CWE-195`/`CWE-197` cast truncation (`E0451`), and static OOB (`E0307`) at compile time** while keeping C-identical struct layout control (`@repr(C, packed=true, align=64, zero_pad=true)`, auto-width `bit_field Name: u32` / `[u8; N]` with `Int[W]` & `_: W = 0`, `enum Name: u8`, `*opaque`) (`[Live]`).
     -   **Explicit `own` moves and `Copy`-gated value parameters (`E0420`, `E0421`)** eliminate hidden C++ copy constructors (`[Live]`).
     -   **All-in-one `< 1 MB` binary** (`build`, `run`, `test`, `bench`, `fmt`, `check`, `doc`, `init`, `lsp`, `upgrade`, `translate-c`) replacing CMake + Ninja + clang-format + clang-tidy + AddressSanitizer + GoogleTest (`[Live]` / `[v0.0.1]`).
 
@@ -359,8 +359,8 @@ pub fn Section(
 pub fn build_toolbar(): UiList {
     // Compiles to flat sequential stack mutations (`state.count == 3`, `total_weight == 7`):
     return Section("Actions") {
-        Item(weight: 4);
-        Item(weight: 2);
+        Item(weight=4);
+        Item(weight=2);
         Item();
     };
 }
@@ -433,8 +433,12 @@ pub fn main(): i32 => parse_counter(r#"{"ok":1}"#);
 
 ```cx
 // Library authors attach hazard-checked rewrite templates directly to `@deprecated`:
-@deprecated(since: "0.2.0", reason: "use connect_timeout", upgrade: "connect_timeout($0, timeout_ms: 5000)")
-pub fn connect_host(endpoint: str): i32 => connect_timeout(endpoint, timeout_ms: 5000);
+@deprecated(
+    since="0.2.0",
+    reason="use connect_timeout",
+    upgrade="connect_timeout($0, timeout_ms=5000)",
+)
+pub fn connect_host(endpoint: str): i32 => connect_timeout(endpoint, timeout_ms=5000);
 
 pub fn connect_timeout(endpoint: str, *, timeout_ms: u32 = 5000): i32 {
     _ = endpoint;
@@ -442,8 +446,8 @@ pub fn connect_timeout(endpoint: str, *, timeout_ms: u32 = 5000): i32 {
 }
 
 // Running `corex check --fix` or `corex upgrade` rewrites `connect_host(addr)` →
-// `connect_timeout(addr, timeout_ms: 5000)` automatically when `$0` is pure and comment-free!
-pub fn bootstrap_client(addr: str): i32 => connect_timeout(addr, timeout_ms: 5000);
+// `connect_timeout(addr, timeout_ms=5000)` automatically when `$0` is pure and comment-free!
+pub fn bootstrap_client(addr: str): i32 => connect_timeout(addr, timeout_ms=5000);
 ```
 
 ### Showcase 10: Zero-Instruction Arena Drop Elision, `with_scratch` (`E0328`) & `24B` SSO `String` (`[Live]`)
@@ -489,7 +493,7 @@ pub fn summarize_tokens(tokens: &[str], /): String!AllocError {
 use cx/io.{IoError, Writer};
 
 /| 16-byte cache-friendly DMA header (`@repr` solves Rust's `packed` + `align` conflict).
-@repr(C, align: 8, zero_pad: true) @derive(Copy, Equatable, Debug)
+@repr(C, align=8, zero_pad=true) @derive(Copy, Equatable, Debug)
 pub struct FrameHeader {
     /| Monotonic sequence number.
     pub seq: u64,
@@ -525,7 +529,7 @@ pub fn write_status(out: &mut Writer, hdr: FrameHeader?, node: str): unit!IoErro
 
 /| Reserves an internal cross-module hook until sibling `cx/io` lands; once called outside this module,
 /| `corex check` automatically flags the stale `@expect` via `W0002` with a 1-click removal fix!
-@expect(unused-pkg-visibility, reason: "reserved for sibling wire codec")
+@expect(unused-pkg-visibility, reason="reserved for sibling wire codec")
 pub(pkg) fn encode_varint_tail(word: u64): u8 => (word & 0x7F_u64) as% u8;
 ```
 
@@ -584,29 +588,28 @@ use cx/str.String;
 use cx/test.assert_eq;
 
 /| Command-line options parsed into stack memory with zero heap allocations.
-@derive(Copy, Equatable)
-@cli_command(name: "cx-serve", version: "0.1.0", about: "Zero-alloc CLI demo")
+@derive(Copy, Equatable) @cli_command(name="cx-serve", version="0.1.0", about="Zero-alloc CLI demo")
 pub struct ServeOpts {
     /| Worker thread count (`-j` / `--jobs`).
-    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker threads")
+    @arg(short='j', long="jobs", value_name="N", help="Worker threads")
     pub jobs: u16 = 4,
     /| Suppresses startup status banner (`-q` / `--quiet` / `--no-quiet`).
-    @flag(short: 'q', long: "quiet", help: "Suppress banner", negatable: true)
+    @flag(short='q', long="quiet", help="Suppress banner", negatable=true)
     pub quiet: bool = false,
 }
 
 /| Service endpoint configuration derived across JSON, TOML, and property-test generators.
-@derive(Equatable, Debug, Serialize, Deserialize, Arbitrary) @serde(deny_unknown_fields: true)
+@derive(Equatable, Debug, Serialize, Deserialize, Arbitrary) @serde(deny_unknown_fields=true)
 pub struct ServiceConfig {
     /| Logical service identifier mapped from `"service-name"`.
-    @serde(rename: "service-name")
+    @serde(rename="service-name")
     pub name: String,
     /| Bound TCP listener port.
     pub port: u16 = 8080,
 }
 
 test "zero-alloc CLI, SIMD JSON round-trip, and comment-preserving TomlEditor" {
-    let argv: [str; 3] = ["cx-serve", "-j", "8"];
+    let argv: [str; _] = ["cx-serve", "-j", "8"];
     let opts = cli.parse_from_slice[ServeOpts](&argv) catch unreachable;
     assert_eq(&opts.jobs, &8_u16);
 
@@ -662,7 +665,7 @@ pub struct Particle {
 /|
 /| : particles: Mutable Structure-of-Arrays particle slice (`x`, `vx`, `age` stored as separate SIMD-ready columns).
 /| : batches: Owned packet batches consumed via `for … in own`.
-/| => Checksum byte of the first non-empty `0x43`-prefixed packet (`0` if none match).
+/| = Checksum byte of the first non-empty `0x43`-prefixed packet (`0` if none match).
 pub fn step_and_scan(particles: &mut @soa [Particle], batches: own Vec[&[u8]], /): u8 {
     for i in 0..particles.len() {
         particles[i].x += particles[i].vx;
@@ -700,14 +703,14 @@ use cx/time.{DateTime, TimeParseError};
 /| : raw_ts: RFC 3339 / RFC 9557 timestamp (`[TimeZone]` and `[u-ca=…]` suffixes validated).
 /| : errors: Diagnostic count pluralized inline with zero intermediate heap allocations.
 /| : caps: Target terminal color depth and capability descriptor.
-/| => Styled status line downsampled to `caps` (`TrueColor` -> `256` -> `16` -> `NO_COLOR`).
+/| = Styled status line downsampled to `caps` (`TrueColor` -> `256` -> `16` -> `NO_COLOR`).
 pub fn render_status_line(raw_ts: str, errors: usize, caps: TermCaps, /): String!TimeParseError {
     let badge = S.BG.color(Color.hex("#6352FF").lighten(0.04_f32)).with_auto_fg().bold();
     let stamp = DateTime.parse_rfc3339(raw_ts)?;
     return .Ok(
         format_string(
             f"{badge("CX")} {(S.BOLD | S.CYAN)(f"{stamp.date} {S.DIM(plural(errors, "error"))}")}",
-            caps: caps,
+            caps=,
         ),
     );
 }
@@ -728,11 +731,11 @@ use cx/mem.Arena;
 /| : arena: Destination arena storing the formatted unified diff slice.
 /| : expected: Reference digest text compared against the staged `.hex` file.
 /| : tag: Raw digest bytes encoded via constant-time `RFC 4648` [Hex].
-/| => Unified diff text inside `arena` (`""` when identical or absent).
+/| = Unified diff text inside `arena` (`""` when identical or absent).
 pub fn stage_and_diff(arena: &mut Arena, expected: str, tag: &[u8], /): str!FsError {
-    with sandbox := TempDir.create(prefix: "cx-rel-")? {
+    with sandbox := TempDir.create(prefix="cx-rel-")? {
         let dist_dir = sandbox.path() / "dist";
-        dist_dir.mkdir(parents: true)?;
+        dist_dir.mkdir(parents=true)?;
         (dist_dir / "TAG.hex").write_atomic(Hex.encode(tag).as_str())?;
 
         for found in own? sandbox.path().rglob("*.hex")? {

@@ -992,7 +992,7 @@ test "test_mir_vm_comptime_diagnostics_e0508_recursion_memory_caps_and_e0509_cyc
 
 test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
     const refl_src =
-        "@attribute_schema(targets: [.StructField])\n" ++
+        "@attribute_schema(targets=[.StructField])\n" ++
         "pub struct FieldMeta {\n" ++
         "    pub slot_id: i32 = 0,\n" ++
         "}\n" ++
@@ -1001,7 +1001,7 @@ test "test_mir_vm_all_nine_reflection_intrinsics_native64_vs_wasm32" {
         "}\n" ++
         "pub struct PtrRecord {\n" ++
         "    pub ptr_ref: &i32,\n" ++
-        "    @FieldMeta(slot_id: 42)\n" ++
+        "    @FieldMeta(slot_id=42)\n" ++
         "    pub tag_word: usize,\n" ++
         "}\n" ++
         "impl Identifiable for PtrRecord {\n" ++
@@ -1357,7 +1357,7 @@ test "test_mir_vm_dr22_byte_literals_raw_ptr_deref_and_caller_location" {
 
 test "test_mir_vm_dr24_plain_literal_braces_fmt_strings_cache_line_and_inline_if" {
     const dr24_vm_src =
-        "@repr(C, align: .CacheLine, zero_pad: true)\n" ++
+        "@repr(C, align=.CacheLine, zero_pad=true)\n" ++
         "pub struct CacheAlignedSlot {\n" ++
         "    pub word: u64,\n" ++
         "}\n" ++
@@ -1423,17 +1423,17 @@ test "test_mir_vm_phase114b_variant_intrinsics_enum_reflection_comptime_str_buil
     const vm_refl_src =
         \\use cx/meta.{ComptimeStrBuilder, MetaTypeId};
         \\
-        \\@attribute_schema(targets: [.EnumVariant])
+        \\@attribute_schema(targets=[.EnumVariant])
         \\pub struct WireOp {
         \\    pub opcode: u32 = 0,
         \\}
         \\
         \\pub enum FrameKind {
-        \\    @WireOp(opcode: 11)
+        \\    @WireOp(opcode=11)
         \\    Ping,
-        \\    @WireOp(opcode: 22)
+        \\    @WireOp(opcode=22)
         \\    Data(u32),
-        \\    @WireOp(opcode: 33)
+        \\    @WireOp(opcode=33)
         \\    Pair(u32, u16),
         \\}
         \\

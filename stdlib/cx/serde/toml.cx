@@ -29,10 +29,10 @@ use ../time.{is_valid_toml_ymd_prefix, parse_toml_temporal};
 @derive(Copy, Equatable, Clone, Debug)
 pub enum TomlSpec: u8 {
     /| TOML v1.1.0 (`multiline inline tables, trailing commas, \e, \xHH, optional seconds`).
-    @expect(W0201, reason: "spec-locked TOML v1.1 tag in STD-04")
+    @expect(W0201, reason="spec-locked TOML v1.1 tag in STD-04")
     V1_1 = 0,
     /| Strict TOML v1.0.0 (`rejects v1.1 constructs with SerdeErrorKind.V1_0ForbiddenConstruct`).
-    @expect(W0201, reason: "spec-locked TOML v1.0 tag in STD-04")
+    @expect(W0201, reason="spec-locked TOML v1.0 tag in STD-04")
     V1_0 = 1,
 }
 
@@ -326,7 +326,7 @@ struct TomlDeserializerState {
     depth: u32 = 0,
     /| Fixed 64-entry container iteration stack.
     scopes: [TomlDeScope; 64],
-    /| Bounded 64-entry checkpoint ring for `@serde(tag: …)` and `@serde(untagged: true)` rewind.
+    /| Bounded 64-entry checkpoint ring for `@serde(tag=…)` and `@serde(untagged=true)` rewind.
     checkpoints: [TomlCheckpoint; 64],
     /| Number of checkpoints pushed (`ring-indexed via & 63`).
     checkpoint_len: u32 = 0,
@@ -880,7 +880,7 @@ fn get_toml_token_span(buf: &TomlTokenBuffer, tok_idx: u32, /): (u32, u32) {
 }
 
 /| Borrows the raw source `str` slice of `[start_byte .. end_byte]` inside `source`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn slice_source_str(source: str, start_byte: u32, end_byte: u32, /): str {
     let raw: &[u8] = source.as_bytes();
     let start = start_byte as usize;
@@ -1072,7 +1072,7 @@ fn push_toml_scalar_utf8(out: &mut Vec[u8], cp: u32, /): bool {
 }
 
 /| Resolves a `TomlSpan` against `(src_ptr, src_len)` (`in_src == true`) or `(unesc_ptr, unesc_len)` (`in_src == false`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn resolve_toml_span_raw(
     src_ptr: *u8,
     src_len: usize,
@@ -1389,7 +1389,7 @@ fn try_classify_toml_datetime(
     if not is_time_cand and not is_date_cand {
         return .Ok(false);
     }
-    if parse_toml_temporal(raw_text, allow_omitted_seconds: spec == .V1_1) is .Err(parse_err) {
+    if parse_toml_temporal(raw_text, allow_omitted_seconds=spec == .V1_1) is .Err(parse_err) {
         if parse_err == .SecondsRequired {
             return .Err(make_toml_err(source, .V1_0ForbiddenConstruct, start_off, depth, b':'));
         }
@@ -1447,7 +1447,7 @@ fn is_valid_toml_digit_segment(bytes: &[u8], base: u32, /): bool {
 }
 
 /| Strips `_` and leading `+` from validated TOML numeric `raw_bytes` without digit loss and parses an IEEE-754 `f64`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn parse_stripped_toml_f64(raw_bytes: &[u8], /): f64? {
     if raw_bytes.len() <= 1_024_usize {
         var stack_buf: [u8; 1_024] = [0_u8; 1_024];
@@ -1508,7 +1508,7 @@ fn parse_toml_u128_digits(bytes: &[u8], /): u128? {
 }
 
 /| Parses a validated non-datetime TOML scalar (`Bool`, `Integer`, or `Float`) into `(TomlNodeKind, TomlDomKind, raw_bits)`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn parse_toml_scalar_atom(
     source: str,
     raw_text: str,
@@ -2660,7 +2660,7 @@ fn parse_toml_value(
 }
 
 /| Shared lossless CST + logical DOM parser validating TOML v1.1.0 / v1.0.0 documents.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn parse_toml_cst_and_dom(
     arena: &mut Arena,
     source: str,
@@ -2890,7 +2890,7 @@ fn parse_toml_cst_and_dom(
 
 // ------------- TomlDeserializer VTable Callbacks --------------
 /| Casts `ctx` to `&mut TomlDeserializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_toml_de(ctx: *mut opaque, /): (&mut TomlDeserializerState)!SerdeError {
     let ptr = ctx.cast[TomlDeserializerState]();
     if ptr.is_null() {
@@ -2904,7 +2904,7 @@ fn as_toml_de(ctx: *mut opaque, /): (&mut TomlDeserializerState)!SerdeError {
 }
 
 /| Resolves a `TomlSpan` using `state`'s source and `dom_ptr`'s arena-backed unescaped buffer.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn resolve_de_toml_span(state: &TomlDeserializerState, span: TomlSpan, /): str {
     let dom_ptr: *TomlDomArena = state.dom_ptr;
     if dom_ptr.is_null() {
@@ -2923,7 +2923,7 @@ fn resolve_de_toml_span(state: &TomlDeserializerState, span: TomlSpan, /): str {
 }
 
 /| Borrows the active `&TomlDomNode` at `state.cur_dom_idx`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn cur_toml_dom_node(state: &TomlDeserializerState, /): (&TomlDomNode)!SerdeError {
     let dom_ptr: *TomlDomArena = state.dom_ptr;
     if dom_ptr.is_null() {
@@ -2980,7 +2980,7 @@ fn toml_de_read_i64(ctx: *mut opaque, /): i64!SerdeError {
 }
 
 /| Reads `i128` from `TomlDomArena`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
     let state = as_toml_de(ctx)?;
     let node = cur_toml_dom_node(state)?;
@@ -3051,7 +3051,7 @@ fn toml_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
 }
 
 /| Reads `u128` from `TomlDomArena`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
     let state = as_toml_de(ctx)?;
     let node = cur_toml_dom_node(state)?;
@@ -3087,7 +3087,7 @@ fn toml_de_read_f32(ctx: *mut opaque, /): f32!SerdeError {
 }
 
 /| Reads `f64` from `TomlDomArena` (`parsing raw_span when a > 64-bit integer stored sentinel raw_bits == 0`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_read_f64(ctx: *mut opaque, /): f64!SerdeError {
     let state = as_toml_de(ctx)?;
     let node = cur_toml_dom_node(state)?;
@@ -3167,7 +3167,7 @@ fn toml_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
 }
 
 /| Reads `&[u8]` from a TOML integer array `[b0, b1, …]`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let opt_len: usize? = toml_de_seq_begin(ctx)?;
     var temp = Vec[u8].with_capacity(opt_len orelse 0_usize);
@@ -3217,7 +3217,7 @@ fn toml_de_seq_begin(ctx: *mut opaque, /): usize?!SerdeError {
 }
 
 /| Advances `cur_dom_idx` to the next array element if available.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_seq_has_next(ctx: *mut opaque, /): bool!SerdeError {
     let state = as_toml_de(ctx)?;
     if state.depth == 0_u32 {
@@ -3278,7 +3278,7 @@ fn toml_de_map_begin(ctx: *mut opaque, /): usize?!SerdeError {
 }
 
 /| Returns `true` when unread entries remain in the active TOML `Table`, staging `(key, val_idx)` for `Map.deserialize`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_map_has_next(ctx: *mut opaque, /): bool!SerdeError {
     let state = as_toml_de(ctx)?;
     if state.pending_map_key is .Some(_) {
@@ -3315,7 +3315,7 @@ fn toml_de_map_has_next(ctx: *mut opaque, /): bool!SerdeError {
 }
 
 /| Reads the next table key and stages `state.cur_dom_idx` at its corresponding value node.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_map_next_key(ctx: *mut opaque, /): str?!SerdeError {
     let state = as_toml_de(ctx)?;
     if state.pending_map_key is .Some(staged_span) {
@@ -3401,7 +3401,7 @@ fn toml_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     return .Ok(());
 }
 
-/| Saves a lossless `TomlCheckpoint` in $O(1)$ for `@serde(tag: …)` / `@serde(untagged: true)` rewind.
+/| Saves a lossless `TomlCheckpoint` in $O(1)$ for `@serde(tag=…)` / `@serde(untagged=true)` rewind.
 fn toml_de_save_cursor(ctx: *mut opaque, /): usize {
     if as_toml_de(ctx) is .Ok(state) {
         let (top_dom, top_cur) = if state.depth > 0_u32 {
@@ -3465,7 +3465,7 @@ fn toml_de_restore_cursor(ctx: *mut opaque, saved: usize, /) {
 }
 
 /| Allocates `layout` inside `state.arena_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn toml_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError {
     let state = as_toml_de(ctx)?;
     let arena_ptr: *mut Arena = state.arena_ptr;
@@ -3483,7 +3483,7 @@ fn toml_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
 
 // ----------- Deterministic Two-Pass TomlSerializer ------------
 /| Casts `ctx` to `&mut TomlSerializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_toml_ser(ctx: *mut opaque, /): (&mut TomlSerializerState)!SerdeError {
     let ptr = ctx.cast[TomlSerializerState]();
     if ptr.is_null() {
@@ -4128,7 +4128,7 @@ fn editor_find_kv_in_scope(cst: &TomlCstArena, scope_cst_idx: u32, key: str, /):
 }
 
 /| Copies `text` into `arena` as an arena-owned `str` slice.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn alloc_str_in_arena(arena: &mut Arena, text: str, /): str {
     if text.is_empty() {
         return "";
@@ -4504,7 +4504,7 @@ impl TomlEditor {
     }
 
     /| Sets `key = raw_toml_val` inside `table_path`, preserving inline comments AND subsequent section doc comments.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn set_key(&mut self, table_path: &[str], key: str, raw_toml_val: str, /) {
         if self.arena_ptr.is_null() or self.cst_ptr.is_null() {
             return;
@@ -4627,7 +4627,7 @@ impl TomlEditor {
     }
 
     /| Removes `key` (and its same-line comment + `\r?\n`) from `table_path` while preserving next-section comments.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn remove_key(&mut self, table_path: &[str], key: str, /): bool {
         if self.cst_ptr.is_null() {
             return false;
@@ -4652,7 +4652,7 @@ impl TomlEditor {
     }
 
     /| Appends `raw_item_toml` to array `key` in `table_path` iff not already present (`preserving inline/multiline layout`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn array_push_unique(&mut self, table_path: &[str], key: str, raw_item_toml: str, /): bool {
         if self.arena_ptr.is_null() or self.cst_ptr.is_null() {
             return false;
@@ -4768,7 +4768,7 @@ impl TomlEditor {
     }
 
     /| Removes matching `item_str_match` from array `key` in `table_path`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn array_remove(&mut self, table_path: &[str], key: str, item_str_match: str, /): bool {
         if self.cst_ptr.is_null() {
             return false;
@@ -4856,7 +4856,7 @@ impl TomlEditor {
     pub fn finish_edits(&self): &[ByteTextEdit] => self.edits.as_slice();
 
     /| Applies all accumulated `ByteTextEdit`s to `cst.tokens.source` and returns the patched `str` inside `arena`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn apply_to_str(&self): str {
         if self.arena_ptr.is_null() or self.cst_ptr.is_null() {
             return "";
@@ -4911,8 +4911,7 @@ impl TomlEditor {
 pub fn parse_cst(
     arena: &mut Arena,
     source: str,
-    /,
-    *,
+    /, *,
     spec: TomlSpec = .V1_1,
     max_bytes: usize = DEFAULT_MAX_TOML_BYTES,
 ): TomlCstArena!SerdeError {
@@ -4924,8 +4923,7 @@ pub fn parse_cst(
 pub fn from_str[T: Deserialize](
     arena: &mut Arena,
     source: str,
-    /,
-    *,
+    /, *,
     spec: TomlSpec = .V1_1,
     max_bytes: usize = DEFAULT_MAX_TOML_BYTES,
 ): T!SerdeError {
@@ -4936,8 +4934,8 @@ pub fn from_str[T: Deserialize](
         source_len: source.len(),
         cur_dom_idx: 0_u32,
         depth: 0_u32,
-        scopes: [TomlDeScope { .. }; 64],
-        checkpoints: [TomlCheckpoint { .. }; 64],
+        scopes: [TomlDeScope { .. }; _],
+        checkpoints: [TomlCheckpoint { .. }; _],
         checkpoint_len: 0_u32,
         arena_ptr: &raw mut arena.*,
         ..
@@ -4984,7 +4982,7 @@ pub fn to_slice[T: Serialize](arena: &mut Arena, val: &T, /): str!SerdeError {
 /| Streams deterministic TOML output for `val` (`&T`) into `out` (`&mut Writer`).
 pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
     let rendered: String = to_string[T](val) catch {
-        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+        return .Err(IoError.from_kind(.InvalidData, op=.Write));
     };
     return out.write_all(rendered.as_bytes());
 }

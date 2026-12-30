@@ -859,8 +859,8 @@ test "test_fmt_dr24_horizontal_attr_packing_repr_link_inline_if_and_fmt_holes" {
     const raw_dr24_src =
         "/# DR-24 formatter verification.\n" ++
         "@derive(Copy, Debug)\n" ++
-        "@repr(zero_pad: true, align: .CacheLine, C)\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@repr(zero_pad=true, align=.CacheLine, C)\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
         "pub struct SlabHeader {\n" ++
         "    /| Cache-aligned DMA pointer.\n" ++
         "    pub dma_addr: u64,\n" ++
@@ -868,8 +868,8 @@ test "test_fmt_dr24_horizontal_attr_packing_repr_link_inline_if_and_fmt_holes" {
         "@must_use\n" ++
         "@no_panic\n" ++
         "@no_alloc\n" ++
-        "@link(section: \".text.hot\", name: \"cx_classify_tier\")\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@link(section=\".text.hot\", name=\"cx_classify_tier\")\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
         "@allow(W0202)\n" ++
         "pub fn classify(byte_len: u32, flags: u16, healthy: bool): str {\n" ++
         "    let tier = if byte_len == 0_u32 => 0_u16 else if (flags & 1_u16) != 0_u16 => 2_u16 else 1_u16;\n" ++
@@ -885,16 +885,16 @@ test "test_fmt_dr24_horizontal_attr_packing_repr_link_inline_if_and_fmt_holes" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\") @repr(C, align: .CacheLine, zero_pad: true) @derive(Copy, Debug)\n" ++
+        "@cfg(target_os=\"linux\") @repr(C, align=.CacheLine, zero_pad=true) @derive(Copy, Debug)\n" ++
             "pub struct SlabHeader",
     ) != null);
     // `> 100`-col `@attr` stack breaks parameterized attributes per line while packing Tier-4 markers on the final line:
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\")\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
             "@allow(W0202)\n" ++
-            "@link(name: \"cx_classify_tier\", section: \".text.hot\")\n" ++
+            "@link(name=\"cx_classify_tier\", section=\".text.hot\")\n" ++
             "@no_alloc @no_panic @must_use\n" ++
             "pub fn classify(",
     ) != null);
@@ -1453,7 +1453,7 @@ test "test_fmt_phase11_4c_dr33_dual_imports_and_adr27c_doc_ast_normalization" {
         "pub use ./col & .{Map, Vec};\n";
     try expectCanonicalFormat(dr33_raw, dr33_expected, .{});
 
-    // [2] `ADR-27C` + `ADR-29C` `/|` `DocAst` canonicalization, `O(P)` CST parameter sorting, `->` -> `=>`, and `+4` wrapping:
+    // [2] `ADR-27C` + `DR-34` `/|` `DocAst` canonicalization, `O(P)` CST parameter sorting, `->`/`=>` -> `=`, and `+2` wrapping:
     const doc_raw =
         "/#Module Title   \n" ++
         "/#   \n" ++
@@ -1461,7 +1461,7 @@ test "test_fmt_phase11_4c_dr33_dual_imports_and_adr27c_doc_ast_normalization" {
         "/| -> Decoded integer value.\n" ++
         "/| ! Overflow: Value exceeded `T.MAX`.\n" ++
         "/| : radix: Positional numeric base in `2..=36` with an extended explanatory clause that wraps cleanly " ++
-        "across column 150 onto a `+4`-space hanging continuation line.\n" ++
+        "across column 150 onto a `+2`-space hanging continuation line.\n" ++
         "/| : input: Input UTF-8 slice.\n" ++
         "/| : T: Target signed integer type.\n" ++
         "/| Parses a base-`radix` integer from `input`.\n" ++
@@ -1486,9 +1486,9 @@ test "test_fmt_phase11_4c_dr33_dual_imports_and_adr27c_doc_ast_normalization" {
         "/| : T: Target signed integer type.\n" ++
         "/| : input: Input UTF-8 slice.\n" ++
         "/| : radix: Positional numeric base in `2..=36` with an extended explanatory clause that wraps cleanly " ++
-        "across column 150 onto a `+4`-space hanging\n" ++
-        "/|     continuation line.\n" ++
-        "/| => Decoded integer value.\n" ++
+        "across column 150 onto a `+2`-space hanging\n" ++
+        "/|   continuation line.\n" ++
+        "/| = Decoded integer value.\n" ++
         "/| ! Overflow: Value exceeded `T.MAX`.\n" ++
         "@no_alloc @no_panic\n" ++
         "pub fn parse_radix[T](input: str, radix: u32): T!ParseError {\n" ++
@@ -1496,4 +1496,87 @@ test "test_fmt_phase11_4c_dr33_dual_imports_and_adr27c_doc_ast_normalization" {
         "    return .Err(.Overflow);\n" ++
         "}\n";
     try expectCanonicalFormat(doc_raw, doc_expected, .{});
+}
+
+test "test_fmt_phase11_4h_dr34_kw_args_arrays_zone_coalescing_and_unicode_grid" {
+    const raw_src =
+        "const PROGRESS_BLOCKS_8: [str; _] = [\n" ++
+        "    \" \", \"▏\", \"▎\", \"▍\", \"▌\", \"▋\", \"▊\", \"▉\", \"█\",\n" ++
+        "];\n\n" ++
+        "const FRAMES_WINDMILL: [str; _] = [\n" ++
+        "    \"⠓⠆\", \"⠳⠄\", \"⠹⠄\", \"⠽ \", \"⠯ \", \"⠟ \", \"⠻ \", \"⢍ \", \"⢋ \",\n" ++
+        "];\n\n" ++
+        "const MIXED_LABELS: [str; _] = [\n" ++
+        "    \"a\", \"中\", \"wide\", \"b\", \"文\", \"x\", \"yz\", \"k\", \"end\",\n" ++
+        "];\n\n" ++
+        "const NUMERIC_WEIGHTS: [i32; _] = [\n" ++
+        "    1, -20, 300, 4, -5, 60, 7, 800, 9,\n" ++
+        "];\n\n" ++
+        "@repr(zero_pad = true, C, align = 8)\n" ++
+        "pub struct Packet {\n" ++
+        "    payload: u32,\n" ++
+        "}\n\n" ++
+        "pub trait Callback {\n" ++
+        "    fn invoke(\n" ++
+        "        dispatch_ctx: *mut RuntimeDispatchContext,\n" ++
+        "        payload_bytes: &[u8],\n" ++
+        "        /,\n" ++
+        "        *,\n" ++
+        "        execution_flags: u32,\n" ++
+        "    ): usize;\n" ++
+        "}\n\n" ++
+        "/| => Bytes emitted.\n" ++
+        "/| : buf: Input buffer with an extended description that wraps cleanly across column 150 onto a " ++
+        "canonical two-space hanging continuation indent in Phase 11.4h.\n" ++
+        "@opt(\n" ++
+        "    \"-o\",\n" ++
+        "    \"--output\",\n" ++
+        "    value_name = \"FILE\",\n" ++
+        "    env = \"COREX_OUT\",\n" ++
+        "    help = \"Write deterministic formatted output artifact atomically\",\n" ++
+        ")\n" ++
+        "pub fn emit_step(\n" ++
+        "    buf: &[u8; 64],\n" ++
+        "    /,\n" ++
+        "    *,\n" ++
+        "    fatal: bool = true,\n" ++
+        "    loc: SourceLoc = @caller_location(),\n" ++
+        "): usize {\n" ++
+        "    let scratch: [_; 64] = [0_u8; _];\n" ++
+        "    _ = scratch;\n" ++
+        "    panic_at(\"check\", fatal = fatal, loc = );\n" ++
+        "    return match buf.* {\n" ++
+        "        [0_u8 ; 64] => 0_usize,\n" ++
+        "        [0xFF_u8 ; _] => 64_usize,\n" ++
+        "        _ => 1_usize,\n" ++
+        "    };\n" ++
+        "}\n\n" ++
+        "pub fn flat_zones(lhs: i32, /, *, rhs: i32 = 1_i32): i32 => lhs +% rhs;\n\n" ++
+        "pub fn commented_zones(\n" ++
+        "    lhs: i32,\n" ++
+        "    /,\n" ++
+        "    // Keep `/` and `*` on separate lines when an interior comment intervenes:\n" ++
+        "    *,\n" ++
+        "    rhs: i32,\n" ++
+        "): i32 => lhs +% rhs;\n";
+
+    var pass1 = try fmt_engine.formatSource(std.testing.allocator, raw_src, FileId.fromInt(30));
+    defer pass1.deinit(std.testing.allocator);
+    try std.testing.expect(!pass1.has_syntax_errors);
+    try std.testing.expect(pass1.is_changed);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "\n/|   ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "\n/| = Bytes emitted.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "@repr(C, align=8, zero_pad=true)\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "        /, *,\n        execution_flags: u32,\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    /, *,\n    fatal: bool = true,\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    value_name=\"FILE\",\n    env=\"COREX_OUT\",\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    panic_at(\"check\", fatal=fatal, loc=);\n") != null);
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            pass1.formatted_text,
+            "    \"a\",    \"中\",   \"wide\", \"b\",    \"文\",   \"x\",    \"yz\",   \"k\",\n",
+        ) != null,
+    );
+    try expectCanonicalFormat(pass1.formatted_text, pass1.formatted_text, .{});
 }

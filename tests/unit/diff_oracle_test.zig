@@ -50,7 +50,7 @@ const LAYOUT_NICHE_RESULT_SRC =
     "    pub mid_val: i32,\n" ++
     "}\n" ++
     "\n" ++
-    "@repr(C, zero_pad: true)\n" ++
+    "@repr(C, zero_pad=true)\n" ++
     "pub struct WireHeader {\n" ++
     "    pub opcode: u8,\n" ++
     "    pub length: u32,\n" ++
@@ -978,7 +978,7 @@ test "test_regression_refined_niche_option_packed_align_and_aggregate_insert" {
         \\    Ten = 10,
         \\}
         \\
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct UnalignedFrame {
         \\    pub prefix: u8,
         \\    pub payload: u64,
@@ -1243,7 +1243,7 @@ test "test_phase75_four_tier_parity_se01_to_se08_and_unreachable_dollar_traps" {
         \\    let slice_score: i32 = nested_view[$ - 1] + incl_view[$ - 1] + (mid_str.len() as% i32);
         \\
         \\    let pat_score: i32 = match_slice_and_at(nested_view, .Some(4));
-        \\    let pipe_score: i32 = scale_and_offset(5, delta: 4, factor: 3);
+        \\    let pipe_score: i32 = scale_and_offset(5, delta=4, factor=3);
         \\
         \\    let outer_flag: u64 = 15;
         \\    let inner_flag: u64 = 20;
@@ -1488,7 +1488,7 @@ test "test_regression_four_tier_context_arena_closure_drop_and_dependent_default
         \\
         \\pub fn main(): i32 {
         \\    let win_pos: i32 = make_window(3);
-        \\    let win_named: i32 = make_window(mid: 10, lo: 4);
+        \\    let win_named: i32 = make_window(mid=10, lo=4);
         \\    let pat_part: i32 = match_const_pat(4);
         \\    let arena_part: i32 = run_arena_context();
         \\    let ctx_part: i32 = run_closure_and_drop_in_with();
@@ -1780,7 +1780,7 @@ test "test_phase76_four_tier_parity_dr22_strings_fmt_update_swap_subscript_loc_b
         \\    }
         \\
         \\    let dup_pair: Pair[i32] = (4, 6);
-        \\    let zone_score: i32 = dup_pair.0 + dup_pair.1 + zone_pick(3) + zone_pick(val: 4);
+        \\    let zone_score: i32 = dup_pair.0 + dup_pair.1 + zone_pick(3) + zone_pick(val=4);
         \\    return bf_score + arr_score + spread_score + pkt_score + zone_score;
         \\}
     ;
@@ -1821,7 +1821,7 @@ test "test_dr24_four_tier_parity_repr_inline_fmt_strings_and_inline_if" {
         \\}
         \\
         \\/| Packed-cap-2 + 16-byte aligned + zero-padded wire header (`size = 16`, `align = 16`).
-        \\@repr(C, packed: 2, align: 16, zero_pad: true)
+        \\@repr(C, packed=2, align=16, zero_pad=true)
         \\pub struct WireHdr16 {
         \\    pub head: u8,
         \\    pub seq: u32,
@@ -1923,7 +1923,7 @@ test "test_diff_oracle_phase114b_generic_reified_type_variant_fields_and_attr_mo
         \\    Single(P),
         \\    Pair(i32, i32),
         \\    Named {
-        \\        @WireAttr(weight: 10, alias: "hdr")
+        \\        @WireAttr(weight=10, alias="hdr")
         \\        pub head: i32,
         \\        pub tail: P = @default_init[P](),
         \\    },
@@ -2474,7 +2474,7 @@ test "test_diff_oracle_phase114b_audit_ptr_eq_dyn_fmt_packed_replace_and_unsuffi
         \\    fn read_score(&self): i32 => 20;
         \\}
         \\
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\struct PackedSlot {
         \\    head_word: u32,
         \\    maybe_num: u8?,
@@ -2501,7 +2501,7 @@ test "test_diff_oracle_phase114b_audit_ptr_eq_dyn_fmt_packed_replace_and_unsuffi
         \\    let dyn_ptr_args: FmtArgs = f"{dyn_a1:p}";
         \\    _ = dyn_ptr_args;
         \\
-        \\    // [3] `@repr(C, packed: true)` field `take()` / `replace()` without unaligned C99 UB (`CG-05`):
+        \\    // [3] `@repr(C, packed=true)` field `take()` / `replace()` without unaligned C99 UB (`CG-05`):
         \\    var packed_val = PackedSlot { head_word: 7_u32, maybe_num: .Some(33_u8) };
         \\    let prev_taken = packed_val.maybe_num.take() orelse 0_u8;
         \\    let prev_none = packed_val.maybe_num.replace(44_u8);

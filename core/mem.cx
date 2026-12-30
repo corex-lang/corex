@@ -9,7 +9,7 @@
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| Cache-line padded wrapper isolating concurrent state from destructive false sharing (`DR-08`).
-@repr(align: .CacheLine)
+@repr(align=.CacheLine)
 pub struct CachePadded[T] {
     /| Inner payload aligned to the target architectural cache-line size.
     pub value: T,
@@ -29,7 +29,7 @@ impl[T] UnsafeCell[T] {
     pub fn new(value: own T, /): UnsafeCell[T] => UnsafeCell[T] { value: own value };
 
     /| Returns a mutable raw pointer to the backing payload behind a shared borrow.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic @must_use
     pub fn get(&self): *mut T => unsafe {
         (&raw self.value).cast_mut()
     };
@@ -48,7 +48,7 @@ impl[T] UnsafeCell[T] {
     /| Projects a mutable raw pointer to the backing payload from a raw cell pointer without creating a reference.
     /|
     /| : cell_ptr: Raw pointer to an allocated cell.
-    /| => Mutable raw pointer to the cell's backing payload.
+    /| = Mutable raw pointer to the cell's backing payload.
     /| unsafe: `cell_ptr` must be valid for raw address projection of the backing payload.
     @no_alloc @no_panic @must_use
     pub unsafe fn raw_get(cell_ptr: *UnsafeCell[T], /): *mut T => cell_ptr.cast_mut[T]();
@@ -106,7 +106,7 @@ pub fn align_up_usize(byte_offset: usize, alignment: usize, /): usize {
 /| Transfers ownership of `value` and runs its destructor immediately before returning.
 /|
 /| : value: Owned `Copy` or `AutoDrop` value to dispose of at this point in scope.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn drop[T](value: own T, /) {
     var slot: T = own value;
     unsafe {

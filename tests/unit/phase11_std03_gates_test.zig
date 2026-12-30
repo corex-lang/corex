@@ -1476,8 +1476,8 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        let once_gate = Once.new();\n" ++
         "        let once_cnt = AtomicU32.new(0_u32);\n" ++
         "        let once_cnt_ref: &AtomicU32 = &once_cnt;\n" ++
-        "        once_gate.call_once(|| { _ = once_cnt_ref.fetch_add(1_u32, order: .SeqCst); });\n" ++
-        "        once_gate.call_once(|| { _ = once_cnt_ref.fetch_add(99_u32, order: .SeqCst); });\n" ++
+        "        once_gate.call_once(|| { _ = once_cnt_ref.fetch_add(1_u32, order=.SeqCst); });\n" ++
+        "        once_gate.call_once(|| { _ = once_cnt_ref.fetch_add(99_u32, order=.SeqCst); });\n" ++
         "        let wg = WaitGroup.new();\n" ++
         "        wg.add(2_u32);\n" ++
         "        wg.done();\n" ++
@@ -1489,7 +1489,7 @@ test "test_phase11_std03_gate1b_sync_async_sim_reactor_virtual_clock_and_reaper"
         "        wg.done();\n" ++
         "        wg.wait();\n" ++
         "        doubled == 42 and wr_val == 77 and rd_val == 33 and not timed_res\n" ++
-        "            and once_gate.is_completed() and once_cnt.load(order: .SeqCst) == 1_u32\n" ++
+        "            and once_gate.is_completed() and once_cnt.load(order=.SeqCst) == 1_u32\n" ++
         "            and hardware_concurrency() >= 1_u32 and bounded_worker_count() >= 1_u32\n" ++
         "    });\n" ++
         "    let host_wg = WaitGroup.new();\n" ++
@@ -2546,7 +2546,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    return n1 == 7_usize and buf7 == b\"pool-1!\".*;\n" ++
         "}\n\n" ++
         "async fn is_http_redir_ok(client: &mut Client, orig_port: u16): bool {\n" ++
-        "    var body_arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
+        "    var body_arena = Arena.new(slab_bytes=4_096_usize);\n" ++
         "    defer body_arena.release();\n" ++
         "    let url_redir: String = f\"http://127.0.0.1:{orig_port}/redir\";\n" ++
         "    let redir_hdrs: [(str, str); 3] = [\n" ++
@@ -2556,7 +2556,7 @@ test "test_phase11_std03_gate2_live_loopback_udp_tcp_tls13_and_http_bao_client" 
         "    ];\n" ++
         "    let resp2: Response = match client.get(\n" ++
         "        url_redir.as_str(),\n" ++
-        "        extra_headers: &redir_hdrs,\n" ++
+        "        extra_headers=&redir_hdrs,\n" ++
         "    ).await {\n" ++
         "        .Ok(resp_val) => own resp_val,\n" ++
         "        .Err(_) => return false,\n" ++
@@ -3020,7 +3020,7 @@ test "test_phase11_std03_gate3_negative_compile_fail_and_5target_sast_strict_mat
         .{
             .label = "e0304_leak_tcp_across_try_early_return",
             .source = "use cx/io.IoError;\nuse cx/net.TcpStream;\n" ++
-                "fn fallible_op(): i32!IoError { return .Err(IoError.from_kind(.Other, op: .Read)); }\n" ++
+                "fn fallible_op(): i32!IoError { return .Err(IoError.from_kind(.Other, op=.Read)); }\n" ++
                 "pub fn leak_on_try(stream: own TcpStream): i32!IoError {\n" ++
                 "    let code: i32 = fallible_op()?;\n" ++
                 "    stream.close();\n" ++
@@ -3820,7 +3820,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "        with context.reactor_ctx = reactor_ctx {\n" ++
         "            block_on(\n" ++
         "                async {\n" ++
-        "                    var body_arena = Arena.new(slab_bytes: 65_536_usize);\n" ++
+        "                    var body_arena = Arena.new(slab_bytes=65_536_usize);\n" ++
         "                    defer body_arena.release();\n" ++
         "                    let cp_before: ArenaCheckpoint = body_arena.checkpoint();\n\n" ++
         "                    var client = Client.with_roots(CertBundle.new());\n" ++
@@ -3864,7 +3864,7 @@ test "test_phase11_std03_regressions_simd128_large_chunk_err_x509_aki_ku_and_htt
         "        with context.reactor_ctx = reactor_ctx2 {\n" ++
         "            block_on(\n" ++
         "                async {\n" ++
-        "                    var body_arena = Arena.new(slab_bytes: 65_536_usize);\n" ++
+        "                    var body_arena = Arena.new(slab_bytes=65_536_usize);\n" ++
         "                    defer body_arena.release();\n" ++
         "                    var client = Client.with_roots(CertBundle.new());\n" ++
         "                    defer client.close();\n" ++

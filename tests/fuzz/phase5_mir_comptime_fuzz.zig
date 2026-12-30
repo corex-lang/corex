@@ -113,7 +113,7 @@ const PHASE5_SEED_ITEMS = [_][]const u8{
         "    let base_val: i32 = opt_in orelse return 5;\n" ++
         "    let bonus_val: i32 = if (cand_opt := opt_in) is .Some(inner_val) and (shifted_val := inner_val + 2) > 3 {\n" ++
         "        let _keep = cand_opt;\n" ++
-        "        affine_default(scale: 3, lhs: shifted_val)\n" ++
+        "        affine_default(scale=3, lhs=shifted_val)\n" ++
         "    } else {\n" ++
         "        affine_default(seed_in)\n" ++
         "    };\n" ++
@@ -218,7 +218,7 @@ const PHASE5_MUTATION_SNIPPETS = [_][]const u8{
     "pub fn unresolved_ident_use(val: i32): i32 { return missing_callee(val) + unknown_var; }\n",
     "pub fn bad_outer_dollar(): usize => $;\n",
     "pub fn bad_or_walrus(flag: bool): i32 { if flag or (leaked_v := 4) > 0 { return leaked_v; } return 0; }\n",
-    "pub fn bad_named_order(): i32 => affine_default(scale: 2, 5);\n",
+    "pub fn bad_named_order(): i32 => affine_default(scale=2, 5);\n",
     "pub fn bad_rng_override(): i32 { return with context.rng_seed = 7 { 1 }; }\n",
 };
 
@@ -249,7 +249,7 @@ const INCREMENTAL_WORKER_VARIANTS = [_][]const u8{
     "    let opt_num: i64? = if input_val > 0 => .Some(input_val) else .None;\n" ++
         "    if (cand_opt := opt_num) is .Some(unwrapped) and (shifted := unwrapped + 2) > 4 {\n" ++
         "        let _keep = cand_opt;\n" ++
-        "        return add_offset(offset: SCALE_FACTOR, val: shifted);\n" ++
+        "        return add_offset(offset=SCALE_FACTOR, val=shifted);\n" ++
         "    }\n" ++
         "    return (opt_num orelse 5) + add_offset(input_val);\n",
     "    let local_flag: u64 = 14;\n" ++
@@ -455,7 +455,7 @@ fn generateWellTypedDifferentialProgram(
                 "            break ^search lane_item + (lane_idx as% i64);\n" ++
                 "        }}\n" ++
                 "    }} orelse 7;\n" ++
-                "    let named_val: i64 = affine_window(safe_seed) + affine_window(scale_val: 3, lhs_val: safe_seed, mid_val: 4);\n" ++
+                "    let named_val: i64 = affine_window(safe_seed) + affine_window(scale_val=3, lhs_val=safe_seed, mid_val=4);\n" ++
                 "    let tok_flag: u64 = {d};\n" ++
                 "    let tok_override = CancelToken {{ flag_ptr: &raw tok_flag }};\n" ++
                 "    let ctx_val: i64 = with context.cancel_token = tok_override {{\n" ++

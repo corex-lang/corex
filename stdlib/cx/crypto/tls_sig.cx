@@ -86,14 +86,14 @@ const U384_ZERO: U384 = [0, 0, 0, 0, 0, 0];
 const U384_ONE: U384 = [1, 0, 0, 0, 0, 0];
 
 /| RFC 8017 §9.2 ASN.1 DER `DigestInfo` prefix for SHA-256 (`19` bytes).
-const PKCS1_SHA256_DER_PREFIX: [u8; 19] = [
+const PKCS1_SHA256_DER_PREFIX: [u8; _] = [
     0x30_u8, 0x31_u8, 0x30_u8, 0x0D_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8,
     0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x01_u8, 0x05_u8,
     0x00_u8, 0x04_u8, 0x20_u8,
 ];
 
 /| RFC 8017 §9.2 ASN.1 DER `DigestInfo` prefix for SHA-384 (`19` bytes).
-const PKCS1_SHA384_DER_PREFIX: [u8; 19] = [
+const PKCS1_SHA384_DER_PREFIX: [u8; _] = [
     0x30_u8, 0x41_u8, 0x30_u8, 0x0D_u8, 0x06_u8, 0x09_u8, 0x60_u8, 0x86_u8,
     0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, 0x02_u8, 0x05_u8,
     0x00_u8, 0x04_u8, 0x30_u8,

@@ -33,7 +33,7 @@ test "test_diagnostic_severity_and_catalog_code_resolution" {
     try std.testing.expectEqualStrings("note", Severity.info.asLabel());
     try std.testing.expectEqualStrings("help", Severity.help.asLabel());
 
-    try std.testing.expectEqual(@as(usize, 247), diag.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diag.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(DiagnosticCode.e0021_unknown_doc_symbol, DiagnosticCode.fromCodeStr("E0021").?);
     try std.testing.expectEqual(DiagnosticCode.e0022_invalid_cli_output_format, DiagnosticCode.fromCodeStr("E0022").?);
     try std.testing.expectEqual(@as(usize, 64), diag.RuleId.COUNT);

@@ -1599,7 +1599,7 @@ test "test_mir_opt_phase114b_generic_reified_type_primitive_trait_devirtualizati
         \\    Single(P),
         \\    Pair(i32, i32),
         \\    Named {
-        \\        @WireAttr(weight: 10, alias: "hdr")
+        \\        @WireAttr(weight=10, alias="hdr")
         \\        pub head: i32,
         \\        pub tail: P = @default_init[P](),
         \\    },

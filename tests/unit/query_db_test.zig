@@ -857,7 +857,7 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     const rev1_src =
         "pub fn compute(first_arg: i32, second_arg: i32 = 5): i32 => first_arg * 10 + second_arg;\n" ++
         "pub fn caller_pos(): i32 => compute(2);\n" ++
-        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg=2, second_arg=3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
@@ -865,7 +865,7 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     const rev2_src =
         "pub fn compute(first_arg: i32, second_arg: i32 = 6): i32 => first_arg * 10 + second_arg;\n" ++
         "pub fn caller_pos(): i32 => compute(2);\n" ++
-        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg=2, second_arg=3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
@@ -873,14 +873,14 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     const rev3_src =
         "pub fn compute(second_arg: i32, first_arg: i32 = 6): i32 => first_arg * 10 + second_arg;\n" ++
         "pub fn caller_pos(): i32 => compute(2);\n" ++
-        "pub fn caller_named(): i32 => compute(first_arg: 2, second_arg: 3);\n" ++
+        "pub fn caller_named(): i32 => compute(first_arg=2, second_arg=3);\n" ++
         "pub const POS_VAL: i32 = caller_pos();\n" ++
         "pub const NAMED_VAL: i32 = caller_named();\n";
 
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
 
-    // [1] Revision 1 baseline (`compute(2) == 25`, `compute(first_arg: 2, second_arg: 3) == 23`):
+    // [1] Revision 1 baseline (`compute(2) == 25`, `compute(first_arg=2, second_arg=3) == 23`):
     _ = try db.setInput(file_id, rev1_src, .low);
     const pos_r1 = try db.evalComptimeDef(DefId.init(file_id, 3));
     const named_r1 = try db.evalComptimeDef(DefId.init(file_id, 4));
@@ -924,7 +924,7 @@ test "test_query_db_incremental_default_and_named_arg_callee_signature_invalidat
     const rev4_src =
         \\pub fn compute(second_arg: i32, first_arg: i32 = second_arg + 5): i32 => first_arg * 10 + second_arg;
         \\pub fn caller_pos(): i32 => compute(2);
-        \\pub fn caller_named(): i32 => compute(second_arg: 3, first_arg: 2);
+        \\pub fn caller_named(): i32 => compute(second_arg=3, first_arg=2);
         \\pub const POS_VAL: i32 = caller_pos();
         \\pub const NAMED_VAL: i32 = caller_named();
     ;
@@ -967,7 +967,7 @@ test "test_query_db_incremental_body_edit_ast_rebase_on_named_and_default_calls"
         "    return bonus;\n" ++
         "}\n" ++
         "pub fn worker(input_val: i64): i64 {\n" ++
-        "    return add_offset(offset: SCALE_FACTOR, val: input_val) + add_offset(input_val) + self_step(true);\n" ++
+        "    return add_offset(offset=SCALE_FACTOR, val=input_val) + add_offset(input_val) + self_step(true);\n" ++
         "}\n" ++
         "pub const RESULT_VAL: i64 = worker(10);\n";
 
@@ -980,7 +980,7 @@ test "test_query_db_incremental_body_edit_ast_rebase_on_named_and_default_calls"
         "    return bonus;\n" ++
         "}\n" ++
         "pub fn worker(input_val: i64): i64 {\n" ++
-        "    return add_offset(offset: SCALE_FACTOR, val: input_val) + add_offset(input_val) + self_step(true);\n" ++
+        "    return add_offset(offset=SCALE_FACTOR, val=input_val) + add_offset(input_val) + self_step(true);\n" ++
         "}\n" ++
         "pub const RESULT_VAL: i64 = worker(10);\n";
 

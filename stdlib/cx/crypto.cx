@@ -141,7 +141,7 @@ pub(super) fn mul_acc_pair_u64(acc_lo: u64, acc_hi: u64, lhs: u64, rhs: u64, /):
 // ------------------------------------- PUBLIC API --------------------------------------
 // ---------------- Constant-Time & Secret Keys -----------------
 /| Compares `lhs` and `rhs` in constant time when lengths match (`false` immediately when lengths differ).
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn constant_time_eq(lhs: &[u8], rhs: &[u8], /): bool {
     if lhs.len() != rhs.len() {
         return false;
@@ -162,7 +162,7 @@ pub fn constant_time_eq(lhs: &[u8], rhs: &[u8], /): bool {
 }
 
 /| Overwrites every byte of `buf` with `0` via non-elidable atomic RMW stores and a `SeqCst` fence.
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn zeroize(buf: &mut [u8], /) {
     let base: *mut u8 = buf.as_mut_ptr();
     var i: usize = 0;

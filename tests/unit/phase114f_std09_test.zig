@@ -1055,7 +1055,7 @@ test "test_phase114f_gate1_compile_fail_slash_seam_linear_leaks_and_quickfix_con
             .expected_code = .e0441_unaligned_packed_field_borrow,
             .source =
             \\use cx/path.PathBuf;
-            \\@repr(C, packed: 1)
+            \\@repr(C, packed=1)
             \\pub struct PackedPathBox {
             \\    pub pad_byte: u8,
             \\    pub buf: PathBuf,
@@ -1591,16 +1591,16 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\    let target_rel: PathBuf = Path("compiler") / "mir" / "sast.cx";
         \\    let base_sub: PathBuf = Path("compiler") / "mir";
         \\    let base_sib: PathBuf = Path("compiler") / "hir" / "lower";
-        \\    if (target_rel.as_path().relative_to(base_sub.as_path(), walk_up: false) orelse PathBuf.new()).as_str()
+        \\    if (target_rel.as_path().relative_to(base_sub.as_path(), walk_up=false) orelse PathBuf.new()).as_str()
         \\        != .Some("sast.cx") {
         \\        return false;
         \\    }
-        \\    if target_rel.as_path().relative_to(base_sib.as_path(), walk_up: false) is .Some(_) {
+        \\    if target_rel.as_path().relative_to(base_sib.as_path(), walk_up=false) is .Some(_) {
         \\        return false;
         \\    }
         \\    let walked_up: PathBuf = target_rel
         \\        .as_path()
-        \\        .relative_to(base_sib.as_path(), walk_up: true)
+        \\        .relative_to(base_sib.as_path(), walk_up=true)
         \\        orelse return false;
         \\    if walked_up.as_path().name() != .Some("sast.cx") {
         \\        return false;
@@ -1638,8 +1638,8 @@ test "test_phase114f_gate2_four_tier_cx_path_layouts_seam_alloc_join_and_russ_co
         \\        return false;
         \\    }
         \\
-        \\    // `[A-_]` under `ignore_ascii_case: true` must match `'z'`, `'Z'`, `'^'`, and `'_'`, but reject ``'`'``:
-        \\    let bracket_glob = CompiledGlob.compile("[A-_].cx", ignore_ascii_case: true) catch return false;
+        \\    // `[A-_]` under `ignore_ascii_case=true` must match `'z'`, `'Z'`, `'^'`, and `'_'`, but reject ``'`'``:
+        \\    let bracket_glob = CompiledGlob.compile("[A-_].cx", ignore_ascii_case=true) catch return false;
         \\    if not bracket_glob.is_match(Path("z.cx"))
         \\        or not bracket_glob.is_match(Path("Z.cx"))
         \\        or not bracket_glob.is_match(Path("^.cx"))
@@ -1796,7 +1796,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\    return hits;
         \\}
         \\
-        \\/| Verifies Histogram brace alignment, `.MyersMinimal` exact LCS, `max_myers_d: 0`, slider, and EOF marker.
+        \\/| Verifies Histogram brace alignment, `.MyersMinimal` exact LCS, `max_myers_d=0`, slider, and EOF marker.
         \\fn is_diff_ok(): bool {
         \\    var arena = Arena.new();
         \\    defer arena.release();
@@ -1804,7 +1804,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\    // `.MyersMinimal` exact LCS count (`LCS(["a","b","c","a"], ["b","a","c","a"]) == 3` -> `["b","c","a"]`):
         \\    let old_seq: [str; 4] = ["a", "b", "c", "a"];
         \\    let new_seq: [str; 4] = ["b", "a", "c", "a"];
-        \\    let myers_ops = diff_slices_in(&mut arena, old_seq[0..4], new_seq[0..4], algorithm: .MyersMinimal);
+        \\    let myers_ops = diff_slices_in(&mut arena, old_seq[0..4], new_seq[0..4], algorithm=.MyersMinimal);
         \\    var eq_total = 0_u32;
         \\    for op in myers_ops {
         \\        if op.kind == .Equal {
@@ -1815,13 +1815,13 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        return false;
         \\    }
         \\
-        \\    // `max_myers_d: 0` midpoint-split fallback must still produce a valid edit script reconstructing `new_seq`:
+        \\    // `max_myers_d=0` midpoint-split fallback must still produce a valid edit script reconstructing `new_seq`:
         \\    let capped_ops = diff_slices_in(
         \\        &mut arena,
         \\        old_seq[0..4],
         \\        new_seq[0..4],
-        \\        algorithm: .MyersMinimal,
-        \\        max_myers_d: 0_u16,
+        \\        algorithm=.MyersMinimal,
+        \\        max_myers_d=0_u16,
         \\    );
         \\    var recon_len = 0_usize;
         \\    for cop in capped_ops {
@@ -1840,9 +1840,9 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        &mut arena,
         \\        old_code,
         \\        new_code,
-        \\        old_label: "a/mod.cx",
-        \\        new_label: "b/mod.cx",
-        \\        options: UnifiedDiffOptions {
+        \\        old_label="a/mod.cx",
+        \\        new_label="b/mod.cx",
+        \\        options=UnifiedDiffOptions {
         \\            algorithm: DiffAlgorithm.Histogram,
         \\            indent_heuristic: true,
         \\            context_lines: 2_u16,
@@ -1860,7 +1860,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        &mut arena,
         \\        "a\nb\nc\n",
         \\        "x\ny\nc\n",
-        \\        options: UnifiedDiffOptions { context_lines: 0_u16, .. },
+        \\        options=UnifiedDiffOptions { context_lines: 0_u16, .. },
         \\    );
         \\    if not patch_ctx0.contains("@@ -1,2 +1,2 @@\n")
         \\        or count_substr(patch_ctx0, "@@ -") != 1_usize
@@ -1871,7 +1871,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        &mut arena,
         \\        "e1\n1\n2\n3\n4\n5\n6\ne2\n",
         \\        "f1\n1\n2\n3\n4\n5\n6\nf2\n",
-        \\        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+        \\        options=UnifiedDiffOptions { context_lines: 3_u16, .. },
         \\    );
         \\    return count_substr(patch_ctx3, "@@ -") == 1_usize;
         \\}
@@ -1881,7 +1881,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\    if Hex.encode(b"\xde\xad\xbe\xef").as_str() != "deadbeef" {
         \\        return false;
         \\    }
-        \\    if Hex.encode(b"\xde\xad\xbe\xef", upper: true).as_str() != "DEADBEEF" {
+        \\    if Hex.encode(b"\xde\xad\xbe\xef", upper=true).as_str() != "DEADBEEF" {
         \\        return false;
         \\    }
         \\    let exact4 = Hex.decode_exact[4]("DeAdBeEf") catch return false;
@@ -1905,39 +1905,39 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\        or Base64.encode(b"fo").as_str() != "Zm8="
         \\        or Base64.encode(b"foo").as_str() != "Zm9v"
         \\        or Base64.encode(b"foobar").as_str() != "Zm9vYmFy"
-        \\        or Base64.encode(b"\xfb\xff\xbf", variant: .UrlSafe).as_str() != "-_-_"
-        \\        or Base64.encode(b"\xfb\xef", variant: .UrlSafeUnpadded).as_str() != "--8" {
+        \\        or Base64.encode(b"\xfb\xff\xbf", variant=.UrlSafe).as_str() != "-_-_"
+        \\        or Base64.encode(b"\xfb\xef", variant=.UrlSafeUnpadded).as_str() != "--8" {
         \\        return false;
         \\    }
         \\
         \\    // RFC 4648 §3.5 `TR==`/`TR` and `TWF=`/`TWF` `NonCanonicalPaddingBits` rejection across ALL 4 variants:
         \\    var pad_dst: [u8; 8] = [0_u8; 8];
-        \\    if Base64.decode_into("TR==", &mut pad_dst, variant: .Standard) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TR==", &mut pad_dst, variant=.Standard) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TWF=", &mut pad_dst, variant: .Standard) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TWF=", &mut pad_dst, variant=.Standard) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TR", &mut pad_dst, variant: .StandardUnpadded) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TR", &mut pad_dst, variant=.StandardUnpadded) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TWF", &mut pad_dst, variant: .StandardUnpadded) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TWF", &mut pad_dst, variant=.StandardUnpadded) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TR==", &mut pad_dst, variant: .UrlSafe) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TR==", &mut pad_dst, variant=.UrlSafe) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TWF=", &mut pad_dst, variant: .UrlSafe) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TWF=", &mut pad_dst, variant=.UrlSafe) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TR", &mut pad_dst, variant: .UrlSafeUnpadded) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TR", &mut pad_dst, variant=.UrlSafeUnpadded) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    if Base64.decode_into("TWF", &mut pad_dst, variant: .UrlSafeUnpadded) != .Err(.NonCanonicalPaddingBits) {
+        \\    if Base64.decode_into("TWF", &mut pad_dst, variant=.UrlSafeUnpadded) != .Err(.NonCanonicalPaddingBits) {
         \\        return false;
         \\    }
-        \\    return Base64.decode_into("TQ==", &mut pad_dst, variant: .Standard) == .Ok(1_usize)
-        \\        and Base64.decode_into("TWE=", &mut pad_dst, variant: .UrlSafe) == .Ok(2_usize);
+        \\    return Base64.decode_into("TQ==", &mut pad_dst, variant=.Standard) == .Ok(1_usize)
+        \\        and Base64.decode_into("TWE=", &mut pad_dst, variant=.UrlSafe) == .Ok(2_usize);
         \\}
         \\
         \\/| Verifies `CVE-2025-0938` brackets, `RFC 3986` §3.2.2 strict IPv6, `file://`, and `%00`/`%2F`/`%5C` guards.
@@ -1982,10 +1982,10 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\            return false;
         \\        }
         \\        let unc_path = Path("\\\\ServerA\\Share\\pkg\\lib.cx");
-        \\        if unc_path.to_file_uri(host: "servera") is .Err(_) {
+        \\        if unc_path.to_file_uri(host="servera") is .Err(_) {
         \\            return false;
         \\        }
-        \\        if unc_path.to_file_uri(host: "otherhost") != .Err(.InvalidFileUri) {
+        \\        if unc_path.to_file_uri(host="otherhost") != .Err(.InvalidFileUri) {
         \\            return false;
         \\        }
         \\    } else {
@@ -2041,7 +2041,7 @@ test "test_phase114f_gate2_four_tier_pure_batteries_diff_encoding_uri_str_and_co
         \\    var out_arr: [u8; 32] = [0_u8; 32];
         \\    var sw = SliceWriter.new(&mut out_arr);
         \\    var writer: Writer = sw.as_writer();
-        \\    write_indented(&mut writer, "a\n\nb", "> ", indent_empty_lines: true) catch return false;
+        \\    write_indented(&mut writer, "a\n\nb", "> ", indent_empty_lines=true) catch return false;
         \\    return sw.written() == b"> a\n> \n> b";
         \\}
         \\
@@ -2204,20 +2204,20 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\const FIXTURE_ROOT: str = "{s}";
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
-        \\/| Exercises `TempDir.create(strict_owner_acl: true)`, `TempFile.persist_to`, `walk`, and `glob`.
+        \\/| Exercises `TempDir.create(strict_owner_acl=true)`, `TempFile.persist_to`, `walk`, and `glob`.
         \\fn is_temp_walk_and_glob_ok(): bool {{
         \\    let sandbox: TempDir = TempDir.create(
-        \\        parent: .Some(Path(FIXTURE_ROOT)),
-        \\        prefix: "cx-g3-",
-        \\        strict_owner_acl: true,
+        \\        parent=.Some(Path(FIXTURE_ROOT)),
+        \\        prefix="cx-g3-",
+        \\        strict_owner_acl=true,
         \\    ) catch return false;
         \\    let root: Path = sandbox.path();
         \\
         \\    // `TempFile.create` + streaming write + atomic `persist_to`:
         \\    var staged: TempFile = TempFile.create(
-        \\        parent: .Some(root),
-        \\        prefix: "stage-",
-        \\        suffix: ".tmp",
+        \\        parent=.Some(root),
+        \\        prefix="stage-",
+        \\        suffix=".tmp",
         \\    ) catch {{
         \\        sandbox.cleanup_silent();
         \\        return false;
@@ -2228,7 +2228,7 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\        return false;
         \\    }}
         \\    let published: PathBuf = root / "published.txt";
-        \\    if staged.persist_to(published.as_path(), durability: .FastLocal) is .Err(_) {{
+        \\    if staged.persist_to(published.as_path(), durability=.FastLocal) is .Err(_) {{
         \\        sandbox.cleanup_silent();
         \\        return false;
         \\    }}
@@ -2239,9 +2239,9 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\
         \\    // Seed directory tree for `walk` (`depth`, `skip_current_dir`, `skip_hidden`, `max_depth`) & `glob`:
         \\    let tree: PathBuf = root / "ws";
-        \\    if (tree.as_path() / "src" / "deep").mkdir(parents: true) is .Err(_)
-        \\        or (tree.as_path() / "skip_me").mkdir(parents: true) is .Err(_)
-        \\        or (tree.as_path() / ".hidden_dir").mkdir(parents: true) is .Err(_) {{
+        \\    if (tree.as_path() / "src" / "deep").mkdir(parents=true) is .Err(_)
+        \\        or (tree.as_path() / "skip_me").mkdir(parents=true) is .Err(_)
+        \\        or (tree.as_path() / ".hidden_dir").mkdir(parents=true) is .Err(_) {{
         \\        sandbox.cleanup_silent();
         \\        return false;
         \\    }}
@@ -2254,7 +2254,7 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\        return false;
         \\    }}
         \\
-        \\    var walker: WalkIter = tree.walk(max_depth: .Some(2_usize), skip_hidden: true, sort_entries: true)
+        \\    var walker: WalkIter = tree.walk(max_depth=.Some(2_usize), skip_hidden=true, sort_entries=true)
         \\        catch {{
         \\            sandbox.cleanup_silent();
         \\            return false;
@@ -2323,10 +2323,10 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    return cleanup_ok and lit_hits == 1_usize and wild_hits == 1_usize and lit_depth == wild_depth;
         \\}}
         \\
-        \\/| Verifies `glob(follow_symlinks: false)` refuses symlinked `literal_prefix` and `remove_tree` preserves targets.
+        \\/| Verifies `glob(follow_symlinks=false)` refuses symlinked `literal_prefix` and `remove_tree` preserves targets.
         \\fn is_symlink_glob_and_remove_tree_ok(): bool {{
         \\    let glob_base: PathBuf = Path(FIXTURE_ROOT) / "glob_root";
-        \\    var nofollow_it: GlobIter = glob_base.glob("link_src/*.cx", follow_symlinks: false)
+        \\    var nofollow_it: GlobIter = glob_base.glob("link_src/*.cx", follow_symlinks=false)
         \\        catch return false;
         \\    let nofollow_hit: bool = (nofollow_it.next() catch .None) is .Some(_);
         \\    nofollow_it.close();
@@ -2334,7 +2334,7 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\        return false;
         \\    }}
         \\
-        \\    var follow_it: GlobIter = glob_base.glob("link_src/*.cx", follow_symlinks: true)
+        \\    var follow_it: GlobIter = glob_base.glob("link_src/*.cx", follow_symlinks=true)
         \\        catch return false;
         \\    let follow_hit: bool = (follow_it.next() catch .None) is .Some(_);
         \\    follow_it.close();
@@ -2342,9 +2342,9 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\        return false;
         \\    }}
         \\
-        \\    // Slice B regression: `glob("a/b/**", follow_symlinks: true)` with `a/b/back` -> glob root terminates cleanly:
+        \\    // Slice B regression: `glob("a/b/**", follow_symlinks=true)` with `a/b/back` -> glob root terminates cleanly:
         \\    let cycle_base: PathBuf = Path(FIXTURE_ROOT) / "glob_cycle_root";
-        \\    var cycle_it: GlobIter = cycle_base.as_path().glob("a/b/**", follow_symlinks: true)
+        \\    var cycle_it: GlobIter = cycle_base.as_path().glob("a/b/**", follow_symlinks=true)
         \\        catch return false;
         \\    var cycle_steps = 0_usize;
         \\    var cycle_leaf_hits = 0_usize;
@@ -2369,7 +2369,7 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    var idx = 0_usize;
         \\    while idx < 8_usize {{
         \\        let candidate: PathBuf = Path(FIXTURE_ROOT) / "slots" / f"slot_{{idx}}" / "victim";
-        \\        if candidate.exists(follow_symlinks: false) {{
+        \\        if candidate.exists(follow_symlinks=false) {{
         \\            chosen_slot = candidate;
         \\            break;
         \\        }}
@@ -2378,16 +2378,16 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    if chosen_slot.is_empty() {{
         \\        return false;
         \\    }}
-        \\    if chosen_slot.remove_tree(missing_ok: false) is .Err(_) {{
+        \\    if chosen_slot.remove_tree(missing_ok=false) is .Err(_) {{
         \\        return false;
         \\    }}
-        \\    if chosen_slot.exists(follow_symlinks: false) {{
+        \\    if chosen_slot.exists(follow_symlinks=false) {{
         \\        return false;
         \\    }}
-        \\    if chosen_slot.remove_tree(missing_ok: false) is .Ok(_) {{
+        \\    if chosen_slot.remove_tree(missing_ok=false) is .Ok(_) {{
         \\        return false;
         \\    }}
-        \\    if chosen_slot.remove_tree(missing_ok: true) is .Err(_) {{
+        \\    if chosen_slot.remove_tree(missing_ok=true) is .Err(_) {{
         \\        return false;
         \\    }}
         \\    let protected_keep: PathBuf = Path(FIXTURE_ROOT) / "protected_target" / "keep.txt";
@@ -2396,11 +2396,11 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\
         \\/| Verifies `Path.which` `BatBadBut` (`allow_scripts_on_windows`) and Go `ErrDot` (`allow_cwd_in_path`) guards.
         \\fn is_which_security_ok(): bool {{
-        \\    let sandbox: TempDir = TempDir.create(parent: .Some(Path(FIXTURE_ROOT)), prefix: "which-")
+        \\    let sandbox: TempDir = TempDir.create(parent=.Some(Path(FIXTURE_ROOT)), prefix="which-")
         \\        catch return false;
         \\    let bin_dir: PathBuf = sandbox.path() / "bin";
         \\    let cwd_dir: PathBuf = sandbox.path() / "cwd_box";
-        \\    if bin_dir.mkdir(parents: true) is .Err(_) or cwd_dir.mkdir(parents: true) is .Err(_) {{
+        \\    if bin_dir.mkdir(parents=true) is .Err(_) or cwd_dir.mkdir(parents=true) is .Err(_) {{
         \\        sandbox.cleanup_silent();
         \\        return false;
         \\    }}
@@ -2420,22 +2420,22 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\        let script_only: PathBuf = bin_dir.as_path() / "deploy_hook.cmd";
         \\        let real_exe: PathBuf = bin_dir.as_path() / "corex_tool.exe";
         \\        let dot_exe: PathBuf = cwd_dir.as_path() / "sneaky_cwd.exe";
-        \\        if script_only.write_in_place("@echo off\r\n", perms: exec_perms) is .Err(_)
-        \\            or real_exe.write_in_place("MZ", perms: exec_perms) is .Err(_)
-        \\            or dot_exe.write_in_place("MZ", perms: exec_perms) is .Err(_) {{
+        \\        if script_only.write_in_place("@echo off\r\n", perms=exec_perms) is .Err(_)
+        \\            or real_exe.write_in_place("MZ", perms=exec_perms) is .Err(_)
+        \\            or dot_exe.write_in_place("MZ", perms=exec_perms) is .Err(_) {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
-        \\        // `BatBadBut` (`CVE-2024-24576`): `.cmd` refused when `allow_scripts_on_windows: false`:
-        \\        if Path.which("deploy_hook", path_env: .Some(bin_str), allow_scripts_on_windows: false) is .Some(_) {{
+        \\        // `BatBadBut` (`CVE-2024-24576`): `.cmd` refused when `allow_scripts_on_windows=false`:
+        \\        if Path.which("deploy_hook", path_env=.Some(bin_str), allow_scripts_on_windows=false) is .Some(_) {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
-        \\        if Path.which("deploy_hook", path_env: .Some(bin_str), allow_scripts_on_windows: true) is .None {{
+        \\        if Path.which("deploy_hook", path_env=.Some(bin_str), allow_scripts_on_windows=true) is .None {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
-        \\        if Path.which("corex_tool", path_env: .Some(bin_str)) is .None {{
+        \\        if Path.which("corex_tool", path_env=.Some(bin_str)) is .None {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
@@ -2444,18 +2444,18 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    {{
         \\        let real_bin: PathBuf = bin_dir.as_path() / "corex_tool";
         \\        let dot_bin: PathBuf = cwd_dir.as_path() / "sneaky_cwd";
-        \\        if real_bin.write_in_place("#!/bin/sh\n", perms: exec_perms) is .Err(_)
-        \\            or dot_bin.write_in_place("#!/bin/sh\n", perms: exec_perms) is .Err(_) {{
+        \\        if real_bin.write_in_place("#!/bin/sh\n", perms=exec_perms) is .Err(_)
+        \\            or dot_bin.write_in_place("#!/bin/sh\n", perms=exec_perms) is .Err(_) {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
-        \\        if Path.which("corex_tool", path_env: .Some(bin_str)) is .None {{
+        \\        if Path.which("corex_tool", path_env=.Some(bin_str)) is .None {{
         \\            sandbox.cleanup_silent();
         \\            return false;
         \\        }}
         \\    }}
         \\
-        \\    // Go `ErrDot` (`CVE-2022-29804`): `""`, `"."`, `"./"`, `".\\"` rejected when `allow_cwd_in_path: false`:
+        \\    // Go `ErrDot` (`CVE-2022-29804`): `""`, `"."`, `"./"`, `".\\"` rejected when `allow_cwd_in_path=false`:
         \\    let orig_cwd: PathBuf = Path.cwd() catch {{
         \\        sandbox.cleanup_silent();
         \\        return false;
@@ -2467,13 +2467,13 @@ test "test_phase114f_gate3_four_tier_fs_walk_glob_remove_tree_which_and_temp_san
         \\    let dot_path_env = String.fmt(f"{{sep_s}}.{{sep_s}}./{{sep_s}}.\\{{sep_s}}{{bin_str}}");
         \\    let blocked_dot: bool = Path.which(
         \\        "sneaky_cwd",
-        \\        path_env: .Some(dot_path_env.as_str()),
-        \\        allow_cwd_in_path: false,
+        \\        path_env=.Some(dot_path_env.as_str()),
+        \\        allow_cwd_in_path=false,
         \\    ) is .None;
         \\    let allowed_dot: bool = Path.which(
         \\        "sneaky_cwd",
-        \\        path_env: .Some(dot_path_env.as_str()),
-        \\        allow_cwd_in_path: true,
+        \\        path_env=.Some(dot_path_env.as_str()),
+        \\        allow_cwd_in_path=true,
         \\    ) is .Some(_);
         \\    Path.set_cwd(orig_cwd.as_path()) catch {{}};
         \\    let clean_ok: bool = sandbox.cleanup() is .Ok(_);
@@ -2544,15 +2544,15 @@ test "test_phase114f_gate3_hermetic_sim_seed_replay_zero_host_artifacts" {
         \\    assert(Path.cache_dir() is .Some(_));
         \\    assert(not Path.temp_dir().is_empty());
         \\
-        \\    let td: TempDir = TempDir.create(prefix: "sim-box-") catch {
+        \\    let td: TempDir = TempDir.create(prefix="sim-box-") catch {
         \\        panic("sim TempDir.create failed");
         \\    };
         \\    let td_name: str = td.path().name() orelse "";
         \\
         \\    var tf: TempFile = TempFile.create(
-        \\        parent: .Some(td.path()),
-        \\        prefix: "sim-f-",
-        \\        suffix: ".stage",
+        \\        parent=.Some(td.path()),
+        \\        prefix="sim-f-",
+        \\        suffix=".stage",
         \\    ) catch {
         \\        td.cleanup_silent();
         \\        panic("sim TempFile.create failed");
@@ -2564,12 +2564,12 @@ test "test_phase114f_gate3_hermetic_sim_seed_replay_zero_host_artifacts" {
         \\        panic("sim TempFile write failed");
         \\    };
         \\    let dst_file: PathBuf = td.path() / "src" / "mod.cx";
-        \\    (td.path() / "src").mkdir(parents: true) catch {
+        \\    (td.path() / "src").mkdir(parents=true) catch {
         \\        tf.cleanup_silent();
         \\        td.cleanup_silent();
         \\        panic("sim mkdir failed");
         \\    };
-        \\    tf.persist_to(dst_file.as_path(), durability: .FastLocal) catch {
+        \\    tf.persist_to(dst_file.as_path(), durability=.FastLocal) catch {
         \\        td.cleanup_silent();
         \\        panic("sim persist_to failed");
         \\    };
@@ -2578,7 +2578,7 @@ test "test_phase114f_gate3_hermetic_sim_seed_replay_zero_host_artifacts" {
         \\        panic("sim write_atomic failed");
         \\    };
         \\
-        \\    var walker: WalkIter = td.path().walk(sort_entries: true) catch {
+        \\    var walker: WalkIter = td.path().walk(sort_entries=true) catch {
         \\        td.cleanup_silent();
         \\        panic("sim walk failed");
         \\    };
@@ -2603,7 +2603,7 @@ test "test_phase114f_gate3_hermetic_sim_seed_replay_zero_host_artifacts" {
         \\
         \\    // `Path.which` inside `SimVfs`:
         \\    let sim_bin: PathBuf = td.path() / "bin";
-        \\    sim_bin.mkdir(parents: true) catch {
+        \\    sim_bin.mkdir(parents=true) catch {
         \\        td.cleanup_silent();
         \\        panic("sim bin mkdir failed");
         \\    };
@@ -2616,18 +2616,18 @@ test "test_phase114f_gate3_hermetic_sim_seed_replay_zero_host_artifacts" {
         \\    let tool_path: PathBuf = sim_bin.as_path() / "sim_lld.exe";
         \\    @cfg(target.os != "windows")
         \\    let tool_path: PathBuf = sim_bin.as_path() / "sim_lld";
-        \\    tool_path.write_in_place("ELF", perms: exec_perms) catch {
+        \\    tool_path.write_in_place("ELF", perms=exec_perms) catch {
         \\        td.cleanup_silent();
         \\        panic("sim tool write failed");
         \\    };
         \\    let sep_s: str = if PATH_LIST_SEPARATOR == b';' => ";" else ":";
         \\    let path_override = String.fmt(f".{sep_s}{sim_bin.as_str() orelse ""}");
         \\    assert(
-        \\        Path.which("sim_lld", path_env: .Some(path_override.as_str()), allow_cwd_in_path: false)
+        \\        Path.which("sim_lld", path_env=.Some(path_override.as_str()), allow_cwd_in_path=false)
         \\            is .Some(_),
         \\    );
         \\
-        \\    (td.path() / "src").remove_tree(missing_ok: false) catch {
+        \\    (td.path() / "src").remove_tree(missing_ok=false) catch {
         \\        td.cleanup_silent();
         \\        panic("sim remove_tree failed");
         \\    };

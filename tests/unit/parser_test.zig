@@ -283,9 +283,9 @@ test "test_parser_all_top_level_item_declarations_and_attributes" {
         \\    _: 28,
         \\}
         \\@derive(Clone, Debug)
-        \\@repr(C, align: 16)
+        \\@repr(C, align=16)
         \\pub struct Packet[T: Copy & Sized, const CAP: usize = 64] {
-        \\    @field_attr(id: 1)
+        \\    @field_attr(id=1)
         \\    pub header: u32 = 0,
         \\    payload: [T; CAP],
         \\}
@@ -552,7 +552,7 @@ test "test_parser_all_14_pratt_precedence_tiers_and_llk_disambiguations" {
         \\    let bits = (1 << 4 >> 1) & 0xFF ^ 0x0F | 0x01;
         \\    let logic = (arith == bits and not false) or (arith != 0 and bits >= 1 or ~bits == 0);
         \\    let casted = (arith as i64) as i32;
-        \\    let chained = transform_b(transform_a(arith), scale: 2);
+        \\    let chained = transform_b(transform_a(arith), scale=2);
         \\    let caught = fallible_a() catch fallible_b() catch |err| {
         \\        log_err(err);
         \\        0
@@ -570,9 +570,9 @@ test "test_parser_all_14_pratt_precedence_tiers_and_llk_disambiguations" {
         \\    let struct_val = Point { x: 1, y, ..point };
         \\    _ = (logic, prefixes, modes, generic_calls, indexing, closures, blocks, variants, struct_val);
         \\    if point == (Point { x: 1, y: 2 }) {
-        \\        Card(padding: 16) {
+        \\        Card(padding=16) {
         \\            Row {
-        \\                Badge[u32](count: 1) {}
+        \\                Badge[u32](count=1) {}
         \\            }
         \\        }
         \\    } else if opt_val is .Some(val_a) {
@@ -680,15 +680,15 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\use cx/io.{IoError, Stdout};
         \\use cx/mem.Arena;
         \\const DEFAULT_BUF_CAP: usize = 65_536;
-        \\@cli_command(name: "cx-scan", version: "1.0.0")
+        \\@cli_command(name="cx-scan", version="1.0.0")
         \\pub struct ScanOptions {
-        \\    @arg(short: 'p', long: "pattern")
+        \\    @arg(short='p', long="pattern")
         \\    pub pattern: str,
-        \\    @arg(short: 'f', long: "file")
+        \\    @arg(short='f', long="file")
         \\    pub file_path: str,
-        \\    @flag(short: 'i', long: "ignore-case")
+        \\    @flag(short='i', long="ignore-case")
         \\    pub ignore_case: bool = false,
-        \\    @arg(short: 'm', long: "max-matches")
+        \\    @arg(short='m', long="max-matches")
         \\    pub max_matches: usize = 1_000,
         \\}
         \\pub fn scan_file(arena: &mut Arena, opts: &ScanOptions, out: &mut Stdout): u64!IoError {
@@ -715,7 +715,7 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    pub email: str,
         \\    pub role: UserRole?,
         \\}
-        \\@route(method: "POST", path: "/v1/users")
+        \\@route(method="POST", path="/v1/users")
         \\pub async fn create_user(req: &mut Request): Json[CreateUserReq]!ApiError {
         \\    let body_bytes = req.read_body_bounded(MAX_BODY_BYTES).await?;
         \\    let payload = Json.parse[CreateUserReq](body_bytes)
@@ -750,12 +750,12 @@ test "test_parser_all_four_dr03_showcase_programs_lossless_and_zero_diagnostics"
         \\    @state var is_paused: bool = false;
         \\    let is_critical = Computed.new(|| cpu_sig.get() >= 80.0);
         \\    _ = is_critical;
-        \\    Card(padding: 16, border_color: theme.border_subtle) {
-        \\        Row(justify: .SpaceBetween, align: .Center) {
-        \\            Text(value: f"Node: {node_name}", weight: .Bold, size: 18);
+        \\    Card(padding=16, border_color=theme.border_subtle) {
+        \\        Row(justify=.SpaceBetween, align=.Center) {
+        \\            Text(value=f"Node: {node_name}", weight=.Bold, size=18);
         \\            Button(
-        \\                label: if is_paused => "Resume" else "Pause",
-        \\                on_click: || { is_paused = not is_paused; },
+        \\                label=if is_paused => "Resume" else "Pause",
+        \\                on_click=|| { is_paused = not is_paused; },
         \\            );
         \\        }
         \\    }
@@ -1234,8 +1234,8 @@ test "test_parser_red_team_adversarial_regressions_rt01_through_rt07" {
     try std.testing.expect(sink.error_count >= 3);
     try expectValidCstAndAstInvariants(rt06_src, &token_buf, &cst_arena, &ast_arena);
 
-    // [6] `RT-07` – Generic & standard call with empty trailing view block `Card[u32](padding: 16) {}`:
-    try expectCleanParse("fn rt07() { Card[u32](padding: 16) {} Row(gap: 8) {} }\n", &ast_arena, &cst_arena);
+    // [6] `RT-07` – Generic & standard call with empty trailing view block `Card[u32](padding=16) {}`:
+    try expectCleanParse("fn rt07() { Card[u32](padding=16) {} Row(gap=8) {} }\n", &ast_arena, &cst_arena);
     try std.testing.expect(hasCstKind(&cst_arena, .view_block_expr));
 
     // [7] `DR-21` elevated constructs and negative diagnostics (`E0215`, `E0216`):
@@ -1588,10 +1588,10 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
     try std.testing.expect(hasAstTag(&ast_arena, .byte_lit));
     try std.testing.expect(hasAstTag(&ast_arena, .byte_string_lit));
 
-    // [2] Verify all 10 `DR-22` retired-syntax parser diagnostics (`E0219`–`E0228`):
+    // [2] Verify all 10 `DR-22` / `DR-34` retired-syntax parser diagnostics (`E0219`–`E0228`):
     const retired_src =
         \\@noalloc
-        \\@cfg(os = "linux")
+        \\@cfg(os: "linux")
         \\struct LegacyStruct {
         \\    first: *const u8;
         \\    second: i32 ! u32 ! bool,
@@ -1620,7 +1620,7 @@ test "test_parser_dr22_visibility_zones_subscript_test_bench_fsm_and_e0219_throu
             .e0220_retired_bang_prefix => seen_codes[1] = true,
             .e0221_retired_mutability_or_param_mode => seen_codes[2] = true,
             .e0222_chained_result_type => seen_codes[3] = true,
-            .e0223_retired_attribute_eq => seen_codes[4] = true,
+            .e0223_retired_attribute_colon => seen_codes[4] = true,
             .e0224_retired_semicolon_member_sep => seen_codes[5] = true,
             .e0225_retired_noalloc_attribute => seen_codes[6] = true,
             .e0226_retired_const_raw_ptr => seen_codes[7] = true,
@@ -1889,7 +1889,7 @@ test "test_parser_dr24_inline_if_fmt_strings_and_retired_grouped_attributes" {
     const valid_dr24_src =
         \\/# Canonical DR-24 parser test.
         \\
-        \\@repr(C, align: .CacheLine, zero_pad: true)
+        \\@repr(C, align=.CacheLine, zero_pad=true)
         \\pub struct Point {
         \\    pub x: i32,
         \\    pub y: i32,
@@ -2236,7 +2236,7 @@ test "test_parser_phase11_4b_modal_casts_bounds_bit_field_tuple_struct_subscript
     try std.testing.expectEqual(@as(usize, 161), @typeInfo(CstNodeKind).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 101), @typeInfo(AstTag).@"enum".field_names.len);
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(syntax.AstNode));
-    try std.testing.expectEqual(@as(usize, 247), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(@as(usize, 64), corex.diagnostic.RuleId.COUNT);
     try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF_FFFF_FFFF), corex.diagnostic.ALL_RULES_MASK);
 

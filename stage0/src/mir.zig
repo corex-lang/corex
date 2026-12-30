@@ -2920,6 +2920,8 @@ const MirLowerer = struct {
     is_sast_subscript_body: bool = false,
     /// `true` when the active standalone `subscript` arm in `is_for_sast` mode is `inout`.
     is_sast_subscript_inout: bool = false,
+    /// Nesting depth inside synthetic `> 64`-element `@linear` array-unpack drop loops (`[CRIT-2]`).
+    in_synthetic_drop_loop_depth: u8 = 0,
 
     /// Releases all temporary lowering buffers owned by `self`.
     fn deinit(self: *MirLowerer) void {
@@ -3418,6 +3420,9 @@ const MirLowerer = struct {
                         }
                     }
                 }
+            },
+            .repeat_pat => |rep| {
+                self.scanPatternForRefBinds(rep.sub_pat);
             },
             .tuple => |sub| {
                 for (self.hir_store.extra_data.items[sub.sub_start .. sub.sub_start + sub.sub_len]) |raw_pat| {
@@ -4599,7 +4604,8 @@ const MirLowerer = struct {
                     const stmt_borrow_base = self.active_expr_borrows.items.len;
                     const stmt_hir = HirIndex.fromInt(raw_stmt);
                     const stmt_node = self.hir_store.getNode(stmt_hir);
-                    _ = try self.lowerRValue(stmt_hir);
+                    const stmt_val = try self.lowerRValue(stmt_hir);
+                    try self.emitDiscardedExprStmtDropIfNeeded(stmt_node, stmt_val);
                     if (!self.isKeepingStmtBorrows(stmt_node) and
                         !self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb))
                     {
@@ -8789,47 +8795,7 @@ const MirLowerer = struct {
             const stmt_node = self.hir_store.getNode(stmt_hir);
             self.last_assigned_place = .none;
             const stmt_val = try self.lowerRValue(stmt_hir);
-            if (!stmt_val.isNone() and
-                !self.cur_bb.isNone() and !self.ssa.isBlockTerminated(self.cur_bb) and
-                stmt_node.tag != .hir_local_decl and
-                stmt_node.tag != .hir_const_decl and
-                stmt_node.tag != .hir_assign and
-                stmt_node.tag != .hir_return and
-                stmt_node.tag != .hir_break and
-                stmt_node.tag != .hir_continue and
-                stmt_node.tag != .hir_defer and
-                stmt_node.tag != .hir_yield)
-            {
-                const stmt_val_ty = self.body.getInst(stmt_val).type_id;
-                if (!stmt_val_ty.isError() and
-                    stmt_val_ty != .unit_ty and
-                    stmt_val_ty != .never_ty and
-                    !self.pool.getFlags(stmt_val_ty).has_type_vars and
-                    self.pool.getTag(self.pool.unwrapUnderlyingType(stmt_val_ty)) != .trait_ty and
-                    type_system.classifyOwnershipTier(self.pool, self.sym_table, stmt_val_ty) != .copy_tier)
-                {
-                    const drop_lid = try self.allocTempLocal(stmt_val_ty, stmt_node.origin_token, true, false);
-                    const drop_place = try self.makePlace(drop_lid, &.{});
-                    _ = try self.ssa.emitInst(self.cur_bb, .{
-                        .op = .ghost_storage_init,
-                        .flags = .{ .has_side_effects = true, .is_synthetic = true },
-                        .type_id = .unit_ty,
-                        .operands = .{ .lhs = drop_lid.asInt(), .rhs = 0 },
-                    }, stmt_node.origin_token);
-                    _ = try self.ssa.emitInst(self.cur_bb, .{
-                        .op = .place_store,
-                        .flags = .{ .has_side_effects = true, .is_synthetic = true },
-                        .type_id = .unit_ty,
-                        .operands = .{ .lhs = drop_place.asInt(), .rhs = stmt_val.asInt() },
-                    }, stmt_node.origin_token);
-                    _ = try self.ssa.emitInst(self.cur_bb, .{
-                        .op = .ghost_storage_deinit,
-                        .flags = .{ .has_side_effects = true, .is_synthetic = true },
-                        .type_id = .unit_ty,
-                        .operands = .{ .lhs = drop_lid.asInt(), .rhs = 0 },
-                    }, stmt_node.origin_token);
-                }
-            }
+            try self.emitDiscardedExprStmtDropIfNeeded(stmt_node, stmt_val);
             if (pa_meta) |span| {
                 if (stmt_idx >= span.first_assign_idx and
                     stmt_idx < @as(usize, span.first_assign_idx) + span.assign_count and
@@ -8924,6 +8890,45 @@ const MirLowerer = struct {
                     if (!self.isIrrefutableCondPat(sub_raw, depth + 1)) break :blk_var false;
                 }
                 break :blk_var true;
+            },
+            .slice_pat => |sp| blk_sl: {
+                const unwrapped = self.pool.unwrapUnderlyingType(pat.type_id);
+                const base_ty = if (self.pool.getTag(unwrapped) == .ref_ty or
+                    self.pool.getTag(unwrapped) == .mut_ref_ty)
+                    self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(unwrapped).lhs))
+                else
+                    unwrapped;
+                if (base_ty.isError()) break :blk_sl false;
+                const ty_node = self.pool.getNode(base_ty);
+                const sub_total = @as(u32, sp.prefix_len) + @as(u32, sp.suffix_len);
+                if (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty) {
+                    if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0) break :blk_sl false;
+                    if (if (sp.has_rest) ty_node.rhs < sub_total else ty_node.rhs != sub_total) {
+                        break :blk_sl false;
+                    }
+                } else if (!sp.has_rest or sub_total != 0) {
+                    break :blk_sl false;
+                }
+                if (sp.prefix_start + sub_total > self.hir_store.extra_data.items.len) break :blk_sl false;
+                for (self.hir_store.extra_data.items[sp.prefix_start .. sp.prefix_start + sub_total]) |sub_raw| {
+                    if (!self.isIrrefutableCondPat(sub_raw, depth + 1)) break :blk_sl false;
+                }
+                break :blk_sl true;
+            },
+            .repeat_pat => |rep| blk_rep: {
+                const unwrapped = self.pool.unwrapUnderlyingType(pat.type_id);
+                const base_ty = if (self.pool.getTag(unwrapped) == .ref_ty or
+                    self.pool.getTag(unwrapped) == .mut_ref_ty)
+                    self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(unwrapped).lhs))
+                else
+                    unwrapped;
+                if (base_ty.isError()) break :blk_rep false;
+                const ty_node = self.pool.getNode(base_ty);
+                if (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty) break :blk_rep false;
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0 or ty_node.rhs != rep.count) {
+                    break :blk_rep false;
+                }
+                break :blk_rep self.isIrrefutableCondPat(rep.sub_pat, depth + 1);
             },
             else => false,
         };
@@ -11099,7 +11104,10 @@ const MirLowerer = struct {
         return switch (sub_pat.kind) {
             .bind => |bind_pat| !bind_pat.is_ref,
             .at_pat => |ap| !ap.is_ref and self.isNonWildcardLinearSubPat(ap.sub_pat, depth + 1),
-            .struct_pat, .tuple, .variant, .or_pat, .slice_pat => self.isCompleteLinearUnpackPat(sub_idx, depth + 1),
+            .struct_pat, .tuple, .variant, .or_pat, .slice_pat, .repeat_pat => self.isCompleteLinearUnpackPat(
+                sub_idx,
+                depth + 1,
+            ),
             else => false,
         };
     }
@@ -11126,6 +11134,16 @@ const MirLowerer = struct {
                     if (!self.isNonWildcardLinearSubPat(sub_raw, depth + 1)) return false;
                 }
                 return true;
+            },
+            .repeat_pat => |rep| {
+                const unwrapped = self.pool.unwrapUnderlyingType(pat.type_id);
+                if (unwrapped.isError()) return false;
+                const ty_node = self.pool.getNode(unwrapped);
+                if (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty) return false;
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0 or ty_node.rhs != rep.count) {
+                    return false;
+                }
+                return self.isNonWildcardLinearSubPat(rep.sub_pat, depth + 1);
             },
             .struct_pat => |sp| {
                 const unwrapped = self.pool.unwrapUnderlyingType(pat.type_id);
@@ -11477,8 +11495,219 @@ const MirLowerer = struct {
                 }
                 return true;
             },
+            .repeat_pat => |rep| {
+                const req_len: i128 = @as(i128, rep.count);
+                for (self.active_match_specs.items) |spec| {
+                    if (spec.kind == .slice_len and
+                        self.isPrefixOrEqualPlace(cur_place, spec.place_id) and
+                        self.isPrefixOrEqualPlace(spec.place_id, cur_place))
+                    {
+                        if (spec.val != req_len) return false;
+                    }
+                }
+                return true;
+            },
             else => return true,
         }
+    }
+
+    /// Spills and immediately drops an evaluated non-`Copy` discarded expression statement (`[CRIT-3]`).
+    fn emitDiscardedExprStmtDropIfNeeded(
+        self: *MirLowerer,
+        stmt_node: hir.HirNode,
+        stmt_val: MirValueId,
+    ) !void {
+        if (stmt_val.isNone() or self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) return;
+        if (stmt_node.tag == .hir_local_decl or
+            stmt_node.tag == .hir_const_decl or
+            stmt_node.tag == .hir_assign or
+            stmt_node.tag == .hir_return or
+            stmt_node.tag == .hir_break or
+            stmt_node.tag == .hir_continue or
+            stmt_node.tag == .hir_defer or
+            stmt_node.tag == .hir_yield)
+        {
+            return;
+        }
+        const stmt_val_ty = self.body.getInst(stmt_val).type_id;
+        if (stmt_val_ty.isError() or
+            stmt_val_ty == .unit_ty or
+            stmt_val_ty == .never_ty or
+            self.pool.getFlags(stmt_val_ty).has_type_vars or
+            self.pool.getTag(self.pool.unwrapUnderlyingType(stmt_val_ty)) == .trait_ty or
+            type_system.classifyOwnershipTier(self.pool, self.sym_table, stmt_val_ty) == .copy_tier)
+        {
+            return;
+        }
+        const drop_lid = try self.allocTempLocal(stmt_val_ty, stmt_node.origin_token, true, false);
+        const drop_place = try self.makePlace(drop_lid, &.{});
+        _ = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .ghost_storage_init,
+            .flags = .{ .has_side_effects = true, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .operands = .{ .lhs = drop_lid.asInt(), .rhs = 0 },
+        }, stmt_node.origin_token);
+        _ = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .place_store,
+            .flags = .{ .has_side_effects = true, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .operands = .{ .lhs = drop_place.asInt(), .rhs = stmt_val.asInt() },
+        }, stmt_node.origin_token);
+        _ = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .ghost_storage_deinit,
+            .flags = .{ .has_side_effects = true, .is_synthetic = true },
+            .type_id = .unit_ty,
+            .operands = .{ .lhs = drop_lid.asInt(), .rhs = 0 },
+        }, stmt_node.origin_token);
+    }
+
+    /// Emits `AutoDrop` cleanups over `cur_place[start_idx .. end_idx]`, using a 4-block runtime loop when `> 64` (`[CRIT-2]`).
+    fn emitBoundedUnboundArrayRangeDrops(
+        self: *MirLowerer,
+        cur_place: PlaceId,
+        elem_ty: TypeId,
+        start_idx: usize,
+        end_idx: usize,
+        sub_pat: u32,
+        col_places: []const PlaceId,
+        bindings: []const PatBinding,
+        moved_places: *std.ArrayListUnmanaged(PlaceId),
+        target_depth: u32,
+        depth: u8,
+        tok: TokenIndex,
+    ) anyerror!void {
+        if (end_idx <= start_idx or self.cur_bb.isNone() or self.ssa.isBlockTerminated(self.cur_bb)) return;
+        if (end_idx - start_idx <= 64) {
+            for (start_idx..end_idx) |elem_i| {
+                const elem_place = if (self.findExistingConstIndexPlace(
+                    cur_place,
+                    @as(i128, elem_i),
+                    col_places,
+                    bindings,
+                )) |existing_place|
+                    existing_place
+                else blk_const_idx: {
+                    const idx_c = try self.body.appendConst(.{ .int_val = @as(i128, elem_i) });
+                    const idx_val = try self.ssa.emitInst(self.cur_bb, .{
+                        .op = .const_scalar,
+                        .flags = .{ .is_synthetic = true },
+                        .type_id = .usize_ty,
+                        .operands = .{ .lhs = idx_c, .rhs = 0 },
+                    }, tok);
+                    const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = idx_val.asInt() }};
+                    if (!self.isValidPlaceExtension(cur_place, &idx_proj)) continue;
+                    break :blk_const_idx try self.extendPlace(cur_place, &idx_proj);
+                };
+                try self.emitUnboundLinearUnpackFieldDrops(
+                    elem_place,
+                    elem_ty,
+                    sub_pat,
+                    col_places,
+                    bindings,
+                    moved_places,
+                    target_depth,
+                    depth + 1,
+                    tok,
+                );
+            }
+            return;
+        }
+
+        const idx_var = try self.allocTempLocal(.usize_ty, tok, false, false);
+        const init_c = try self.body.appendConst(.{ .int_val = @as(i128, start_idx) });
+        const init_val = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .const_scalar,
+            .flags = .{ .is_synthetic = true },
+            .type_id = .usize_ty,
+            .operands = .{ .lhs = init_c, .rhs = 0 },
+        }, tok);
+        try self.ssa.writeVariable(idx_var.asInt(), self.cur_bb, init_val);
+
+        const loop_hdr_bb = try self.ssa.createBlock(false, false);
+        const loop_body_bb = try self.ssa.createBlock(false, false);
+        const after_loop_bb = try self.ssa.createBlock(false, false);
+        try self.emitBr(loop_hdr_bb, &.{});
+
+        self.cur_bb = loop_hdr_bb;
+        const cur_idx_val = try self.ssa.readVariable(idx_var.asInt(), loop_hdr_bb);
+        const limit_c = try self.body.appendConst(.{ .int_val = @as(i128, end_idx) });
+        const limit_val = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .const_scalar,
+            .flags = .{ .is_synthetic = true },
+            .type_id = .usize_ty,
+            .operands = .{ .lhs = limit_c, .rhs = 0 },
+        }, tok);
+        const is_lt = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .bin_op,
+            .flags = .{ .is_synthetic = true },
+            .aux_u16 = @backingInt(BinOpKind.ult),
+            .type_id = .bool_ty,
+            .operands = .{ .lhs = cur_idx_val.asInt(), .rhs = limit_val.asInt() },
+        }, tok);
+        try self.emitCondBr(is_lt, loop_body_bb, after_loop_bb);
+        try self.ssa.sealBlock(loop_body_bb);
+        try self.ssa.sealBlock(after_loop_bb);
+
+        self.cur_bb = loop_body_bb;
+        self.in_synthetic_drop_loop_depth += 1;
+        defer self.in_synthetic_drop_loop_depth -= 1;
+        const body_idx_val = try self.ssa.readVariable(idx_var.asInt(), loop_body_bb);
+        const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = body_idx_val.asInt() }};
+        if (self.isValidPlaceExtension(cur_place, &idx_proj)) {
+            const elem_place = try self.extendPlace(cur_place, &idx_proj);
+            const saved_fsm_arm = self.active_fsm_arm_storage;
+            self.active_fsm_arm_storage = null;
+            defer self.active_fsm_arm_storage = saved_fsm_arm;
+            const saved_storage_len = self.storage_locals.items.len;
+            var iter_moved: std.ArrayListUnmanaged(PlaceId) = .empty;
+            defer iter_moved.deinit(self.allocator);
+            const iter_depth = target_depth +| 1024 +| @as(u32, depth);
+
+            try self.emitUnboundLinearUnpackFieldDrops(
+                elem_place,
+                elem_ty,
+                sub_pat,
+                col_places,
+                bindings,
+                &iter_moved,
+                iter_depth,
+                depth + 1,
+                tok,
+            );
+
+            var drop_i = self.storage_locals.items.len;
+            while (drop_i > saved_storage_len) {
+                drop_i -= 1;
+                const drop_lid = self.storage_locals.items[drop_i].local_id;
+                _ = try self.ssa.emitInst(self.cur_bb, .{
+                    .op = .ghost_storage_deinit,
+                    .flags = .{ .has_side_effects = true, .is_synthetic = true },
+                    .type_id = .unit_ty,
+                    .operands = .{ .lhs = drop_lid.asInt(), .rhs = 0 },
+                }, tok);
+            }
+            self.storage_locals.items.len = saved_storage_len;
+        }
+
+        const one_c = try self.body.appendConst(.{ .int_val = 1 });
+        const one_val = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .const_scalar,
+            .flags = .{ .is_synthetic = true },
+            .type_id = .usize_ty,
+            .operands = .{ .lhs = one_c, .rhs = 0 },
+        }, tok);
+        const next_idx_val = try self.ssa.emitInst(self.cur_bb, .{
+            .op = .bin_op,
+            .flags = .{ .is_synthetic = true },
+            .aux_u16 = @backingInt(BinOpKind.add_wrap),
+            .type_id = .usize_ty,
+            .operands = .{ .lhs = body_idx_val.asInt(), .rhs = one_val.asInt() },
+        }, tok);
+        try self.ssa.writeVariable(idx_var.asInt(), self.cur_bb, next_idx_val);
+        try self.emitBr(loop_hdr_bb, &.{});
+        try self.ssa.sealBlock(loop_hdr_bb);
+
+        self.cur_bb = after_loop_bb;
     }
 
     /// Materializes `AutoDrop` cleanups for unbound (`..` / `_`) fields inside a `@linear` aggregate pattern (`ADR-26A.5`).
@@ -11666,52 +11895,81 @@ const MirLowerer = struct {
 
                 const suf_base = arr_len - sp.suffix_len;
                 const suf_extra_start = sp.prefix_start + sp.prefix_len;
-                for (0..arr_len) |elem_i| {
-                    const sub_pat_idx: u32 = if (elem_i < sp.prefix_len)
-                        (if (sp.prefix_start + elem_i < self.hir_store.extra_data.items.len)
-                            self.hir_store.extra_data.items[sp.prefix_start + elem_i]
-                        else
-                            NONE_U32)
-                    else if (elem_i >= suf_base)
-                        (if (suf_extra_start + (elem_i - suf_base) < self.hir_store.extra_data.items.len)
-                            self.hir_store.extra_data.items[suf_extra_start + (elem_i - suf_base)]
-                        else
-                            NONE_U32)
+                for (0..sp.prefix_len) |elem_i| {
+                    const sub_pat_idx: u32 = if (sp.prefix_start + elem_i < self.hir_store.extra_data.items.len)
+                        self.hir_store.extra_data.items[sp.prefix_start + elem_i]
                     else
                         NONE_U32;
-
-                    const elem_place = if (self.findExistingConstIndexPlace(
+                    try self.emitBoundedUnboundArrayRangeDrops(
                         cur_place,
-                        @as(i128, elem_i),
-                        col_places,
-                        bindings,
-                    )) |existing_place|
-                        existing_place
-                    else blk_mk_idx: {
-                        const idx_c = try self.body.appendConst(.{ .int_val = @as(i128, elem_i) });
-                        const idx_val = try self.ssa.emitInst(self.cur_bb, .{
-                            .op = .const_scalar,
-                            .flags = .{ .is_synthetic = true },
-                            .type_id = .usize_ty,
-                            .operands = .{ .lhs = idx_c, .rhs = 0 },
-                        }, tok);
-                        const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = idx_val.asInt() }};
-                        if (!self.isValidPlaceExtension(cur_place, &idx_proj)) continue;
-                        break :blk_mk_idx try self.extendPlace(cur_place, &idx_proj);
-                    };
-
-                    try self.emitUnboundLinearUnpackFieldDrops(
-                        elem_place,
                         elem_ty,
+                        elem_i,
+                        elem_i + 1,
                         sub_pat_idx,
                         col_places,
                         bindings,
                         moved_places,
                         target_depth,
-                        depth + 1,
+                        depth,
                         tok,
                     );
                 }
+                if (suf_base > sp.prefix_len) {
+                    try self.emitBoundedUnboundArrayRangeDrops(
+                        cur_place,
+                        elem_ty,
+                        sp.prefix_len,
+                        suf_base,
+                        NONE_U32,
+                        col_places,
+                        bindings,
+                        moved_places,
+                        target_depth,
+                        depth,
+                        tok,
+                    );
+                }
+                for (suf_base..arr_len) |elem_i| {
+                    const sub_pat_idx: u32 = if (suf_extra_start + (elem_i - suf_base) < self.hir_store.extra_data.items.len)
+                        self.hir_store.extra_data.items[suf_extra_start + (elem_i - suf_base)]
+                    else
+                        NONE_U32;
+                    try self.emitBoundedUnboundArrayRangeDrops(
+                        cur_place,
+                        elem_ty,
+                        elem_i,
+                        elem_i + 1,
+                        sub_pat_idx,
+                        col_places,
+                        bindings,
+                        moved_places,
+                        target_depth,
+                        depth,
+                        tok,
+                    );
+                }
+            },
+            .repeat_pat => |rep| {
+                const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
+                if (unwrapped.isError()) return;
+                const ty_node = self.pool.getNode(unwrapped);
+                if (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty) return;
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0 or ty_node.rhs != rep.count) return;
+                const elem_ty = TypeId.fromInt(ty_node.lhs);
+                if (type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) == .copy_tier) return;
+                try self.emitBoundedUnboundArrayRangeDrops(
+                    cur_place,
+                    elem_ty,
+                    0,
+                    rep.count,
+                    rep.sub_pat,
+                    col_places,
+                    bindings,
+                    moved_places,
+                    target_depth,
+                    depth,
+                    tok,
+                );
             },
             .variant => |vp| {
                 const unwrapped = self.pool.unwrapUnderlyingType(cur_ty);
@@ -12172,6 +12430,16 @@ const MirLowerer = struct {
                 pivot_ty,
                 tok,
             ),
+            .repeat_pat => try self.specializeRepeatColumn(
+                ctx,
+                col_places,
+                col_types,
+                rows,
+                pivot_col,
+                pivot_place,
+                pivot_ty,
+                tok,
+            ),
             else => {
                 self.ssa.setTerminator(self.cur_bb, .{ .kind = .unreachable_term });
             },
@@ -12601,7 +12869,12 @@ const MirLowerer = struct {
             return;
         }
 
-        const wild_val = try self.loadPlaceValue(col_place, col_ty, tok, true);
+        const wild_val = try self.loadPlaceValue(
+            col_place,
+            col_ty,
+            tok,
+            self.in_synthetic_drop_loop_depth == 0,
+        );
         const wild_lid = try self.allocTempLocal(col_ty, tok, true, false);
         const wild_dst = try self.makePlace(wild_lid, &.{});
         try self.markStorageInitAtDepth(wild_lid, target_depth, tok);
@@ -13354,8 +13627,8 @@ const MirLowerer = struct {
         );
     }
 
-    /// Specializes fixed-array and slice patterns (`[p0, ..rest, s0]`) via `switch_int` on sequence length.
-    fn specializeSliceColumn(
+    /// Specializes a concrete-length slice/array match branch for `concrete_len` elements.
+    fn specializeConcreteLengthSliceBranch(
         self: *MirLowerer,
         ctx: *const MatchCompileCtx,
         col_places: []const PlaceId,
@@ -13364,170 +13637,188 @@ const MirLowerer = struct {
         pivot_col: usize,
         pivot_place: PlaceId,
         pivot_ty: TypeId,
+        elem_ty: TypeId,
+        concrete_len: usize,
         tok: TokenIndex,
     ) anyerror!void {
         const m_alloc = ctx.m_alloc;
-        const unwrapped_seq = self.pool.unwrapUnderlyingType(pivot_ty);
-        const elem_ty: TypeId = if (unwrapped_seq.isError())
-            .err_ty
-        else if (unwrapped_seq == .str_ty)
-            .u8_ty
-        else
-            self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(unwrapped_seq).lhs));
+        var has_unexpanded_repeat = false;
+        if (concrete_len > 64) {
+            for (rows) |row| {
+                const pat_idx = row.pats[pivot_col];
+                if (pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) continue;
+                const pat = self.hir_store.patterns.items[pat_idx];
+                if (pat.kind == .repeat_pat and pat.kind.repeat_pat.count == concrete_len) {
+                    has_unexpanded_repeat = true;
+                    break;
+                }
+            }
+        }
+        const extra_rep_col: usize = if (has_unexpanded_repeat) 1 else 0;
+        const sub_arity = concrete_len + extra_rep_col;
+        const sub_places = try m_alloc.alloc(PlaceId, sub_arity);
+        const sub_types = try m_alloc.alloc(TypeId, sub_arity);
+        for (0..concrete_len) |elem_i| {
+            const idx_c = try self.body.appendConst(.{ .int_val = @as(i128, elem_i) });
+            const idx_val = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .const_scalar,
+                .flags = .{ .is_synthetic = true },
+                .type_id = .usize_ty,
+                .operands = .{ .lhs = idx_c, .rhs = 0 },
+            }, tok);
+            const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = idx_val.asInt() }};
+            sub_places[elem_i] = if (self.isValidPlaceExtension(pivot_place, &idx_proj))
+                try self.extendPlace(pivot_place, &idx_proj)
+            else
+                try self.allocErrorFallbackPlace(elem_ty, tok);
+            sub_types[elem_i] = elem_ty;
+        }
+        if (has_unexpanded_repeat) {
+            sub_places[concrete_len] = pivot_place;
+            sub_types[concrete_len] = pivot_ty;
+        }
 
-        var max_exact_len: u32 = 0;
-        var has_exact = false;
-        var max_rest_prefix: u32 = 0;
-        var max_rest_suffix: u32 = 0;
+        const next_places = try spliceColumnSlice(PlaceId, m_alloc, col_places, pivot_col, sub_places);
+        const next_types = try spliceColumnSlice(TypeId, m_alloc, col_types, pivot_col, sub_types);
 
+        var child_rows: std.ArrayListUnmanaged(MatrixRow) = .empty;
+        const wild_fill = try m_alloc.alloc(u32, sub_arity);
+        @memset(wild_fill, NONE_U32);
+
+        for (rows) |row| {
+            const pat_idx = row.pats[pivot_col];
+            if (pat_idx == NONE_U32) {
+                const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, wild_fill);
+                try child_rows.append(m_alloc, .{
+                    .pats = next_pats,
+                    .bindings = row.bindings,
+                    .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
+                });
+                continue;
+            }
+            if (pat_idx >= self.hir_store.patterns.items.len) continue;
+            const pat = self.hir_store.patterns.items[pat_idx];
+            if (pat.kind == .repeat_pat) {
+                const rep = pat.kind.repeat_pat;
+                if (rep.count != concrete_len) continue;
+                const rep_pats = try m_alloc.alloc(u32, sub_arity);
+                @memset(rep_pats, NONE_U32);
+                if (concrete_len <= 64) {
+                    @memset(rep_pats[0..concrete_len], rep.sub_pat);
+                } else {
+                    rep_pats[concrete_len] = pat_idx;
+                }
+                const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, rep_pats);
+                try child_rows.append(m_alloc, .{
+                    .pats = next_pats,
+                    .bindings = row.bindings,
+                    .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
+                });
+                continue;
+            }
+            if (pat.kind != .slice_pat) continue;
+            const sp = pat.kind.slice_pat;
+            const req_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
+            const is_len_match = if (sp.has_rest) concrete_len >= req_len else concrete_len == req_len;
+            if (!is_len_match) continue;
+
+            const sub_pats = try m_alloc.alloc(u32, sub_arity);
+            @memset(sub_pats, NONE_U32);
+            if (sp.prefix_start + req_len <= self.hir_store.extra_data.items.len) {
+                for (0..sp.prefix_len) |pre_i| {
+                    sub_pats[pre_i] = self.hir_store.extra_data.items[sp.prefix_start + pre_i];
+                }
+                const suf_base_col = concrete_len - sp.suffix_len;
+                const suf_extra_start = sp.prefix_start + sp.prefix_len;
+                for (0..sp.suffix_len) |suf_i| {
+                    sub_pats[suf_base_col + suf_i] =
+                        self.hir_store.extra_data.items[suf_extra_start + suf_i];
+                }
+            }
+
+            var next_bindings = row.bindings;
+            if (sp.has_rest and sp.rest_local_id != NONE_U32) {
+                const ext_binds = try m_alloc.alloc(PatBinding, row.bindings.len + 1);
+                @memcpy(ext_binds[0..row.bindings.len], row.bindings);
+                ext_binds[row.bindings.len] = .{
+                    .hir_local_id = sp.rest_local_id,
+                    .place_id = pivot_place,
+                    .val_ty = pivot_ty,
+                    .is_ref = false,
+                    .is_mut = sp.is_rest_mut,
+                    .is_subslice = true,
+                    .subslice_lo = sp.prefix_len,
+                    .subslice_hi_from_end = sp.suffix_len,
+                };
+                next_bindings = ext_binds;
+            }
+
+            const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, sub_pats);
+            try child_rows.append(m_alloc, .{
+                .pats = next_pats,
+                .bindings = next_bindings,
+                .arm_idx = row.arm_idx,
+                .root_pat_idx = row.root_pat_idx,
+            });
+        }
+
+        try self.active_match_specs.append(self.allocator, .{
+            .place_id = pivot_place,
+            .kind = .slice_len,
+            .val = @as(i128, concrete_len),
+        });
+        defer _ = self.active_match_specs.pop();
+        try self.compileDecisionMatrix(ctx, next_places, next_types, child_rows.items, tok);
+    }
+
+    /// Specializes the open-length slice/array match branch (`len` not in `excluded_lens`).
+    fn specializeOpenLengthSliceBranch(
+        self: *MirLowerer,
+        ctx: *const MatchCompileCtx,
+        col_places: []const PlaceId,
+        col_types: []const TypeId,
+        rows: []const MatrixRow,
+        pivot_col: usize,
+        pivot_place: PlaceId,
+        pivot_ty: TypeId,
+        elem_ty: TypeId,
+        len_val: MirValueId,
+        max_rest_prefix: u32,
+        max_rest_suffix: u32,
+        excluded_lens: []const usize,
+        known_fixed_len: ?usize,
+        tok: TokenIndex,
+    ) anyerror!void {
+        const m_alloc = ctx.m_alloc;
+        var has_remaining_repeat = false;
         for (rows) |row| {
             const pat_idx = row.pats[pivot_col];
             if (pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) continue;
             const pat = self.hir_store.patterns.items[pat_idx];
-            if (pat.kind != .slice_pat) continue;
-            const sp = pat.kind.slice_pat;
-            const min_len = @as(u32, sp.prefix_len) + @as(u32, sp.suffix_len);
-            if (sp.has_rest) {
-                if (sp.prefix_len > max_rest_prefix) max_rest_prefix = sp.prefix_len;
-                if (sp.suffix_len > max_rest_suffix) max_rest_suffix = sp.suffix_len;
-            } else {
-                has_exact = true;
-                if (min_len > max_exact_len) max_exact_len = min_len;
+            if (pat.kind != .repeat_pat) continue;
+            const rep_cnt: usize = pat.kind.repeat_pat.count;
+            if (known_fixed_len) |fixed_len| {
+                if (rep_cnt != fixed_len) continue;
+            }
+            var is_excluded = false;
+            for (excluded_lens) |ex_len| {
+                if (ex_len == rep_cnt) {
+                    is_excluded = true;
+                    break;
+                }
+            }
+            if (!is_excluded) {
+                has_remaining_repeat = true;
+                break;
             }
         }
-
-        const rest_floor: usize = @as(usize, max_rest_prefix) + @as(usize, max_rest_suffix);
-        const exact_ceil: usize = if (has_exact) @as(usize, max_exact_len) + 1 else 0;
-        const threshold: usize = @min(@max(rest_floor, exact_ceil), 1024);
-
-        const len_val = try self.emitPlaceSequenceLength(pivot_place, unwrapped_seq, tok);
-
-        const case_bbs = try m_alloc.alloc(MirBlockId, threshold);
-        for (0..threshold) |len_k| {
-            case_bbs[len_k] = try self.ssa.createBlock(false, false);
-        }
-        const default_bb = try self.ssa.createBlock(false, false);
-
-        const first_edge_idx: u32 = @intCast(self.body.extra_edges.items.len);
-        for (0..threshold) |len_k| {
-            const sw_val_idx: u16 = @intCast(self.body.switch_values.items.len);
-            try self.body.switch_values.append(self.body.allocator, @as(i128, len_k));
-            _ = try self.ssa.addOutgoingEdge(self.cur_bb, case_bbs[len_k], &.{}, sw_val_idx);
-        }
-        _ = try self.ssa.addOutgoingEdge(self.cur_bb, default_bb, &.{}, std.math.maxInt(u16));
-        self.ssa.setTerminator(self.cur_bb, .{
-            .kind = .switch_int,
-            .edge_len = @intCast(threshold + 1),
-            .cond_or_val = len_val.asInt(),
-            .edge_start = first_edge_idx,
-        });
-
-        // [1] Concrete length arms `len == concrete_len` (`0 .. threshold - 1`):
-        for (0..threshold) |concrete_len| {
-            try self.ssa.sealBlock(case_bbs[concrete_len]);
-            self.cur_bb = case_bbs[concrete_len];
-
-            const sub_places = try m_alloc.alloc(PlaceId, concrete_len);
-            const sub_types = try m_alloc.alloc(TypeId, concrete_len);
-            for (0..concrete_len) |elem_i| {
-                const idx_c = try self.body.appendConst(.{ .int_val = @as(i128, elem_i) });
-                const idx_val = try self.ssa.emitInst(self.cur_bb, .{
-                    .op = .const_scalar,
-                    .flags = .{ .is_synthetic = true },
-                    .type_id = .usize_ty,
-                    .operands = .{ .lhs = idx_c, .rhs = 0 },
-                }, tok);
-                const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = idx_val.asInt() }};
-                sub_places[elem_i] = if (self.isValidPlaceExtension(pivot_place, &idx_proj))
-                    try self.extendPlace(pivot_place, &idx_proj)
-                else
-                    try self.allocErrorFallbackPlace(elem_ty, tok);
-                sub_types[elem_i] = elem_ty;
-            }
-
-            const next_places = try spliceColumnSlice(PlaceId, m_alloc, col_places, pivot_col, sub_places);
-            const next_types = try spliceColumnSlice(TypeId, m_alloc, col_types, pivot_col, sub_types);
-
-            var child_rows: std.ArrayListUnmanaged(MatrixRow) = .empty;
-            const wild_fill = try m_alloc.alloc(u32, concrete_len);
-            @memset(wild_fill, NONE_U32);
-
-            for (rows) |row| {
-                const pat_idx = row.pats[pivot_col];
-                if (pat_idx == NONE_U32) {
-                    const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, wild_fill);
-                    try child_rows.append(m_alloc, .{
-                        .pats = next_pats,
-                        .bindings = row.bindings,
-                        .arm_idx = row.arm_idx,
-                        .root_pat_idx = row.root_pat_idx,
-                    });
-                    continue;
-                }
-                if (pat_idx >= self.hir_store.patterns.items.len) continue;
-                const pat = self.hir_store.patterns.items[pat_idx];
-                if (pat.kind != .slice_pat) continue;
-                const sp = pat.kind.slice_pat;
-                const req_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
-                const is_len_match = if (sp.has_rest) concrete_len >= req_len else concrete_len == req_len;
-                if (!is_len_match) continue;
-
-                const sub_pats = try m_alloc.alloc(u32, concrete_len);
-                @memset(sub_pats, NONE_U32);
-                if (sp.prefix_start + req_len <= self.hir_store.extra_data.items.len) {
-                    for (0..sp.prefix_len) |pre_i| {
-                        sub_pats[pre_i] = self.hir_store.extra_data.items[sp.prefix_start + pre_i];
-                    }
-                    const suf_base_col = concrete_len - sp.suffix_len;
-                    const suf_extra_start = sp.prefix_start + sp.prefix_len;
-                    for (0..sp.suffix_len) |suf_i| {
-                        sub_pats[suf_base_col + suf_i] =
-                            self.hir_store.extra_data.items[suf_extra_start + suf_i];
-                    }
-                }
-
-                var next_bindings = row.bindings;
-                if (sp.has_rest and sp.rest_local_id != NONE_U32) {
-                    const ext_binds = try m_alloc.alloc(PatBinding, row.bindings.len + 1);
-                    @memcpy(ext_binds[0..row.bindings.len], row.bindings);
-                    ext_binds[row.bindings.len] = .{
-                        .hir_local_id = sp.rest_local_id,
-                        .place_id = pivot_place,
-                        .val_ty = pivot_ty,
-                        .is_ref = false,
-                        .is_mut = sp.is_rest_mut,
-                        .is_subslice = true,
-                        .subslice_lo = sp.prefix_len,
-                        .subslice_hi_from_end = sp.suffix_len,
-                    };
-                    next_bindings = ext_binds;
-                }
-
-                const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, sub_pats);
-                try child_rows.append(m_alloc, .{
-                    .pats = next_pats,
-                    .bindings = next_bindings,
-                    .arm_idx = row.arm_idx,
-                    .root_pat_idx = row.root_pat_idx,
-                });
-            }
-
-            try self.active_match_specs.append(self.allocator, .{
-                .place_id = pivot_place,
-                .kind = .slice_len,
-                .val = @as(i128, concrete_len),
-            });
-            defer _ = self.active_match_specs.pop();
-            try self.compileDecisionMatrix(ctx, next_places, next_types, child_rows.items, tok);
-        }
-
-        // [2] Open length arm `len >= threshold` (`default_bb`):
-        try self.ssa.sealBlock(default_bb);
-        self.cur_bb = default_bb;
 
         const pre_cols: usize = max_rest_prefix;
         const suf_cols: usize = max_rest_suffix;
-        const open_arity = pre_cols + suf_cols;
+        const extra_rep_col: usize = if (has_remaining_repeat) 1 else 0;
+        const open_arity = pre_cols + suf_cols + extra_rep_col;
         const open_places = try m_alloc.alloc(PlaceId, open_arity);
         const open_types = try m_alloc.alloc(TypeId, open_arity);
 
@@ -13569,6 +13860,10 @@ const MirLowerer = struct {
                 try self.allocErrorFallbackPlace(elem_ty, tok);
             open_types[pre_cols + suf_col_i] = elem_ty;
         }
+        if (has_remaining_repeat) {
+            open_places[pre_cols + suf_cols] = pivot_place;
+            open_types[pre_cols + suf_cols] = pivot_ty;
+        }
 
         const def_places = try spliceColumnSlice(PlaceId, m_alloc, col_places, pivot_col, open_places);
         const def_types = try spliceColumnSlice(TypeId, m_alloc, col_types, pivot_col, open_types);
@@ -13591,13 +13886,44 @@ const MirLowerer = struct {
             }
             if (pat_idx >= self.hir_store.patterns.items.len) continue;
             const pat = self.hir_store.patterns.items[pat_idx];
+            if (pat.kind == .repeat_pat) {
+                if (!has_remaining_repeat) continue;
+                const rep_cnt: usize = pat.kind.repeat_pat.count;
+                if (known_fixed_len) |fixed_len| {
+                    if (rep_cnt != fixed_len) continue;
+                }
+                var is_excluded = false;
+                for (excluded_lens) |ex_len| {
+                    if (ex_len == rep_cnt) {
+                        is_excluded = true;
+                        break;
+                    }
+                }
+                if (is_excluded) continue;
+                const rep_pats = try m_alloc.alloc(u32, open_arity);
+                @memset(rep_pats, NONE_U32);
+                rep_pats[pre_cols + suf_cols] = pat_idx;
+                const next_pats = try spliceColumnSlice(u32, m_alloc, row.pats, pivot_col, rep_pats);
+                try def_rows.append(m_alloc, .{
+                    .pats = next_pats,
+                    .bindings = row.bindings,
+                    .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
+                });
+                continue;
+            }
             if (pat.kind != .slice_pat) continue;
             const sp = pat.kind.slice_pat;
-            if (!sp.has_rest) continue;
+            const req_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
+            if (known_fixed_len) |fixed_len| {
+                if (if (sp.has_rest) fixed_len < req_len else fixed_len != req_len) continue;
+                if (!sp.has_rest) continue;
+            } else if (!sp.has_rest) {
+                continue;
+            }
 
             const sub_pats = try m_alloc.alloc(u32, open_arity);
             @memset(sub_pats, NONE_U32);
-            const req_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
             if (sp.prefix_start + req_len <= self.hir_store.extra_data.items.len) {
                 for (0..sp.prefix_len) |pre_i| {
                     sub_pats[pre_i] = self.hir_store.extra_data.items[sp.prefix_start + pre_i];
@@ -13636,7 +13962,449 @@ const MirLowerer = struct {
             });
         }
 
+        if (known_fixed_len) |fixed_len| {
+            try self.active_match_specs.append(self.allocator, .{
+                .place_id = pivot_place,
+                .kind = .slice_len,
+                .val = @as(i128, fixed_len),
+            });
+        }
+        defer if (known_fixed_len != null) {
+            _ = self.active_match_specs.pop();
+        };
         try self.compileDecisionMatrix(ctx, def_places, def_types, def_rows.items, tok);
+    }
+
+    /// Specializes fixed-array and slice patterns (`[p0, ..rest, s0]`) via sparse `switch_int` or direct fixed-length projection.
+    fn specializeSliceColumn(
+        self: *MirLowerer,
+        ctx: *const MatchCompileCtx,
+        col_places: []const PlaceId,
+        col_types: []const TypeId,
+        rows: []const MatrixRow,
+        pivot_col: usize,
+        pivot_place: PlaceId,
+        pivot_ty: TypeId,
+        tok: TokenIndex,
+    ) anyerror!void {
+        const m_alloc = ctx.m_alloc;
+        const unwrapped_seq = self.pool.unwrapUnderlyingType(pivot_ty);
+        const seq_node = if (!unwrapped_seq.isError() and unwrapped_seq != .str_ty)
+            self.pool.getNode(unwrapped_seq)
+        else
+            type_system.TypeNode{ .tag = .primitive, .lhs = 0, .rhs = 0 };
+        const elem_ty: TypeId = if (unwrapped_seq.isError())
+            .err_ty
+        else if (unwrapped_seq == .str_ty)
+            .u8_ty
+        else
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(seq_node.lhs));
+
+        const is_fixed_arr = (seq_node.tag == .array_ty or seq_node.tag == .soa_array_ty) and
+            (seq_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0;
+        const fixed_arr_len: usize = if (is_fixed_arr) seq_node.rhs else 0;
+
+        var max_rest_prefix: u32 = 0;
+        var max_rest_suffix: u32 = 0;
+        var has_any_rest = false;
+        var exact_lens: std.ArrayListUnmanaged(usize) = .empty;
+
+        for (rows) |row| {
+            const pat_idx = row.pats[pivot_col];
+            if (pat_idx == NONE_U32 or pat_idx >= self.hir_store.patterns.items.len) continue;
+            const pat = self.hir_store.patterns.items[pat_idx];
+            if (pat.kind != .slice_pat) continue;
+            const sp = pat.kind.slice_pat;
+            const min_len: usize = @as(usize, sp.prefix_len) + @as(usize, sp.suffix_len);
+            if (sp.has_rest) {
+                has_any_rest = true;
+                if (sp.prefix_len > max_rest_prefix) max_rest_prefix = sp.prefix_len;
+                if (sp.suffix_len > max_rest_suffix) max_rest_suffix = sp.suffix_len;
+            } else if (min_len <= 256) {
+                var is_seen = false;
+                for (exact_lens.items) |existing_len| {
+                    if (existing_len == min_len) {
+                        is_seen = true;
+                        break;
+                    }
+                }
+                if (!is_seen) try exact_lens.append(m_alloc, min_len);
+            }
+        }
+
+        // Fast path for fixed-size `[T; M]` / `@soa [T; M]`; zero `switch_int` or dead length arms:
+        if (is_fixed_arr) {
+            if (fixed_arr_len <= 256) {
+                return self.specializeConcreteLengthSliceBranch(
+                    ctx,
+                    col_places,
+                    col_types,
+                    rows,
+                    pivot_col,
+                    pivot_place,
+                    pivot_ty,
+                    elem_ty,
+                    fixed_arr_len,
+                    tok,
+                );
+            }
+            const len_val = try self.emitPlaceSequenceLength(pivot_place, unwrapped_seq, tok);
+            return self.specializeOpenLengthSliceBranch(
+                ctx,
+                col_places,
+                col_types,
+                rows,
+                pivot_col,
+                pivot_place,
+                pivot_ty,
+                elem_ty,
+                len_val,
+                max_rest_prefix,
+                max_rest_suffix,
+                &.{},
+                fixed_arr_len,
+                tok,
+            );
+        }
+
+        // Dynamic slice/string; build sparse sorted `case_lens` (`0 .. rest_floor` when `has_any_rest`, plus `exact_lens`):
+        var case_lens: std.ArrayListUnmanaged(usize) = .empty;
+        if (has_any_rest) {
+            const rest_floor: usize = @min(@as(usize, max_rest_prefix) + @as(usize, max_rest_suffix), 256);
+            for (0..rest_floor) |len_k| {
+                try case_lens.append(m_alloc, len_k);
+            }
+        }
+        for (exact_lens.items) |ex_len| {
+            var is_present = false;
+            for (case_lens.items) |cur_len| {
+                if (cur_len == ex_len) {
+                    is_present = true;
+                    break;
+                }
+            }
+            if (!is_present) try case_lens.append(m_alloc, ex_len);
+        }
+        std.mem.sort(usize, case_lens.items, {}, std.sort.asc(usize));
+
+        const len_val = try self.emitPlaceSequenceLength(pivot_place, unwrapped_seq, tok);
+        if (case_lens.items.len == 0) {
+            return self.specializeOpenLengthSliceBranch(
+                ctx,
+                col_places,
+                col_types,
+                rows,
+                pivot_col,
+                pivot_place,
+                pivot_ty,
+                elem_ty,
+                len_val,
+                max_rest_prefix,
+                max_rest_suffix,
+                &.{},
+                null,
+                tok,
+            );
+        }
+
+        const case_bbs = try m_alloc.alloc(MirBlockId, case_lens.items.len);
+        for (0..case_lens.items.len) |case_i| {
+            case_bbs[case_i] = try self.ssa.createBlock(false, false);
+        }
+        const default_bb = try self.ssa.createBlock(false, false);
+
+        const first_edge_idx: u32 = @intCast(self.body.extra_edges.items.len);
+        for (case_lens.items, 0..) |concrete_len, case_i| {
+            const sw_val_idx: u16 = @intCast(self.body.switch_values.items.len);
+            try self.body.switch_values.append(self.body.allocator, @as(i128, concrete_len));
+            _ = try self.ssa.addOutgoingEdge(self.cur_bb, case_bbs[case_i], &.{}, sw_val_idx);
+        }
+        _ = try self.ssa.addOutgoingEdge(self.cur_bb, default_bb, &.{}, std.math.maxInt(u16));
+        self.ssa.setTerminator(self.cur_bb, .{
+            .kind = .switch_int,
+            .edge_len = @intCast(case_lens.items.len + 1),
+            .cond_or_val = len_val.asInt(),
+            .edge_start = first_edge_idx,
+        });
+
+        // [1] Sparse concrete length arms `len == case_lens[case_i]`:
+        for (case_lens.items, 0..) |concrete_len, case_i| {
+            try self.ssa.sealBlock(case_bbs[case_i]);
+            self.cur_bb = case_bbs[case_i];
+            try self.specializeConcreteLengthSliceBranch(
+                ctx,
+                col_places,
+                col_types,
+                rows,
+                pivot_col,
+                pivot_place,
+                pivot_ty,
+                elem_ty,
+                concrete_len,
+                tok,
+            );
+        }
+
+        // [2] Open length arm (`len` not in `case_lens`):
+        try self.ssa.sealBlock(default_bb);
+        self.cur_bb = default_bb;
+        try self.specializeOpenLengthSliceBranch(
+            ctx,
+            col_places,
+            col_types,
+            rows,
+            pivot_col,
+            pivot_place,
+            pivot_ty,
+            elem_ty,
+            len_val,
+            max_rest_prefix,
+            max_rest_suffix,
+            case_lens.items,
+            null,
+            tok,
+        );
+    }
+
+    /// Specializes a binding-free `[pat; N]` (`N >= 2`) repeat pattern via a 4-block `while (idx < count)` loop (`ADR-34B`).
+    fn specializeRepeatColumn(
+        self: *MirLowerer,
+        ctx: *const MatchCompileCtx,
+        col_places: []const PlaceId,
+        col_types: []const TypeId,
+        rows: []const MatrixRow,
+        pivot_col: usize,
+        pivot_place: PlaceId,
+        pivot_ty: TypeId,
+        tok: TokenIndex,
+    ) anyerror!void {
+        const m_alloc = ctx.m_alloc;
+        const rep = self.hir_store.patterns.items[rows[0].pats[pivot_col]].kind.repeat_pat;
+        const unwrapped_seq = self.pool.unwrapUnderlyingType(pivot_ty);
+        const seq_node = if (!unwrapped_seq.isError() and unwrapped_seq != .str_ty)
+            self.pool.getNode(unwrapped_seq)
+        else
+            type_system.TypeNode{ .tag = .primitive, .lhs = 0, .rhs = 0 };
+        const elem_ty: TypeId = if (unwrapped_seq.isError())
+            .err_ty
+        else if (unwrapped_seq == .str_ty)
+            .u8_ty
+        else
+            self.pool.unwrapUnderlyingType(TypeId.fromInt(seq_node.lhs));
+
+        const is_fixed_arr = (seq_node.tag == .array_ty or seq_node.tag == .soa_array_ty) and
+            (seq_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0;
+
+        var miss_rows: std.ArrayListUnmanaged(MatrixRow) = .empty;
+        for (rows[1..]) |row| {
+            const pat_idx = row.pats[pivot_col];
+            if (pat_idx != NONE_U32 and pat_idx < self.hir_store.patterns.items.len) {
+                const cand = self.hir_store.patterns.items[pat_idx];
+                if (cand.kind == .repeat_pat and
+                    cand.kind.repeat_pat.count == rep.count and
+                    cand.kind.repeat_pat.sub_pat == rep.sub_pat)
+                {
+                    continue;
+                }
+            }
+            try miss_rows.append(m_alloc, row);
+        }
+
+        if (is_fixed_arr and seq_node.rhs != rep.count) {
+            return self.compileDecisionMatrix(ctx, col_places, col_types, miss_rows.items, tok);
+        }
+
+        const hit_bb = try self.ssa.createBlock(false, false);
+        const fail_join_bb = try self.ssa.createBlock(false, false);
+        const is_sub_irrefutable = self.isIrrefutableCondPat(rep.sub_pat, 0);
+
+        if (!is_fixed_arr) {
+            const len_val = try self.emitPlaceSequenceLength(pivot_place, unwrapped_seq, tok);
+            const count_c = try self.body.appendConst(.{ .int_val = @as(i128, rep.count) });
+            const count_val = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .const_scalar,
+                .flags = .{ .is_synthetic = true },
+                .type_id = .usize_ty,
+                .operands = .{ .lhs = count_c, .rhs = 0 },
+            }, tok);
+            const len_eq = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .bin_op,
+                .flags = .{ .is_synthetic = true },
+                .aux_u16 = @backingInt(BinOpKind.eq),
+                .type_id = .bool_ty,
+                .operands = .{ .lhs = len_val.asInt(), .rhs = count_val.asInt() },
+            }, tok);
+            if (is_sub_irrefutable) {
+                try self.emitCondBr(len_eq, hit_bb, fail_join_bb);
+                try self.ssa.sealBlock(hit_bb);
+                try self.ssa.sealBlock(fail_join_bb);
+            } else {
+                const pre_loop_bb = try self.ssa.createBlock(false, false);
+                try self.emitCondBr(len_eq, pre_loop_bb, fail_join_bb);
+                try self.ssa.sealBlock(pre_loop_bb);
+                self.cur_bb = pre_loop_bb;
+            }
+        } else if (is_sub_irrefutable) {
+            try self.emitBr(hit_bb, &.{});
+            try self.ssa.sealBlock(hit_bb);
+            try self.ssa.sealBlock(fail_join_bb);
+        }
+
+        if (!is_sub_irrefutable) {
+            const idx_var = try self.allocTempLocal(.usize_ty, tok, false, false);
+            const zero_c = try self.body.appendConst(.{ .int_val = 0 });
+            const zero_val = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .const_scalar,
+                .flags = .{ .is_synthetic = true },
+                .type_id = .usize_ty,
+                .operands = .{ .lhs = zero_c, .rhs = 0 },
+            }, tok);
+            try self.ssa.writeVariable(idx_var.asInt(), self.cur_bb, zero_val);
+
+            const loop_hdr_bb = try self.ssa.createBlock(false, false);
+            const loop_body_bb = try self.ssa.createBlock(false, false);
+            const loop_step_bb = try self.ssa.createBlock(false, false);
+            try self.emitBr(loop_hdr_bb, &.{});
+
+            // [1] `loop_hdr_bb`; `while (cur_idx < rep.count)`:
+            self.cur_bb = loop_hdr_bb;
+            const cur_idx_val = try self.ssa.readVariable(idx_var.asInt(), loop_hdr_bb);
+            const limit_c = try self.body.appendConst(.{ .int_val = @as(i128, rep.count) });
+            const limit_val = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .const_scalar,
+                .flags = .{ .is_synthetic = true },
+                .type_id = .usize_ty,
+                .operands = .{ .lhs = limit_c, .rhs = 0 },
+            }, tok);
+            const is_in_range = try self.ssa.emitInst(self.cur_bb, .{
+                .op = .bin_op,
+                .flags = .{ .is_synthetic = true },
+                .aux_u16 = @backingInt(BinOpKind.ult),
+                .type_id = .bool_ty,
+                .operands = .{ .lhs = cur_idx_val.asInt(), .rhs = limit_val.asInt() },
+            }, tok);
+            try self.emitCondBr(is_in_range, loop_body_bb, hit_bb);
+            try self.ssa.sealBlock(loop_body_bb);
+            try self.ssa.sealBlock(hit_bb);
+
+            // [2] `loop_body_bb`; test `pivot_place[cur_idx]` against binding-free `rep.sub_pat`:
+            self.cur_bb = loop_body_bb;
+            const body_idx_val = try self.ssa.readVariable(idx_var.asInt(), loop_body_bb);
+            const idx_proj = [1]MirProjection{.{ .kind = .index, .payload = body_idx_val.asInt() }};
+            const elem_place = if (self.isValidPlaceExtension(pivot_place, &idx_proj))
+                try self.extendPlace(pivot_place, &idx_proj)
+            else
+                try self.allocErrorFallbackPlace(elem_ty, tok);
+
+            const sub_arms = [2]HirMatchArm{
+                .{ .pat_idx = rep.sub_pat, .guard_hir = .none, .body_hir = .none, .origin_token = tok },
+                .{ .pat_idx = NONE_U32, .guard_hir = .none, .body_hir = .none, .origin_token = tok },
+            };
+            const sub_arm_blocks = [2]MirBlockId{ loop_step_bb, fail_join_bb };
+            var sub_arm_reached = [2]bool{ false, false };
+            var sub_arm_refs = [2]std.ArrayListUnmanaged(ArmRefSpec){ .empty, .empty };
+            defer {
+                sub_arm_refs[0].deinit(self.allocator);
+                sub_arm_refs[1].deinit(self.allocator);
+            }
+            const sub_ctx = MatchCompileCtx{
+                .m_alloc = m_alloc,
+                .arms = &sub_arms,
+                .arm_blocks = &sub_arm_blocks,
+                .arm_reached = &sub_arm_reached,
+                .arm_ref_specs = &sub_arm_refs,
+                .scrut_place = .none,
+                .scrut_ty = elem_ty,
+                .arm_storage_locals = null,
+            };
+            var sub_rows: std.ArrayListUnmanaged(MatrixRow) = .empty;
+            try self.appendExpandedOrRows(m_alloc, rep.sub_pat, 0, &sub_rows);
+            const fallback_pats = try m_alloc.alloc(u32, 1);
+            fallback_pats[0] = NONE_U32;
+            try sub_rows.append(m_alloc, .{
+                .pats = fallback_pats,
+                .bindings = &.{},
+                .arm_idx = 1,
+                .root_pat_idx = NONE_U32,
+            });
+            try self.compileDecisionMatrix(
+                &sub_ctx,
+                &[1]PlaceId{elem_place},
+                &[1]TypeId{elem_ty},
+                sub_rows.items,
+                tok,
+            );
+
+            // [3] `loop_step_bb`; `idx += 1; br loop_hdr_bb`, then seal `loop_hdr_bb` and `fail_join_bb`:
+            try self.ssa.sealBlock(loop_step_bb);
+            if (self.ssa.blocks_scratch.items[loop_step_bb.asInt()].preds.items.len > 0) {
+                self.cur_bb = loop_step_bb;
+                const step_idx_val = try self.ssa.readVariable(idx_var.asInt(), loop_step_bb);
+                const one_c = try self.body.appendConst(.{ .int_val = 1 });
+                const one_val = try self.ssa.emitInst(self.cur_bb, .{
+                    .op = .const_scalar,
+                    .flags = .{ .is_synthetic = true },
+                    .type_id = .usize_ty,
+                    .operands = .{ .lhs = one_c, .rhs = 0 },
+                }, tok);
+                const next_idx_val = try self.ssa.emitInst(self.cur_bb, .{
+                    .op = .bin_op,
+                    .flags = .{ .is_synthetic = true },
+                    .aux_u16 = @backingInt(BinOpKind.add_wrap),
+                    .type_id = .usize_ty,
+                    .operands = .{ .lhs = step_idx_val.asInt(), .rhs = one_val.asInt() },
+                }, tok);
+                try self.ssa.writeVariable(idx_var.asInt(), loop_step_bb, next_idx_val);
+                try self.emitBr(loop_hdr_bb, &.{});
+            } else {
+                self.ssa.setTerminator(loop_step_bb, .{ .kind = .unreachable_term });
+            }
+            try self.ssa.sealBlock(loop_hdr_bb);
+            try self.ssa.sealBlock(fail_join_bb);
+        }
+
+        // [4] `hit_bb`; `pivot_place` matched `[rep.sub_pat; rep.count]`:
+        self.cur_bb = hit_bb;
+        var hit_rows: std.ArrayListUnmanaged(MatrixRow) = .empty;
+        for (rows, 0..) |row, row_i| {
+            const pat_idx = row.pats[pivot_col];
+            const is_identical_repeat = row_i == 0 or (pat_idx != NONE_U32 and
+                pat_idx < self.hir_store.patterns.items.len and blk_same_rep: {
+                const cand = self.hir_store.patterns.items[pat_idx];
+                break :blk_same_rep (cand.kind == .repeat_pat and
+                    cand.kind.repeat_pat.count == rep.count and
+                    cand.kind.repeat_pat.sub_pat == rep.sub_pat);
+            });
+            if (is_identical_repeat) {
+                const cleared_pats = try m_alloc.dupe(u32, row.pats);
+                cleared_pats[pivot_col] = NONE_U32;
+                try hit_rows.append(m_alloc, .{
+                    .pats = cleared_pats,
+                    .bindings = row.bindings,
+                    .arm_idx = row.arm_idx,
+                    .root_pat_idx = row.root_pat_idx,
+                });
+            } else {
+                try hit_rows.append(m_alloc, row);
+            }
+        }
+        {
+            try self.active_match_specs.append(self.allocator, .{
+                .place_id = pivot_place,
+                .kind = .slice_len,
+                .val = @as(i128, rep.count),
+            });
+            defer _ = self.active_match_specs.pop();
+            try self.compileDecisionMatrix(ctx, col_places, col_types, hit_rows.items, tok);
+        }
+
+        // [5] `fail_join_bb`; continue decision matrix across remaining arms:
+        if (self.ssa.blocks_scratch.items[fail_join_bb.asInt()].preds.items.len == 0) {
+            self.ssa.setTerminator(fail_join_bb, .{ .kind = .unreachable_term });
+            return;
+        }
+        self.cur_bb = fail_join_bb;
+        try self.compileDecisionMatrix(ctx, col_places, col_types, miss_rows.items, tok);
     }
 
     // ------------- Top-Level Function Lowering Driver -------------
@@ -17487,13 +18255,13 @@ test "test_mir_verifier_rejects_v1_through_v6_violations" {
 test "test_mir_derive_bodies_attribute_schema_and_inclusive_u8_range_end_to_end" {
     const alloc = std.testing.allocator;
     const source =
-        \\@attribute_schema(targets: [.StructField])
+        \\@attribute_schema(targets=[.StructField])
         \\pub struct Column {
         \\    pub width: i32 = 8,
         \\}
         \\@derive(Equatable, Hash, Clone, Debug)
         \\pub struct Point {
-        \\    @Column(width: 32)
+        \\    @Column(width=32)
         \\    pub x: i32,
         \\    pub y: i32,
         \\}
@@ -17862,9 +18630,9 @@ test "test_phase6_mir_intrinsics_vacated_windows_and_subscript_defer" {
     try std.testing.expect(MirIntrinsicKind.ghost_storage_free.isGhostIntrinsic());
     try std.testing.expect(!MirIntrinsicKind.drop_in_place.isGhostIntrinsic());
 
-    // [1] Lower `.narrow`, `.try_narrow`, `@repr(C, zero_pad: true)`, wire intrinsics, `@drop_trace`, `bounds_check`, and `Fix-06B` `subscript`:
+    // [1] Lower `.narrow`, `.try_narrow`, `@repr(C, zero_pad=true)`, wire intrinsics, `@drop_trace`, `bounds_check`, and `Fix-06B` `subscript`:
     const phase6_src =
-        \\@repr(C, zero_pad: true)
+        \\@repr(C, zero_pad=true)
         \\pub struct WireHdr {
         \\    pub tag: u8,
         \\    pub code: u32,

@@ -104,9 +104,9 @@ test "test_step1_eq_ord_retired_e0403_std_cap_boundary_e0327_and_raw_ptr_arith_e
     // [2] Invalid `@std_cap_boundary` key or capability identifier emits `E0327`:
     {
         const bad_cap_src =
-            "@std_cap_boundary(unknown_key: [unsafe_op])\n" ++
+            "@std_cap_boundary(unknown_key=[unsafe_op])\n" ++
             "pub fn bad_boundary_a() {}\n" ++
-            "@std_cap_boundary(clears: [not_a_real_capability])\n" ++
+            "@std_cap_boundary(clears=[not_a_real_capability])\n" ++
             "pub fn bad_boundary_b() {}\n";
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -147,7 +147,7 @@ test "test_step1_niche_layouts_ownptr_string_slotkey_and_swifterror_64_vs_wasm32
         "    @non_null\n" ++
         "    ptr: *mut T,\n" ++
         "}\n" ++
-        "@repr(C, align: 8)\n" ++
+        "@repr(C, align=8)\n" ++
         "pub struct String {\n" ++
         "    raw_bytes: [u8; 24],\n" ++
         "}\n" ++

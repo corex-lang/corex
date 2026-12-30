@@ -705,7 +705,7 @@ test "test_phase114a_all_20_upgrade_rules_ur29_ur30_ur31_ur32_ur26_end_to_end_an
 
     const upgraded = pass1.upgraded_source;
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "/# fn doc_example(num: i32): i32 => num;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, upgraded, "/| => Doubled signed integer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, upgraded, "/| = Doubled signed integer.") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "mod retired_child") == null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/io & .Reader;") != null);
     try std.testing.expect(std.mem.indexOf(u8, upgraded, "use cx/fs.File;") != null);

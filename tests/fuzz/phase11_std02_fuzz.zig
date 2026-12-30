@@ -449,7 +449,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    }\n" ++
         "    let word: u64 = next_rng(&mut st.rng);\n" ++
         "    if (word & 3_u64) == 0_u64 {\n" ++
-        "        return .Err(IoError.from_kind(.Interrupted, op: .Read));\n" ++
+        "        return .Err(IoError.from_kind(.Interrupted, op=.Read));\n" ++
         "    }\n" ++
         "    let max_step: usize = 1_usize + (((word >> 4_u64) as% usize) % 5_usize);\n" ++
         "    let avail: usize = st.data_len - st.pos;\n" ++
@@ -478,7 +478,7 @@ test "test_std02_fuzz_io_bufreader_short_reads_eintr_and_bufwriter_vectored" {
         "    let st: &mut ChaosWriteState = unsafe { &mut st_ptr.* };\n" ++
         "    let word: u64 = next_rng(&mut st.rng);\n" ++
         "    if (word & 3_u64) == 0_u64 {\n" ++
-        "        return .Err(IoError.from_kind(.Interrupted, op: .Write));\n" ++
+        "        return .Err(IoError.from_kind(.Interrupted, op=.Write));\n" ++
         "    }\n" ++
         "    let max_step: usize = 1_usize + (((word >> 4_u64) as% usize) % 6_usize);\n" ++
         "    let step: usize = if data.len() < max_step => data.len() else max_step;\n" ++
@@ -676,7 +676,7 @@ test "test_std02_fuzz_env_win32_cmdline_msvcrt_quoting_roundtrip" {
         "}\n\n" ++
         "pub fn run_fuzz(): i32 {\n" ++
         "    var rng = 0x1102_57D0_2FA7_0004_u64;\n" ++
-        "    var arena = Arena.new(slab_bytes: 16_384_usize);\n" ++
+        "    var arena = Arena.new(slab_bytes=16_384_usize);\n" ++
         "    var cmd_u16 = Vec[u16].with_capacity(256_usize);\n" ++
         "    var expected_pbs = Vec[PathBuf].with_capacity(8_usize);\n" ++
         "    var single_arg = [0_u16; 20];\n" ++

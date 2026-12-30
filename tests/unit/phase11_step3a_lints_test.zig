@@ -229,7 +229,7 @@ test "test_dr25_w0201_decl_emission_and_ref_rename_w0202_cst_idioms_and_w0203_si
         "    return userId + 1;\n" ++
         "}\n" ++
         "pub fn caller(): i32 {\n" ++
-        "    return computeSum(userId: 42);\n" ++
+        "    return computeSum(userId=42);\n" ++
         "}\n";
     _ = try db.setInput(fid_case, case_src, .low);
     const case_sink = try db.projectFileDiagnostics(fid_case);
@@ -240,7 +240,7 @@ test "test_dr25_w0201_decl_emission_and_ref_rename_w0202_cst_idioms_and_w0203_si
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "pub fn compute_sum(user_id: i32): i32") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "f\"id={user_id}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, patched_case, "return user_id + 1;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, patched_case, "return compute_sum(user_id: 42);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, patched_case, "return compute_sum(user_id=42);") != null);
 
     // [2] `W0202` (`: unit`, empty `;`, `Point { x: x }`) and `W0203` (`|v| v + 1` allowed vs `let q = 1` flagged):
     const fid_cst = FileId.fromInt(809);

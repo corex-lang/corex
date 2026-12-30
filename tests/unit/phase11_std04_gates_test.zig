@@ -556,10 +556,10 @@ test "test_std04_gate1_comptime_layouts_and_five_target_sast_strict" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Minimal CLI command exercised across all 5 OS/Wasm targets.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "std04-gate1", version: "0.1.0", about: "Gate 1 probe")
+        \\@cli_command(name="std04-gate1", version="0.1.0", about="Gate 1 probe")
         \\struct Gate1Cli {
         \\    /| Quiet output flag (`-q`, `--quiet`).
-        \\    @flag(short: 'q', long: "quiet", help: "Quiet mode")
+        \\    @flag(short='q', long="quiet", help="Quiet mode")
         \\    quiet: bool = false,
         \\}
         \\
@@ -689,40 +689,40 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Declarative build options struct exercising non-zero defaults, clusters, negatable switches, and positionals.
         \\@derive(Copy, Equatable, Clone, Debug)
-        \\@cli_command(name: "cx-gate2", version: "1.4.0", about: "Gate 2 zero-alloc CLI")
+        \\@cli_command(name="cx-gate2", version="1.4.0", about="Gate 2 zero-alloc CLI")
         \\struct Gate2BuildOpts {
         \\    /| Negatable ANSI color switch defaulting to `true`.
-        \\    @flag(short: 'c', long: "color", help: "Color output", negatable: true)
+        \\    @flag(short='c', long="color", help="Color output", negatable=true)
         \\    color: bool = true,
         \\    /| Worker count defaulting to `4`.
-        \\    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker threads")
+        \\    @arg(short='j', long="jobs", value_name="N", help="Worker threads")
         \\    jobs: u16 = 4,
         \\    /| Output path option.
-        \\    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output artifact")
+        \\    @arg(short='o', long="output", value_name="PATH", help="Output artifact")
         \\    output: str = "",
         \\    /| Quiet switch (`-q`, `--quiet`).
-        \\    @flag(short: 'q', long: "quiet", help: "Quiet mode")
+        \\    @flag(short='q', long="quiet", help="Quiet mode")
         \\    quiet: bool = false,
         \\    /| Countable verbosity switch (`-v`, `--verbose`).
-        \\    @flag(short: 'v', long: "verbose", help: "Verbosity level")
+        \\    @flag(short='v', long="verbose", help="Verbosity level")
         \\    verbose: u8 = 0,
         \\    /| Positional source input.
-        \\    @arg(value_name: "INPUT", help: "Input source", positional: true)
+        \\    @arg(value_name="INPUT", help="Input source", positional=true)
         \\    input: str = "",
         \\}
         \\
         \\/| Declarative subcommand router exercising struct-payload and fieldless variants with aliases.
         \\@derive(Copy, Equatable, Clone, Debug)
-        \\@cli_command(name: "cx-router", version: "1.4.0", about: "Gate 2 subcommand router")
+        \\@cli_command(name="cx-router", version="1.4.0", about="Gate 2 subcommand router")
         \\enum Gate2RouterCmd {
         \\    /| Compile workspace (`build`, `b`).
-        \\    @cli_subcommand(name: "build", alias: "b", about: "Build target")
+        \\    @cli_subcommand(name="build", alias="b", about="Build target")
         \\    Build(Gate2BuildOpts),
         \\    /| Typecheck workspace (`check`, `c`).
-        \\    @cli_subcommand(name: "check", alias: "c", about: "Check target")
+        \\    @cli_subcommand(name="check", alias="c", about="Check target")
         \\    Check,
         \\    /| Execute test suite (`test`, `t`).
-        \\    @cli_subcommand(name: "test", alias: "t", about: "Run tests")
+        \\    @cli_subcommand(name="test", alias="t", about="Run tests")
         \\    Test,
         \\}
         \\
@@ -865,7 +865,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    unsafe {
         \\        env.set_var("NO_COLOR", "1")
         \\    } catch {};
-        \\    let caps = TermCaps.detect(1, choice: .Auto);
+        \\    let caps = TermCaps.detect(1, choice=.Auto);
         \\    unsafe {
         \\        env.remove_var("NO_COLOR")
         \\    } catch {};
@@ -918,7 +918,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\    var diag_w: Writer = diag_sw.as_writer();
         \\    cx.mem.enable_alloc_telemetry();
         \\    cx.mem.reset_alloc_telemetry();
-        \\    let diag_res = cli.render_diagnostic(&mut diag_w, &report, caps: caps);
+        \\    let diag_res = cli.render_diagnostic(&mut diag_w, &report, caps=);
         \\    let diag_alloc = cx.mem.snapshot_alloc_telemetry();
         \\    cx.mem.disable_alloc_telemetry();
         \\    if diag_res is .Err(_) or diag_alloc.alloc_seq != 0_u64 {
@@ -949,8 +949,8 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\        &mut tbl_w,
         \\        &cols,
         \\        &rows,
-        \\        title: .Some("STD-04 Gate"),
-        \\        caps: caps,
+        \\        title=.Some("STD-04 Gate"),
+        \\        caps=,
         \\    );
         \\    let tbl_alloc = cx.mem.snapshot_alloc_telemetry();
         \\    cx.mem.disable_alloc_telemetry();
@@ -998,7 +998,7 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         \\        "corex.toml",
         \\        old_src,
         \\        new_src,
-        \\        caps: caps,
+        \\        caps=,
         \\    ) is .Err(_) {
         \\        own patch_arena.release();
         \\        own mem_arena.release();
@@ -1043,11 +1043,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_dup_short_flag",
         \\use cx/cli;
-        \\@cli_command(name: "bad-dup-short", version: "0.1.0")
+        \\@cli_command(name="bad-dup-short", version="0.1.0")
         \\struct BadDupShort {
-        \\    @flag(short: 'v', long: "alpha")
+        \\    @flag(short='v', long="alpha")
         \\    alpha: bool = false,
-        \\    @flag(short: 'v', long: "verbose")
+        \\    @flag(short='v', long="verbose")
         \\    verbose: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1064,11 +1064,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_dup_long_flag",
         \\use cx/cli;
-        \\@cli_command(name: "bad-dup-long", version: "0.1.0")
+        \\@cli_command(name="bad-dup-long", version="0.1.0")
         \\struct BadDupLong {
-        \\    @flag(short: 'a', long: "verbose")
+        \\    @flag(short='a', long="verbose")
         \\    first_v: bool = false,
-        \\    @flag(short: 'b', long: "verbose")
+        \\    @flag(short='b', long="verbose")
         \\    second_v: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1085,11 +1085,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_unsorted_long_flags",
         \\use cx/cli;
-        \\@cli_command(name: "bad-order", version: "0.1.0")
+        \\@cli_command(name="bad-order", version="0.1.0")
         \\struct BadFlagOrder {
-        \\    @flag(short: 'z', long: "zebra")
+        \\    @flag(short='z', long="zebra")
         \\    zebra: bool = false,
-        \\    @flag(short: 'a', long: "alpha")
+        \\    @flag(short='a', long="alpha")
         \\    alpha: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1106,11 +1106,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_unsorted_subcommands",
         \\use cx/cli;
-        \\@cli_command(name: "bad-sub-order", version: "0.1.0")
+        \\@cli_command(name="bad-sub-order", version="0.1.0")
         \\enum BadSubOrder {
-        \\    @cli_subcommand(name: "zeta", about: "Zeta")
+        \\    @cli_subcommand(name="zeta", about="Zeta")
         \\    Zeta,
-        \\    @cli_subcommand(name: "alpha", about: "Alpha")
+        \\    @cli_subcommand(name="alpha", about="Alpha")
         \\    Alpha,
         \\}
         \\pub fn main(): i32 {
@@ -1127,9 +1127,9 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_reserved_help_collision",
         \\use cx/cli;
-        \\@cli_command(name: "bad-help", version: "0.1.0")
+        \\@cli_command(name="bad-help", version="0.1.0")
         \\struct BadReservedHelp {
-        \\    @flag(short: 'h', long: "help")
+        \\    @flag(short='h', long="help")
         \\    help: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1146,11 +1146,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_positional_before_flag",
         \\use cx/cli;
-        \\@cli_command(name: "bad-pos", version: "0.1.0")
+        \\@cli_command(name="bad-pos", version="0.1.0")
         \\struct BadPosBeforeFlag {
-        \\    @arg(value_name: "INPUT", positional: true)
+        \\    @arg(value_name="INPUT", positional=true)
         \\    input: str = "",
-        \\    @flag(short: 'q', long: "quiet")
+        \\    @flag(short='q', long="quiet")
         \\    quiet: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1167,13 +1167,13 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_short_alias_flag_cluster_collision",
         \\use cx/cli;
-        \\@cli_command(name: "bad-alias-cluster", version: "0.1.0")
+        \\@cli_command(name="bad-alias-cluster", version="0.1.0")
         \\struct BadShortAliasFlagCluster {
-        \\    @flag(short: 'n', long: "dry-run")
+        \\    @flag(short='n', long="dry-run")
         \\    dry_run: bool = false,
-        \\    @flag(short: 'g', long: "global")
+        \\    @flag(short='g', long="global")
         \\    global: bool = false,
-        \\    @flag(short_alias: "ng", long: "no-git")
+        \\    @flag(short_alias="ng", long="no-git")
         \\    no_git: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1190,11 +1190,11 @@ test "test_std04_gate2_cli_zero_alloc_monochrome_snapshots_and_schema_compile_fa
         io,
         "gate2_neg_short_alias_arg_cluster_collision",
         \\use cx/cli;
-        \\@cli_command(name: "bad-alias-arg", version: "0.1.0")
+        \\@cli_command(name="bad-alias-arg", version="0.1.0")
         \\struct BadShortAliasArgCluster {
-        \\    @arg(short: 'j', long: "jobs")
+        \\    @arg(short='j', long="jobs")
         \\    jobs: u16 = 4,
-        \\    @flag(short_alias: "j8", long: "jobs-eight")
+        \\    @flag(short_alias="j8", long="jobs-eight")
         \\    jobs_eight: bool = false,
         \\}
         \\pub fn main(): i32 {
@@ -1281,25 +1281,25 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Strict struct exercising `rename`, `skip`, `skip_if_none`, `default_if_missing`, and `deny_unknown_fields`.
         \\@derive(Equatable, Debug, Serialize, Deserialize)
-        \\@serde(deny_unknown_fields: true)
+        \\@serde(deny_unknown_fields=true)
         \\struct Gate3Manifest {
         \\    /| Explicit wire rename `"pkg-name"`.
-        \\    @serde(rename: "pkg-name")
+        \\    @serde(rename="pkg-name")
         \\    name: String,
         \\    /| Optional description omitted when `.None`.
-        \\    @serde(skip_if_none: true, default_if_missing: true)
+        \\    @serde(skip_if_none=true, default_if_missing=true)
         \\    note: String? = .None,
         \\    /| Defaulted worker count when absent on wire (`0` via `@default_init` or explicit value).
-        \\    @serde(default_if_missing: true)
+        \\    @serde(default_if_missing=true)
         \\    workers: u32 = 0,
         \\    /| Transient field skipped on both serialize and deserialize.
-        \\    @serde(skip: true)
+        \\    @serde(skip=true)
         \\    transient_tag: u64 = 0,
         \\}
         \\
-        \\/| Internally tagged enum exercising `@serde(tag: "op", rename_all: .SnakeCase)`.
+        \\/| Internally tagged enum exercising `@serde(tag="op", rename_all=.SnakeCase)`.
         \\@derive(Equatable, Debug, Serialize, Deserialize)
-        \\@serde(tag: "op", rename_all: .SnakeCase)
+        \\@serde(tag="op", rename_all=.SnakeCase)
         \\enum Gate3RpcEvent {
         \\    /| Unit variant (`{"op":"ping_now"}`).
         \\    PingNow,
@@ -1546,16 +1546,16 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\    var cst_arena = Arena.new();
         \\
         \\    let v11_doc = "inline = {\n  alpha = \"\\e\\x41\",\n  when = 07:32,\n}\n";
-        \\    let v11_ok: bool = serde.toml.parse_cst(&mut cst_arena, v11_doc, spec: .V1_1) is .Ok(_);
-        \\    let v10_rej: bool = match serde.toml.parse_cst(&mut cst_arena, v11_doc, spec: .V1_0) {
+        \\    let v11_ok: bool = serde.toml.parse_cst(&mut cst_arena, v11_doc, spec=.V1_1) is .Ok(_);
+        \\    let v10_rej: bool = match serde.toml.parse_cst(&mut cst_arena, v11_doc, spec=.V1_0) {
         \\        .Err(err_v) => err_v.kind == serde.SerdeErrorKind.V1_0ForbiddenConstruct,
         \\        .Ok(_) => false,
         \\    };
-        \\    let v10_esc_rej: bool = match serde.toml.parse_cst(&mut cst_arena, "k = \"\\e\"\n", spec: .V1_0) {
+        \\    let v10_esc_rej: bool = match serde.toml.parse_cst(&mut cst_arena, "k = \"\\e\"\n", spec=.V1_0) {
         \\        .Err(err_v) => err_v.kind == serde.SerdeErrorKind.V1_0ForbiddenConstruct,
         \\        .Ok(_) => false,
         \\    };
-        \\    let v10_sec_rej: bool = match serde.toml.parse_cst(&mut cst_arena, "t = 07:32\n", spec: .V1_0) {
+        \\    let v10_sec_rej: bool = match serde.toml.parse_cst(&mut cst_arena, "t = 07:32\n", spec=.V1_0) {
         \\        .Err(err_v) => err_v.kind == serde.SerdeErrorKind.V1_0ForbiddenConstruct,
         \\        .Ok(_) => false,
         \\    };
@@ -1649,7 +1649,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\    let cap_rej: bool = match serde.bin.from_slice[Vec[u64]](
         \\        &mut arena,
         \\        &do_not_alloc_frame,
-        \\        max_bytes: 64_usize,
+        \\        max_bytes=64_usize,
         \\    ) {
         \\        .Err(err_v) => err_v.kind == serde.SerdeErrorKind.PayloadTooLarge,
         \\        .Ok(_) => false,
@@ -1657,7 +1657,7 @@ test "test_std04_gate3_serde_json_toml_bin_four_tier_parity_and_untrusted_bounds
         \\    let rem_rej: bool = match serde.bin.from_slice[Vec[u64]](
         \\        &mut arena,
         \\        &do_not_alloc_frame,
-        \\        max_bytes: 4_000_000_usize,
+        \\        max_bytes=4_000_000_usize,
         \\    ) {
         \\        .Err(err_v) => err_v.kind == serde.SerdeErrorKind.UnexpectedToken,
         \\        .Ok(_) => false,
@@ -1900,7 +1900,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\                step += 1_u64;
         \\            }
         \\        },
-        \\        config: cfg,
+        \\        config=cfg,
         \\    ) catch return .None;
         \\    return .Some(digest);
         \\}
@@ -1976,7 +1976,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\            let view_14: &[u8] = (&check_buf)[0..14];
         \\            assert_bytes_eq(view_14, b"durable-header");
         \\        },
-        \\        config: oom_cfg,
+        \\        config=oom_cfg,
         \\    );
         \\    let post_stats = cx.mem.snapshot_alloc_telemetry();
         \\    return oom_res is .Ok(_)
@@ -2190,7 +2190,7 @@ test "test_std04_gate4_sim_determinism_w0332_oom_sweep_vfs_crash_and_fuzz_torc8_
         \\    let saved_path = fuzz.save_crash_artifact(
         \\        "torc8_magic",
         \\        shrunk.as_slice(),
-        \\        corpus_root: "{s}",
+        \\        corpus_root="{s}",
         \\    ) catch return 3;
         \\    if not Path(saved_path.as_str()).exists() {{
         \\        return 4;
@@ -2345,7 +2345,7 @@ test "test_std04_gate5_bench_mad_spike_immunity_black_box_and_cli_e2e" {
         \\    assert_snapshot(
         \\        "gate5_card",
         \\        "╭─ ✓ STD-04\r\n╰─ ok\r\n",
-        \\        snap_dir: "{s}",
+        \\        snap_dir="{s}",
         \\    );
         \\}}
     ++ "\n",
@@ -2553,10 +2553,10 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Minimal declarative CLI flag struct.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "mini-cli", version: "0.1.0", about: "Minimal CLI")
+        \\@cli_command(name="mini-cli", version="0.1.0", about="Minimal CLI")
         \\struct MiniCliOpts {
         \\    /| Quiet switch (`-q`, `--quiet`).
-        \\    @flag(short: 'q', long: "quiet", help: "Quiet mode")
+        \\    @flag(short='q', long="quiet", help="Quiet mode")
         \\    quiet: bool = false,
         \\}
         \\
@@ -2682,9 +2682,9 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\use cx/cli;
         \\
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "mini-wasm", version: "0.1.0", about: "Freestanding CLI")
+        \\@cli_command(name="mini-wasm", version="0.1.0", about="Freestanding CLI")
         \\struct MiniWasmOpts {
-        \\    @flag(short: 'q', long: "quiet", help: "Quiet mode")
+        \\    @flag(short='q', long="quiet", help="Quiet mode")
         \\    quiet: bool = false,
         \\}
         \\
@@ -2745,11 +2745,11 @@ test "test_std04_gate6_cli_tree_shaking_cold_start_and_wasm_footprint" {
         \\use cx/cli;
         \\
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "arg-wasm", version: "0.1.0", about: "Freestanding CLI with @arg")
+        \\@cli_command(name="arg-wasm", version="0.1.0", about="Freestanding CLI with @arg")
         \\struct ArgWasmOpts {
-        \\    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker count")
+        \\    @arg(short='j', long="jobs", value_name="N", help="Worker count")
         \\    jobs: u16 = 4,
-        \\    @flag(short: 'q', long: "quiet", help: "Quiet mode")
+        \\    @flag(short='q', long="quiet", help="Quiet mode")
         \\    quiet: bool = false,
         \\}
         \\
@@ -2883,10 +2883,10 @@ test "test_std04_redteam_and_audit_regressions" {
         \\}
         \\
         \\/| Multi-call `comptime render_completions` + bracket/quote help description regression fixture.
-        \\@cli_command(name: "corex-reentrant", version: "0.1.0", about: "Reentrant completion fixture")
+        \\@cli_command(name="corex-reentrant", version="0.1.0", about="Reentrant completion fixture")
         \\struct ReentrantCompCli {
         \\    /| Flag with brackets and quotes inside `help` to exercise `ct_shell_escaped`.
-        \\    @flag(short: 'v', long: "verbose", help: "Verbose level [0..3] 'trace'", negatable: true)
+        \\    @flag(short='v', long="verbose", help="Verbose level [0..3] 'trace'", negatable=true)
         \\    verbose: bool = false,
         \\}
         \\
@@ -3009,16 +3009,16 @@ test "test_std04_redteam_and_audit_regressions" {
             \\use cx/mem.Arena;
             \\use cx/serde & .{json, toml};
             \\
-            \\@cli_command(name: "lint-clean", version: "0.1.0")
+            \\@cli_command(name="lint-clean", version="0.1.0")
             \\pub struct LintCleanCli {
-            \\    @flag(short: 'q', long: "quiet")
+            \\    @flag(short='q', long="quiet")
             \\    pub quiet: bool = false,
             \\}
             \\
             \\@derive(Serialize, Deserialize)
-            \\@serde(deny_unknown_fields: true)
+            \\@serde(deny_unknown_fields=true)
             \\pub struct LintCleanPayload {
-            \\    @serde(rename: "item-id")
+            \\    @serde(rename="item-id")
             \\    pub id: u32,
             \\}
             \\
@@ -3119,7 +3119,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\// -------------------------------------- INTERNALS --------------------------------------
         \\/| Submits `(op_kind, op_flags, fd_val)` directly to `context.reactor.vtable.submit_io`.
-        \\@std_cap_boundary(clears: [ffi, unsafe_op, indirect_opaque])
+        \\@std_cap_boundary(clears=[ffi, unsafe_op, indirect_opaque])
         \\fn submit_raw_sim_op(op_kind: u8, op_flags: u8, fd_val: i32, /): i64 {
         \\    let reactor_slot = context.reactor;
         \\    let vt_ptr: *u8 = unsafe {
@@ -3234,7 +3234,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| `32 B`-aligned scalar pair exercising over-aligned `[T; N]` and enum `@derive(Arbitrary)` staging.
-        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\@repr(C, align=32) @derive(Copy, Equatable, Arbitrary)
         \\struct AlignedPair32 {
         \\    /| Low 64-bit word.
         \\    lo: u64,
@@ -3243,7 +3243,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| `32 B`-aligned array-field struct exercising `@derive(Arbitrary)` struct + `[u64; 4]` composition.
-        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\@repr(C, align=32) @derive(Copy, Equatable, Arbitrary)
         \\struct AlignedBlock32 {
         \\    /| Four 64-bit lanes inside a `32 B`-aligned struct.
         \\    lanes: [u64; 4],
@@ -3257,7 +3257,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\}
         \\
         \\/| `32 B`-aligned payload enum exercising `derive_arbitrary` `.Enum` staging alignment.
-        \\@repr(C, align: 32) @derive(Copy, Equatable, Arbitrary)
+        \\@repr(C, align=32) @derive(Copy, Equatable, Arbitrary)
         \\enum AlignedPacket32 {
         \\    /| Empty idle state.
         \\    Idle,
@@ -3267,10 +3267,10 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\/| Minimal CLI schema testing `env.get_var_buf` `.BufferTooSmall` rejection vs `.NotPresent` default.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "t108-env", version: "0.1.0", about: "Env buffer guard probe")
+        \\@cli_command(name="t108-env", version="0.1.0", about="Env buffer guard probe")
         \\struct EnvBufGuardCli {
         \\    /| Port option backed by `COREX_T108_OVERSIZED_ENV`.
-        \\    @arg(long: "port", value_name: "PORT", help: "Port", env: "COREX_T108_OVERSIZED_ENV")
+        \\    @arg(long="port", value_name="PORT", help="Port", env="COREX_T108_OVERSIZED_ENV")
         \\    port: u16 = 8080,
         \\}
         \\
@@ -3303,7 +3303,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\
         \\    var tbl_sw = SliceWriter.new(&mut scratch);
         \\    var tbl_writer: Writer = tbl_sw.as_writer();
-        \\    if cli.render_box_table(&mut tbl_writer, &cols, &rows, caps: mono_caps) is .Err(_) {
+        \\    if cli.render_box_table(&mut tbl_writer, &cols, &rows, caps=mono_caps) is .Err(_) {
         \\        return false;
         \\    }
         \\    let written: &[u8] = tbl_sw.written();
@@ -3328,7 +3328,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    let color_rows: [&[str]; 1] = [&color_row];
         \\    var color_sw = SliceWriter.new(&mut scratch);
         \\    var color_writer: Writer = color_sw.as_writer();
-        \\    if cli.render_box_table(&mut color_writer, &cols, &color_rows, caps: color_caps) is .Err(_) {
+        \\    if cli.render_box_table(&mut color_writer, &cols, &color_rows, caps=color_caps) is .Err(_) {
         \\        return false;
         \\    }
         \\    let color_rendered: str = str.from_utf8(color_sw.written()) catch return false;
@@ -3537,7 +3537,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\    var scratch: [u8; 2_048] = [0_u8; 2_048];
         \\    var diag_sw = SliceWriter.new(&mut scratch);
         \\    var diag_writer: Writer = diag_sw.as_writer();
-        \\    if cli.render_diagnostic(&mut diag_writer, &report, caps: mono_caps) is .Err(_) {
+        \\    if cli.render_diagnostic(&mut diag_writer, &report, caps=mono_caps) is .Err(_) {
         \\        return false;
         \\    }
         \\    let rendered: str = str.from_utf8(diag_sw.written()) catch return false;
@@ -3623,7 +3623,7 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
         \\                unreachable
         \\            }
         \\        },
-        \\        config: sim_cfg,
+        \\        config=sim_cfg,
         \\    );
         \\    return sim_res is .Ok(_);
         \\}
@@ -3742,23 +3742,23 @@ test "test_std04_tier1_security_soundness_and_four_tier_regressions" {
     );
 
     // Under `Phase 11.4b` (`ADR-26C`), `@Type(pay_id)` + `@variant_init` supports arbitrary
-    // over-aligned (`@repr(C, align: 32)`) subcommand payloads safely across all 4 execution tiers:
+    // over-aligned (`@repr(C, align=32)`) subcommand payloads safely across all 4 execution tiers:
     try verifyFourTierDevAndRelease(
         allocator,
         io,
         "std04_t108_overaligned_cli_subcommand_adr26c",
         \\use cx/cli;
         \\
-        \\@repr(C, align: 32)
-        \\@cli_command(name: "run", version: "0.1.0")
+        \\@repr(C, align=32)
+        \\@cli_command(name="run", version="0.1.0")
         \\struct Align32SubOpts {
-        \\    @flag(long: "fast")
+        \\    @flag(long="fast")
         \\    fast: bool = false,
         \\}
         \\
-        \\@cli_command(name: "align32-cli", version: "0.1.0")
+        \\@cli_command(name="align32-cli", version="0.1.0")
         \\enum Align32SubCmd {
-        \\    @cli_subcommand(name: "run")
+        \\    @cli_subcommand(name="run")
         \\    Run(Align32SubOpts),
         \\}
         \\

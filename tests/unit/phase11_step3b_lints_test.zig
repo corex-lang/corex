@@ -524,7 +524,7 @@ test "test_dr25_mir_single_pass_lints_w0334_move_w0335_loop_str_w0329_w0332_and_
             \\        }
             \\    }
             \\}
-            \\@allow(W0329, reason: "guarded vacated window test")
+            \\@allow(W0329, reason="guarded vacated window test")
             \\pub fn write_through_vacated_branch(
             \\    use_branch_a: bool,
             \\    lookup_idx: usize,

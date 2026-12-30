@@ -276,7 +276,7 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
     const io = std.testing.io;
 
     const schema_src =
-        \\@attribute_schema(targets: [.Struct, .Enum, .Field, .Variant])
+        \\@attribute_schema(targets=[.Struct, .Enum, .Field, .Variant])
         \\pub struct WireMeta {
         \\    pub rename: str = "",
         \\    pub tag_id: u32 = 0,
@@ -286,9 +286,9 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
     const model_src =
         \\use schema_mod.WireMeta;
         \\
-        \\@WireMeta(rename: "PacketV2", tag_id: 7)
+        \\@WireMeta(rename="PacketV2", tag_id=7)
         \\pub struct Packet {
-        \\    @WireMeta(rename: "pkt_id", tag_id: 11)
+        \\    @WireMeta(rename="pkt_id", tag_id=11)
         \\    pub id: u32 = 42,
         \\    secret_nonce: u64,
         \\    pub tags: &[i32] = &[],
@@ -298,11 +298,11 @@ test "test_phase11_std04_step1_reflection_mirrors_type_info_id_cross_module_attr
         \\    return Packet { secret_nonce: 99, .. };
         \\}
         \\
-        \\@WireMeta(rename: "CmdV2", tag_id: 9)
+        \\@WireMeta(rename="CmdV2", tag_id=9)
         \\pub enum Cmd {
-        \\    @WireMeta(rename: "ping_op", tag_id: 10)
+        \\    @WireMeta(rename="ping_op", tag_id=10)
         \\    Ping,
-        \\    @WireMeta(rename: "payload_op", tag_id: 20)
+        \\    @WireMeta(rename="payload_op", tag_id=20)
         \\    Payload(u32),
         \\}
     ;
@@ -418,23 +418,23 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
     // [1] Cross-module attribute invalidation + zero-arg `comptime fn[T]()` memo separation:
     {
         const schema_src =
-            \\@attribute_schema(targets: [.Struct])
+            \\@attribute_schema(targets=[.Struct])
             \\pub struct TagAttr {
             \\    pub code: i32 = 0,
             \\}
         ;
         const types_v1_src =
             \\use tag_mod.TagAttr;
-            \\@TagAttr(code: 15)
+            \\@TagAttr(code=15)
             \\pub struct Alpha { pub x: i32 }
-            \\@TagAttr(code: 40)
+            \\@TagAttr(code=40)
             \\pub struct Beta { pub x: i32, pub y: i32 }
         ;
         const types_v2_src =
             \\use tag_mod.TagAttr;
-            \\@TagAttr(code: 95)
+            \\@TagAttr(code=95)
             \\pub struct Alpha { pub x: i32 }
-            \\@TagAttr(code: 40)
+            \\@TagAttr(code=40)
             \\pub struct Beta { pub x: i32, pub y: i32 }
         ;
         const lib_src =
@@ -521,7 +521,7 @@ test "test_phase11_std04_step1_reflective_specialization_cache_invalidation_memo
         try std.testing.expect(rep1.is_all_matching);
         try std.testing.expectEqual(@as(i64, 260), rep1.outcomes[0].return_scalar_i64);
 
-        // Update ONLY `types_fid` (`Alpha` `@TagAttr(code: 95)`); `buildSpecializedDefMir` must invalidate on signature change:
+        // Update ONLY `types_fid` (`Alpha` `@TagAttr(code=95)`); `buildSpecializedDefMir` must invalidate on signature change:
         _ = try db.setInput(types_fid, types_v2_src, .low);
         // v2 (`Alpha` -> `95 + 1 = 96`, `Beta` -> `42`) -> `(96 * 10 + 42) + 96 + 42 = 1140`:
         var rep2 = try runOracleDiagnosed(
@@ -582,7 +582,7 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\pub use ./test;
     ;
     const cx_serde_src =
-        \\@attribute_schema(targets: [.Struct, .Enum, .Field, .Variant])
+        \\@attribute_schema(targets=[.Struct, .Enum, .Field, .Variant])
         \\pub struct SerdeAttr {
         \\    pub rename: str = "",
         \\    pub skip: bool = false,
@@ -630,20 +630,20 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         \\}
     ;
     const cx_cli_src =
-        \\@attribute_schema(targets: [.Struct, .Enum])
+        \\@attribute_schema(targets=[.Struct, .Enum])
         \\pub struct CliCommandAttr {
         \\    pub name: str = "",
         \\    pub about: str = "",
         \\}
-        \\@attribute_schema(targets: [.Variant])
+        \\@attribute_schema(targets=[.Variant])
         \\pub struct CliSubcommandAttr {
         \\    pub name: str = "",
         \\}
-        \\@attribute_schema(targets: [.Field])
+        \\@attribute_schema(targets=[.Field])
         \\pub struct ArgAttr {
         \\    pub positional: bool = false,
         \\}
-        \\@attribute_schema(targets: [.Field])
+        \\@attribute_schema(targets=[.Field])
         \\pub struct FlagAttr {
         \\    pub short: char = '\0',
         \\    pub negatable: bool = false,
@@ -680,15 +680,15 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\@secret
             \\pub struct ApiToken { pub raw_val: i32 = 77 }
             \\
-            \\@cli_command(name: "serve", about: "Run server")
+            \\@cli_command(name="serve", about="Run server")
             \\@derive(Serialize, Deserialize)
             \\pub struct ServeOpts {
-            \\    @arg(positional: true)
+            \\    @arg(positional=true)
             \\    pub port: i32 = 0,
-            \\    @flag(short: 'v', negatable: true)
-            \\    @serde(rename: "verbose_level")
+            \\    @flag(short='v', negatable=true)
+            \\    @serde(rename="verbose_level")
             \\    pub level: i32 = 0,
-            \\    @serde(skip: true)
+            \\    @serde(skip=true)
             \\    pub token: ApiToken = ApiToken { .. },
             \\}
             \\
@@ -698,10 +698,10 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
             \\    pub second: i32 = 0,
             \\}
             \\
-            \\@test(should_panic: "expected boom", timeout_ms: 1000, prop_runs: 32, sim_liveness: true, ignore: false)
+            \\@test(should_panic="expected boom", timeout_ms=1000, prop_runs=32, sim_liveness=true, ignore=false)
             \\test "configured_test_attrs" {}
             \\
-            \\@bench(warmup_ms: 25, measurement_ms: 100, sample_count: 20, min_iters: 5, outlier_z_threshold: 3.5, ignore: "ci")
+            \\@bench(warmup_ms=25, measurement_ms=100, sample_count=20, min_iters=5, outlier_z_threshold=3.5, ignore="ci")
             \\bench "configured_bench_attrs" (bencher: &mut Bencher) { _ = bencher; }
             \\
             \\fn run_serde_roundtrip(): i32!SerdeError {
@@ -815,14 +815,14 @@ test "test_phase11_std04_step1_derive_serde_arbitrary_secret_guard_attr_fallback
         },
         .{
             .src =
-            \\@test(timeout_ms: 100)
+            \\@test(timeout_ms=100)
             \\pub fn not_a_test() {}
             ,
             .expected = "E0401",
         },
         .{
             .src =
-            \\@bench(unknown_opt: 10)
+            \\@bench(unknown_opt=10)
             \\bench "bad_bench_key" (bencher: &mut Bencher) { _ = bencher; }
             ,
             .expected = "E0401",
@@ -1461,7 +1461,7 @@ test "test_phase11_std04_step1_redteam_h01_field_generic_subst_packed_borrow_bit
     const neg_cases = [_]struct { src: []const u8, code: []const u8 }{
         .{
             .src =
-            \\@repr(C, packed: 1)
+            \\@repr(C, packed=1)
             \\pub struct PackedWire {
             \\    pub tag_byte: u8,
             \\    pub u64_f: u64,
@@ -2029,7 +2029,7 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
     const io = std.testing.io;
 
     const schema_src =
-        \\@attribute_schema(targets: [.Field])
+        \\@attribute_schema(targets=[.Field])
         \\pub struct OptFlagAttr {
         \\    pub short: char? = .None,
         \\    pub env: str? = .None,
@@ -2040,9 +2040,9 @@ test "test_phase11_std04_option_attr_schema_hir_and_mir_vm_reflection" {
         \\use opt_schema.OptFlagAttr;
         \\
         \\pub struct OptSample {
-        \\    @OptFlagAttr(short: 'c', env: "CX_COLOR", long: "color")
+        \\    @OptFlagAttr(short='c', env="CX_COLOR", long="color")
         \\    pub color: bool = false,
-        \\    @OptFlagAttr(long: "plain")
+        \\    @OptFlagAttr(long="plain")
         \\    pub plain: bool = false,
         \\}
         \\
@@ -2338,15 +2338,15 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
         try std.testing.expectEqual(@as(i64, 21), rep_restored.outcomes[0].return_scalar_i64);
     }
 
-    // [2] `[F-02]` Intra-file `@serde(rename: .Some("old"))` -> `@serde(rename: .Some("new_name"))` edit invalidates HIR/MIR reflection:
+    // [2] `[F-02]` Intra-file `@serde(rename=.Some("old"))` -> `@serde(rename=.Some("new_name"))` edit invalidates HIR/MIR reflection:
     {
         const intra_v1_src =
-            \\@attribute_schema(targets: [.Field])
+            \\@attribute_schema(targets=[.Field])
             \\pub struct SerdeOptAttr {
             \\    pub rename: str? = .None,
             \\}
             \\pub struct PayloadRecord {
-            \\    @SerdeOptAttr(rename: "old")
+            \\    @SerdeOptAttr(rename="old")
             \\    pub value: i32,
             \\}
             \\fn generic_renamed_len[T](): i32 {
@@ -2373,12 +2373,12 @@ test "test_phase11_std04_step1_incremental_cfg_sim_fuzz_and_intra_file_attr_inva
             \\}
         ;
         const intra_v2_src =
-            \\@attribute_schema(targets: [.Field])
+            \\@attribute_schema(targets=[.Field])
             \\pub struct SerdeOptAttr {
             \\    pub rename: str? = .None,
             \\}
             \\pub struct PayloadRecord {
-            \\    @SerdeOptAttr(rename: "new_name")
+            \\    @SerdeOptAttr(rename="new_name")
             \\    pub value: i32,
             \\}
             \\fn generic_renamed_len[T](): i32 {

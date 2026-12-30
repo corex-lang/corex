@@ -1207,7 +1207,8 @@ pub const AstTag = enum(u8) {
     unreachable_expr,
     /// Lexical `with` block (`main_token = kw_with`, `lhs = extra[count, (flags, tok, ty, val) × count]`, `rhs = body_block`).
     with_expr,
-    /// Named call argument `label: expr` (`main_token = label_ident_tok`, `lhs = val_expr`, `rhs = .NONE`).
+    /// Named call argument `label=expr` or punned `label=` (`main_token = label_ident_tok`,
+    /// `lhs = val_expr`, `rhs = Token(sep_tok)`).
     named_arg,
     /// Wildcard `_` pattern.
     wildcard_pat,
@@ -1226,7 +1227,8 @@ pub const AstTag = enum(u8) {
     /// Subpattern binding `[var | & | &mut] ident := subpat` (`main_token = ident_tok`,
     /// `lhs = Token(modifier_tok_or_none)`, `rhs = Node(sub_pat)`).
     bind_sub_pat,
-    /// Slice or array pattern `[…]` (`main_token = lbracket_tok`, `lhs = extra_start`, `rhs = extra_count`).
+    /// Slice, array, or repeat pattern `[…]` (`main_token = lbracket_tok`; `lhs = extra_start, rhs = extra_count`
+    /// or repeat `lhs = Node(elem_pat), rhs = Node(len_node)`).
     slice_pat,
     /// Fault-tolerant top-level item hole membrane (`PLAN.md` Section 2.4 & `DR-12` Section 2.3).
     item_hole,
@@ -1234,7 +1236,8 @@ pub const AstTag = enum(u8) {
     stmt_hole,
     /// Fault-tolerant expression hole membrane (synthesizes `TypeId.err_ty`).
     expr_hole,
-    /// Fault-tolerant type expression hole membrane (synthesizes `TypeId.err_ty`).
+    /// Fault-tolerant type hole (`lhs = .NONE`), explicit `_` type hole (`lhs = Token(us_tok), rhs = .NONE`),
+    /// or `[T; _]` / `[val; _]` / `[pat; _]` inferred length hole (`lhs = Token(us_tok), rhs = Token(semi_tok)`).
     type_hole,
     /// Fault-tolerant pattern hole membrane.
     pattern_hole,
@@ -2065,6 +2068,48 @@ pub const AstArena = struct {
             .attr_start = words[3],
             .attr_len = words[4],
         };
+    }
+
+    /// Returns `true` when `node_id` is a call-site punned keyword argument (`key=`) whose synthesized
+    /// `ident_expr` value shares `main_token` with the `named_arg` key token.
+    pub fn isPunnedNamedArg(self: *const AstArena, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.countNodes()) return false;
+        const node = self.getNode(node_id);
+        if (node.tag != .named_arg or node.lhs.tag != .node) return false;
+        const val_id = NodeIndex.fromInt(node.lhs.payload);
+        if (val_id.isNone() or val_id.asInt() >= self.countNodes()) return false;
+        const val_node = self.getNode(val_id);
+        return val_node.tag == .ident_expr and val_node.main_token.asInt() == node.main_token.asInt();
+    }
+
+    /// Returns `true` when `node_id` is a fault-tolerant error `type_hole` (`lhs.tag == .none`).
+    pub fn isErrorTypeHole(self: *const AstArena, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.countNodes()) return false;
+        const node = self.getNode(node_id);
+        return node.tag == .type_hole and node.lhs.tag == .none;
+    }
+
+    /// Returns `true` when `node_id` is an explicit `_` type placeholder (`lhs = Token(us_tok), rhs = .NONE`).
+    pub fn isExplicitTypeHole(self: *const AstArena, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.countNodes()) return false;
+        const node = self.getNode(node_id);
+        return node.tag == .type_hole and node.lhs.tag == .token and node.rhs.tag == .none;
+    }
+
+    /// Returns `true` when `node_id` is an inferred `_` array length hole in `[T; _]`, `[val; _]`, or `[pat; _]`
+    /// (`lhs = Token(us_tok), rhs = Token(semi_tok)`).
+    pub fn isArrayInferLenHole(self: *const AstArena, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.countNodes()) return false;
+        const node = self.getNode(node_id);
+        return node.tag == .type_hole and node.lhs.tag == .token and node.rhs.tag == .token;
+    }
+
+    /// Returns `true` when `node_id` is a fixed-count repeat pattern `[pat; N]` or `[pat; _]`
+    /// (`tag == .slice_pat`, `lhs = Node(elem_pat)`, `rhs = Node(len_node)`).
+    pub fn isRepeatSlicePat(self: *const AstArena, node_id: NodeIndex) bool {
+        if (node_id.isNone() or node_id.asInt() >= self.countNodes()) return false;
+        const node = self.getNode(node_id);
+        return node.tag == .slice_pat and node.lhs.tag == .node and node.rhs.tag == .node;
     }
 
     /// Decodes single-target inherent, single-target trait, or multi-target `AstTag.impl_decl` payloads.

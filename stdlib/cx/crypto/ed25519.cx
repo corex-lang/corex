@@ -67,7 +67,7 @@ const FE_SQRT_M1: Fe25519 = [
 ];
 
 /| Canonical 32-byte compressed encoding of the Ed25519 base point `B` (`y = 4 / 5`).
-const BASE_POINT_BYTES: [u8; 32] = [
+const BASE_POINT_BYTES: [u8; _] = [
     0x58_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
     0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
     0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8, 0x66_u8,
@@ -75,7 +75,7 @@ const BASE_POINT_BYTES: [u8; 32] = [
 ];
 
 /| Prime subgroup order `L = 2^252 + 27742317777372353535851937790883648493` in little-endian `u64` limbs.
-const ORDER_L: [u64; 4] = [
+const ORDER_L: [u64; _] = [
     0x5812_631A_5CF5_D3ED_u64,
     0x14DE_F9DE_A2F7_9CD6_u64,
     0x0000_0000_0000_0000_u64,

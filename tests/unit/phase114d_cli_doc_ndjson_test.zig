@@ -1080,7 +1080,7 @@ test "test_phase114d_doc_e0021_init_agents_and_test_ndjson_fuzz_input" {
             \\    /| : out_count: Output item count.
             \\    /| : scale: Multiplier factor.
             \\    /| : mode: Crash-safety durability policy.
-            \\    /| => Pair of `(processed_items, scaled_bytes)`.
+            \\    /| = Pair of `(processed_items, scaled_bytes)`.
             \\    /| ! EmptyInput: `src_view` has zero bytes.
             \\    @no_alloc @no_panic
             \\    pub fn run_pipeline(

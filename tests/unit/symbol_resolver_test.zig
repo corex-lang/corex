@@ -591,9 +591,9 @@ test "test_symbol_resolver_dr24_repr_link_allow_masks_and_retired_e0239" {
         symbol_resolver.AllowLintMask.fromLintName("W0333").?.isCodeAllowed(.w0333_redundant_private_contract),
     );
 
-    // [1] Positive `@repr` (`C`, `packed`, `.CacheLine`, `zero_pad`, `transparent`) and `@link(name: …, section: …)`:
+    // [1] Positive `@repr` (`C`, `packed`, `.CacheLine`, `zero_pad`, `transparent`) and `@link(name=…, section=…)`:
     const valid_dr24_attrs_src =
-        \\@repr(C, packed: 4, align: .CacheLine, zero_pad: true)
+        \\@repr(C, packed=4, align=.CacheLine, zero_pad=true)
         \\pub struct SlabDescriptor {
         \\    pub dma_addr: u64,
         \\}
@@ -601,7 +601,7 @@ test "test_symbol_resolver_dr24_repr_link_allow_masks_and_retired_e0239" {
         \\pub struct RawHandle {
         \\    pub raw_bits: u32,
         \\}
-        \\@inline(always) @link(name: "cx_fast_dispatch", section: ".text.hot")
+        \\@inline(always) @link(name="cx_fast_dispatch", section=".text.hot")
         \\pub fn fast_dispatch(): i32 {
         \\    return 1;
         \\}

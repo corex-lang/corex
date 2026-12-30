@@ -5307,7 +5307,7 @@ fn executeCxTestOrBenchSuite(
                     if (kv.val) |v_txt| {
                         try runner_body_src.appendSlice(allocator, ",\n        ");
                         try runner_body_src.appendSlice(allocator, kv.key);
-                        try runner_body_src.appendSlice(allocator, ": ");
+                        try runner_body_src.append(allocator, '=');
                         try runner_body_src.appendSlice(allocator, v_txt);
                     }
                 }
@@ -5344,7 +5344,7 @@ fn executeCxTestOrBenchSuite(
             if (use_unit_hook) {
                 var shim_name_buf: [48]u8 = undefined;
                 const unit_callable: []const u8 = if (item.is_async) blk_shim: {
-                    const shim_name = std.fmt.bufPrint(&shim_name_buf, "__cx_async_shim_{d}", .{idx}) catch unreachable;
+                    const shim_name = std.fmt.bufPrint(&shim_name_buf, "_cx_async_shim_{d}", .{idx}) catch unreachable;
                     if (item.is_fallible_result) {
                         const shim_fn = std.fmt.bufPrint(
                             &line_buf,
@@ -5386,7 +5386,7 @@ fn executeCxTestOrBenchSuite(
                     if (kv.val) |v_txt| {
                         try runner_body_src.appendSlice(allocator, ",\n        ");
                         try runner_body_src.appendSlice(allocator, kv.key);
-                        try runner_body_src.appendSlice(allocator, ": ");
+                        try runner_body_src.append(allocator, '=');
                         try runner_body_src.appendSlice(allocator, v_txt);
                     }
                 }
@@ -5505,7 +5505,7 @@ fn executeCxTestOrBenchSuite(
                 const call_head = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{fn_alias_name}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, call_head);
                 if (item.attr_meta.prop_runs_expr) |runs_txt| {
-                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs=");
                     try runner_body_src.appendSlice(allocator, runs_txt);
                 }
                 try runner_body_src.appendSlice(allocator, ",\n    )");
@@ -5521,7 +5521,7 @@ fn executeCxTestOrBenchSuite(
                 const call_head = std.fmt.bufPrint(&line_buf, "\",\n        {s}", .{fn_alias_name}) catch unreachable;
                 try runner_body_src.appendSlice(allocator, call_head);
                 if (item.attr_meta.prop_runs_expr) |runs_txt| {
-                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs: ");
+                    try runner_body_src.appendSlice(allocator, ",\n        prop_runs=");
                     try runner_body_src.appendSlice(allocator, runs_txt);
                 }
                 try runner_body_src.appendSlice(allocator, ",\n    )");

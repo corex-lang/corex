@@ -49,7 +49,7 @@ pub enum Ansi16: u8 {
 }
 
 /| Exact 4-byte (`align 4`) 8-bit-per-channel sRGB + straight-alpha color (`FromBytes` and `IntoBytes`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Hash, Clone, Debug)
 pub struct Color {
     /| Red channel in `0..=255`.
     pub red: u8,
@@ -62,7 +62,7 @@ pub struct Color {
 }
 
 /| 16-byte cylindrical HSL + straight-alpha color (`hue` in `[0.0, 360.0)`, `sat`/`light`/`alpha` in `[0.0, 1.0]`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct Hsla {
     /| Hue angle in degrees (`[0.0, 360.0)`).
     pub hue: f32,
@@ -75,7 +75,7 @@ pub struct Hsla {
 }
 
 /| 16-byte Björn Ottosson Cartesian Oklab perceptual opponent color (`D65` standard whitepoint).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct Oklab {
     /| Perceived lightness (`0.0` pure black to `1.0` reference white).
     pub lightness: f32,
@@ -88,7 +88,7 @@ pub struct Oklab {
 }
 
 /| 16-byte polar Oklch perceptual color (`lightness`, `chroma`, `hue` degrees, `alpha`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct Oklch {
     /| Perceived lightness (`[0.0, 1.0]`).
     pub lightness: f32,
@@ -129,7 +129,7 @@ pub enum ContrastMethod: u8 {
 }
 
 /| Normalized 8-byte color stop pairing a [Color] with a `[0.0, 1.0]` gradient coordinate.
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct GradientStop {
     /| Stop color sampled at `position`.
     pub color: Color,
@@ -149,10 +149,10 @@ pub enum HexColorError: u8 {
 // --------------------------------------- CONSTS ----------------------------------------
 // ------------------ Lookup Tables & Palettes ------------------
 /| Precomputed IEC 61966-2-1 gamma-expansion table mapping 8-bit sRGB (`0..=255`) to linear `[0.0, 1.0]`.
-const SRGB_TO_LINEAR_LUT: [f32; 256] = comptime build_srgb_linear_lut();
+const SRGB_TO_LINEAR_LUT: [f32; _] = comptime build_srgb_linear_lut();
 
 /| Modern reference sRGB triples for the 16 named 4-bit ANSI colors (`48 B` `.rodata`).
-const ANSI16_RGB_PALETTE: [(u8, u8, u8); 16] = [
+const ANSI16_RGB_PALETTE: [(u8, u8, u8); _] = [
     (0_u8, 0_u8, 0_u8),
     (205_u8, 49_u8, 49_u8),
     (13_u8, 188_u8, 121_u8),
@@ -172,10 +172,10 @@ const ANSI16_RGB_PALETTE: [(u8, u8, u8); 16] = [
 ];
 
 /| Channel intensity steps of the `6x6x6` `xterm-256` color cube (`16..=231`, `6 B` `.rodata`).
-const XTERM_CUBE_STEPS: [u8; 6] = [0_u8, 95_u8, 135_u8, 175_u8, 215_u8, 255_u8];
+const XTERM_CUBE_STEPS: [u8; _] = [0_u8, 95_u8, 135_u8, 175_u8, 215_u8, 255_u8];
 
 /| Uppercase hexadecimal ASCII digit table used by [Color] `Display` formatting (`16 B` `.rodata`).
-const UPPER_HEX_DIGITS: [u8; 16] = [
+const UPPER_HEX_DIGITS: [u8; _] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
     b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
 ];
@@ -187,7 +187,7 @@ const ACHROMATIC_EPSILON: f32 = 1.0e-5_f32;
 // --------------- Gamma, Hue & Contrast Helpers ----------------
 /| Builds the 256-entry IEC 61966-2-1 sRGB-to-linear `f32` lookup table at compile time.
 comptime fn build_srgb_linear_lut(): [f32; 256] {
-    var table: [f32; 256] = [0.0_f32; 256];
+    var table: [f32; 256] = [0.0_f32; _];
     var idx = 0_usize;
     while idx < 256_usize {
         let norm: f64 = (idx as% f64) / 255.0;
@@ -395,7 +395,7 @@ impl Color {
 
     /| Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (`#` or `0x`/`0X` optional) from a compile-time literal,
     /| halting compilation with `E0510` on malformed lengths or non-hexadecimal digits.
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
     pub fn hex(comptime literal: str, /): Self {
         comptime {
             @compile_assert(
@@ -409,10 +409,10 @@ impl Color {
     /| Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` (`#` or `0x`/`0X` optional) at runtime.
     /|
     /| : raw: Untrusted hex color slice.
-    /| => Decoded 4-byte sRGB + alpha [Color].
+    /| = Decoded 4-byte sRGB + alpha [Color].
     /| ! InvalidLength: Payload length after optional prefix is not `3`, `4`, `6`, or `8` bytes.
     /| ! InvalidHexDigit: Encountered a byte outside `0..=9`, `a..=f`, `A..=F`.
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
     pub fn parse_hex(raw: str, /): Self!HexColorError {
         let bytes: &[u8] = raw.as_bytes();
         let start: usize = if bytes.len() >= 1_usize and bytes[0] == b'#' {
@@ -836,8 +836,7 @@ impl Color {
     pub fn ensure_contrast(
         self,
         background: Self,
-        /,
-        *,
+        /, *,
         min_apca_lc: f32 = 60.0_f32,
         min_wcag_ratio: f32 = 4.5_f32,
         method: ContrastMethod = .Apca,
@@ -860,7 +859,7 @@ impl Color {
             method,
         );
         if not black_ok and not white_ok {
-            return Self.readable_text_on(background, method: method).with_alpha(self.alpha);
+            return Self.readable_text_on(background, method=).with_alpha(self.alpha);
         }
 
         let orig_lch: Oklch = self.to_oklch();
@@ -900,7 +899,7 @@ impl Color {
     }
 
     /| Quantizes 24-bit sRGB to `xterm-256` (`16..=255`) via `0 B`-LUT integer Redmean cube-plus-gray comparison.
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
     pub fn to_ansi256(self): u8 {
         let ir: usize = cube_step_index(self.red);
         let ig: usize = cube_step_index(self.green);
@@ -1092,7 +1091,7 @@ impl Oklch {
 }
 
 /| Evaluates an `xterm-256` palette index (`0..=255`) into sRGB [Color] (`0..=15` ANSI-16, `16..=231` `6x6x6` cube, `232..=255` gray ramp).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
 pub fn ansi256_to_color(code: u8, /): Color {
     if code < 16_u8 {
         let (red, green, blue) = ANSI16_RGB_PALETTE[(code as usize) & 15_usize];
@@ -1114,12 +1113,11 @@ pub fn ansi256_to_color(code: u8, /): Color {
 }
 
 /| Samples an ordered slice of [GradientStop] entries at normalized `position` in `[0.0, 1.0]` ([Color.TRANSPARENT] when empty).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
 pub fn sample_gradient(
     stops: &[GradientStop],
     position: f32,
-    /,
-    *,
+    /, *,
     space: ColorSpace = .Oklab,
 ): Color {
     let count: usize = stops.len();
@@ -1144,7 +1142,7 @@ pub fn sample_gradient(
             return left_stop.color.blend(
                 right_stop.color,
                 (clamped_pos - left_stop.position) / span,
-                space: space,
+                space=,
             );
         }
         idx += 1_usize;
@@ -1154,7 +1152,7 @@ pub fn sample_gradient(
 
 impl Display for Color {
     /| Formats `self` as uppercase `#RRGGBB` when opaque (`alpha == 255`), or `#RRGGBBAA` when translucent.
-    @std_cap_boundary(clears: [may_panic]) @no_alloc
+    @std_cap_boundary(clears=[may_panic]) @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let col: Color = self.*;
         var buf: [u8; 9] = [0_u8; 9];
@@ -1280,7 +1278,7 @@ struct ColorFmtScratch {
 }
 
 /| Appends formatted bytes into a `ColorFmtScratch` test buffer.
-@cfg(test) @std_cap_boundary(clears: [unsafe_op, may_panic])
+@cfg(test) @std_cap_boundary(clears=[unsafe_op, may_panic])
 fn color_fmt_scratch_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     let sink_ptr = ctx.cast[ColorFmtScratch]();
     if sink_ptr.is_null() {
@@ -1304,10 +1302,10 @@ fn color_fmt_scratch_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
 }
 
 /| Asserts that `Display` formatting of `color` produces `expected` (`#RRGGBB` or `#RRGGBBAA`).
-@cfg(test) @std_cap_boundary(clears: [unsafe_op, may_panic])
+@cfg(test) @std_cap_boundary(clears=[unsafe_op, may_panic])
 fn assert_color_display(color: Color, expected: str, /) {
     var scratch = ColorFmtScratch {
-        buf: [0_u8; 16],
+        buf: [0_u8; _],
         len: 0_usize,
     };
     var writer = FmtWriter {
@@ -1369,14 +1367,14 @@ test "color oklab oklch hsla roundtrip and perceptual lightness linearity" {
     let white_to_red_long: Color = Color.WHITE.blend(
         Color.hex("#FF0000"),
         0.5_f32,
-        space: .OklchLong,
+        space=.OklchLong,
     );
     assert(white_to_red_long.red > white_to_red_long.green);
     assert(white_to_red_long.red > white_to_red_long.blue);
     let white_to_red_hsl_long: Color = Color.WHITE.blend(
         Color.hex("#FF0000"),
         0.5_f32,
-        space: .HslLong,
+        space=.HslLong,
     );
     assert(white_to_red_hsl_long.red > white_to_red_hsl_long.green);
 
@@ -1389,7 +1387,7 @@ test "color oklab oklch hsla roundtrip and perceptual lightness linearity" {
     while step <= 20_usize {
         let ratio: f32 = (step as% f32) / 20.0_f32;
         let expected_l: f32 = l0 + (l1 - l0) * ratio;
-        let actual_l: f32 = start_col.blend(end_col, ratio, space: .Oklab).to_oklab().lightness;
+        let actual_l: f32 = start_col.blend(end_col, ratio, space=.Oklab).to_oklab().lightness;
         assert(math.abs(actual_l - expected_l) <= 0.01_f32);
         step += 1_usize;
     }
@@ -1435,20 +1433,20 @@ test "color apca 0_0_98g_4g vectors wcag21 auto_fg ensure_contrast and redmean a
         math.approx_eq_abs(
             Color.hex("#888888").contrast_apca(Color.WHITE),
             63.0565_f32,
-            tol: 0.02_f32,
+            tol=0.02_f32,
         ),
     );
     assert(
         math.approx_eq_abs(
             Color.hex("#DDEEFF").contrast_apca(Color.hex("#112233")),
             -93.0677_f32,
-            tol: 0.02_f32,
+            tol=0.02_f32,
         ),
     );
 
     // WCAG 2.1 exact extremes (`21.0:1` black/white, `1.0:1` identical):
-    assert(math.approx_eq_abs(Color.BLACK.contrast_wcag(Color.WHITE), 21.0_f32, tol: 0.01_f32));
-    assert(math.approx_eq_abs(Color.WHITE.contrast_wcag(Color.WHITE), 1.0_f32, tol: 0.001_f32));
+    assert(math.approx_eq_abs(Color.BLACK.contrast_wcag(Color.WHITE), 21.0_f32, tol=0.01_f32));
+    assert(math.approx_eq_abs(Color.WHITE.contrast_wcag(Color.WHITE), 1.0_f32, tol=0.001_f32));
 
     // APCA selects crisp white text on saturated brand badges where WCAG 2.1 picks dark text:
     assert(Color.readable_text_on(Color.hex("#FF6600")) == Color.WHITE);
@@ -1460,14 +1458,14 @@ test "color apca 0_0_98g_4g vectors wcag21 auto_fg ensure_contrast and redmean a
     // `ensure_contrast` reaches target APCA Lc >= 60 and WCAG >= 4.5 while preserving alpha:
     let low_fg = Color.hex("#5566AA80");
     let dark_bg = Color.hex("#1A1B26");
-    let nudged_apca: Color = low_fg.ensure_contrast(dark_bg, min_apca_lc: 60.0_f32, method: .Apca);
+    let nudged_apca: Color = low_fg.ensure_contrast(dark_bg, min_apca_lc=60.0_f32, method=.Apca);
     assert(nudged_apca.alpha == 0x80_u8);
     assert(math.abs(nudged_apca.contrast_apca(dark_bg)) >= 60.0_f32);
 
     let nudged_wcag: Color = low_fg.ensure_contrast(
         dark_bg,
-        min_wcag_ratio: 7.0_f32,
-        method: .Wcag21,
+        min_wcag_ratio=7.0_f32,
+        method=.Wcag21,
     );
     assert(nudged_wcag.alpha == 0x80_u8);
     assert(nudged_wcag.contrast_wcag(dark_bg) >= 7.0_f32);

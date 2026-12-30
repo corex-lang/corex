@@ -383,6 +383,52 @@ fn walkDirectoryZeroRetiredHubFiles(
     }
 }
 
+/// Asserts that `file_path` contains zero retired `/| =>` docstring return sigils (`Phase 11.4h`).
+fn checkFileZeroRetiredDocReturnSigil(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    file_path: []const u8,
+) !void {
+    const content = try std.Io.Dir.cwd().readFileAlloc(
+        io,
+        file_path,
+        allocator,
+        .limited(16 * 1024 * 1024),
+    );
+    defer allocator.free(content);
+
+    if (std.mem.indexOf(u8, content, "/| =>") != null) {
+        std.debug.print(
+            "Drift Guard Phase 11.4h violation: retired `/| =>` return sigil in `{s}`\n",
+            .{file_path},
+        );
+        return error.RetiredDocReturnSigilFound;
+    }
+}
+
+/// Recursively walks `.cx` files under `dir_path` and asserts zero retired `/| =>` return sigils exist.
+fn walkCxDirectoryZeroRetiredDocReturnSigil(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+) !void {
+    var opened_dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer opened_dir.close(io);
+
+    var walker = try opened_dir.walk(allocator);
+    defer walker.deinit();
+
+    var inspected_count: usize = 0;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".cx")) continue;
+        const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.path });
+        defer allocator.free(full_path);
+        try checkFileZeroRetiredDocReturnSigil(allocator, io, full_path);
+        inspected_count += 1;
+    }
+    try std.testing.expect(inspected_count > 0);
+}
+
 /// Tracks whether `test_drift_guard_phase111c` already verified `Phase 11.4d` Gate 4 exemplars in its warm 58-module `CompilerDb`.
 var has_verified_phase114d_gate4_in_shared_db: bool = false;
 
@@ -1493,8 +1539,8 @@ test "test_drift_guard_phase7_5_dr21_surface_syntax_and_diagnostics" {
         try std.testing.expectEqual(@as(u8, @intCast(i)), resolved.?.slot_ordinal);
     }
 
-    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`247` total catalog entries) and test coverage:
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    // [4] Verify all 8 `DR-21` `DiagnosticCode` tags (`251` total catalog entries) and test coverage:
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr21_specs = [_]struct {
         /// Canonical Phase 7.5 `DR-21` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -1602,7 +1648,7 @@ test "test_drift_guard_phase7_6_dr22_surface_syntax_upgrade_rules_and_diagnostic
         .{ .code = .e0220_retired_bang_prefix, .expected_str = "E0220" },
         .{ .code = .e0221_retired_mutability_or_param_mode, .expected_str = "E0221" },
         .{ .code = .e0222_chained_result_type, .expected_str = "E0222" },
-        .{ .code = .e0223_retired_attribute_eq, .expected_str = "E0223" },
+        .{ .code = .e0223_retired_attribute_colon, .expected_str = "E0223" },
         .{ .code = .e0224_retired_semicolon_member_sep, .expected_str = "E0224" },
         .{ .code = .e0225_retired_noalloc_attribute, .expected_str = "E0225" },
         .{ .code = .e0226_retired_const_raw_ptr, .expected_str = "E0226" },
@@ -1971,7 +2017,7 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 
     // [5] Verify all 7 new Phase 9 `DiagnosticCode` tags (`E0010`–`E0016`) + reused `DR-17` codes (`E0324`–`E0327`,
     //     `E0435`, `W0330`) in `DIAGNOSTIC_CATALOG`, `stage0/src/`, and `tests/unit/`:
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     try std.testing.expectEqual(
         DiagnosticCode.e0435_invalid_cfg_predicate,
         DiagnosticCode.e0435_unknown_cfg_feature,
@@ -2043,10 +2089,10 @@ test "test_drift_guard_phase9_pkg_seams_diagnostics_and_cli" {
 }
 
 test "test_drift_guard_phase10_tooling_lsp_check_and_upgrade" {
-    // [1] Verify `DIAGNOSTIC_CATALOG` (`247` contiguous entries) and `W0202` / `W0403` coverage:
+    // [1] Verify `DIAGNOSTIC_CATALOG` (`251` contiguous entries) and `W0202` / `W0403` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
-    try std.testing.expectEqual(@as(usize, 247), std.enums.values(DiagnosticCode).len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), std.enums.values(DiagnosticCode).len);
 
     const phase10_diag_specs = [_]struct {
         /// Canonical Phase 10 `DiagnosticCode` tag exercised by `check` and `upgrade`.
@@ -2214,9 +2260,9 @@ test "test_drift_guard_phase106_dr23_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(TokenKind, "kw_elsif"));
     try std.testing.expect(!@hasField(TokenKind, "kw_elseif"));
 
-    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`247` total catalog entries) and `.err` severity:
+    // [2] Verify all 10 `DR-23` `DiagnosticCode` tags (`251` total catalog entries) and `.err` severity:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr23_diag_specs = [_]struct {
         /// Canonical Phase 10.6 `DR-23` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2348,9 +2394,9 @@ test "test_drift_guard_phase111b_dr24_diagnostics_tokens_and_upgrade_rules" {
     try std.testing.expect(!@hasField(corex.syntax_arenas.TriviaKind, "block_comment"));
     try std.testing.expect(@hasField(AstTag, "fmt_string_lit"));
 
-    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`247` total catalog entries) and `stage0/src` + `tests/unit` coverage:
+    // [2] Verify all 8 new `DR-24` `DiagnosticCode` tags (`251` total catalog entries) and `stage0/src` + `tests/unit` coverage:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const dr24_diag_specs = [_]struct {
         /// Canonical Phase 11.1b `DR-24` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2763,7 +2809,7 @@ test "test_drift_guard_phase114a_dr26_dr29_dr30_dr31_dr32_surface_and_topology_l
 
     // [2] Verify all 31 new `Phase 11.4a` `DiagnosticCode` entries and references in `stage0/src` & `tests/`:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const phase114a_diag_specs = [_]struct {
         /// Canonical `Phase 11.4a` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2906,9 +2952,9 @@ test "test_drift_guard_phase114b_dr31_dr26_modal_casts_bounds_layout_and_reflect
     try std.testing.expect(@hasField(CstNodeKind, "bit_field_subwidth_type"));
     try std.testing.expectEqual(@as(usize, 49), corex.UPGRADE_RULE_COUNT);
 
-    // [2] Verify all 21 new `Phase 11.4b` `DiagnosticCode` entries (`247` total) and references in `stage0/src/` & `tests/`:
+    // [2] Verify all 21 new `Phase 11.4b` `DiagnosticCode` entries (`251` total) and references in `stage0/src/` & `tests/`:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const phase114b_diag_specs = [_]struct {
         /// Canonical `Phase 11.4b` `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -2987,7 +3033,7 @@ test "test_drift_guard_phase114c_dr27_dr29_dr33_doc_ast_layouts_and_diagnostics"
     try expectContiguousEnum(corex.doc_ast.DocEntryKind);
     try std.testing.expectEqual(@as(usize, 6), std.enums.values(corex.doc_ast.DocEntryKind).len);
     try expectContiguousEnum(corex.doc_ast.ForeignRecoveryKind);
-    try std.testing.expectEqual(@as(usize, 7), std.enums.values(corex.doc_ast.ForeignRecoveryKind).len);
+    try std.testing.expectEqual(@as(usize, 8), std.enums.values(corex.doc_ast.ForeignRecoveryKind).len);
 
     try std.testing.expectEqual(@as(usize, 4), @sizeOf(corex.doc_ast.DocBlockId));
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(corex.doc_ast.DocBlock));
@@ -2995,10 +3041,10 @@ test "test_drift_guard_phase114c_dr27_dr29_dr33_doc_ast_layouts_and_diagnostics"
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(corex.doc_ast.DocEntry));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(corex.doc_ast.DocLinkSpan));
 
-    // [2] Verify all 10 new `Phase 11.4c` (`DR-27`) `DiagnosticCode` entries (`247` total, `RuleId 47..56`)
+    // [2] Verify all 10 `Phase 11.4c` (`DR-27`) `DiagnosticCode` entries (`251` total post-`Phase 11.4h`, `RuleId 47..56`)
     //     and references across `stage0/src/` & `tests/`:
     try expectContiguousEnum(DiagnosticCode);
-    try std.testing.expectEqual(@as(usize, 247), diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), diagnostic.DIAGNOSTIC_CATALOG.len);
     const phase114c_diag_specs = [_]struct {
         /// Canonical `Phase 11.4c` (`DR-27`) `DiagnosticCode` tag.
         code: DiagnosticCode,
@@ -3121,6 +3167,8 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         "->",
         "/| ->",
         "/\\| ->",
+        "/| =>",
+        "/\\| =>",
         "let mut",
         "Vec<",
         "distinct",
@@ -3149,7 +3197,7 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
             contrast_row_count += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 11), contrast_row_count);
+    try std.testing.expectEqual(@as(usize, 13), contrast_row_count);
     try std.testing.expect(std.mem.indexOf(u8, sec2_text, "use cx/fs.File") != null);
     try std.testing.expect(std.mem.indexOf(u8, sec2_text, "& .") != null);
     try std.testing.expect(std.mem.indexOf(u8, sec2_text, "{ return x; }") != null);
@@ -3223,7 +3271,7 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         @as(usize, 6),
         std.enums.values(corex.doc_ast.DocEntryKind).len,
     );
-    const canonical_doc_sigils = [_][]const u8{ ": param:", "=>", "! Variant:", "?", "unsafe:" };
+    const canonical_doc_sigils = [_][]const u8{ ": param:", "=", "! Variant:", "?", "unsafe:" };
     try expectExactBacktickSetParity(
         allocator,
         "/| sigils",
@@ -3298,7 +3346,7 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         try verifyPhase114dGate4ExemplarsInDb(allocator, io, &db, &vfs_map, &.{ core_fid, cx_fid });
     }
 
-    // [5] Gate 5 (`DR-28` §3.1): CLI Flag Parity, `.cxd` Layouts, `E0021`/`E0022`, & 247-Code `--explain` Completeness:
+    // [5] Gate 5 (`DR-28` §3.1): CLI Flag Parity, `.cxd` Layouts, `E0021`/`E0022`, & 251-Code `--explain` Completeness:
     var dry_run_cmd_count: usize = 0;
     {
         var cursor: usize = 0;
@@ -3382,7 +3430,7 @@ test "test_drift_guard_phase114d_dr28_llm_guide_cxd_layouts_and_cli_parity" {
         try std.testing.expect(has_test_ref[idx]);
     }
 
-    try std.testing.expectEqual(@as(usize, 247), corex.EXPLAIN_CARDS.len);
+    try std.testing.expectEqual(@as(usize, 251), corex.EXPLAIN_CARDS.len);
     for (diagnostic.DIAGNOSTIC_CATALOG, 0..) |descriptor, card_idx| {
         const spec = corex.explain_cards.EXPLAIN_CARDS[card_idx];
         try std.testing.expectEqual(descriptor.code, spec.code);
@@ -3516,4 +3564,100 @@ test "test_drift_fuzz_suite_bijection" {
         .{fuzz_count},
     );
     try std.testing.expect(std.mem.indexOf(u8, runner_fast_bytes, fast_needle) != null);
+}
+
+test "test_drift_guard_phase114h_dr34_frozen_budgets_attr_specs_and_zero_retired_syntax" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    // [1] Frozen CoreX v1.0 compiler budgets (`123` tokens, `64` lint rules, `251` diagnostics/cards, `49` upgrade rules):
+    try std.testing.expectEqual(@as(usize, 123), @typeInfo(corex.TokenKind).@"enum".field_names.len);
+    try std.testing.expectEqual(@as(usize, 64), corex.lint_filter.RuleId.COUNT);
+    try std.testing.expectEqual(@as(u8, 13), corex.lint_filter.RuleId.non_idiomatic_syntax.asInt());
+    try std.testing.expectEqual(@as(usize, 251), corex.diagnostic.DIAGNOSTIC_CATALOG.len);
+    try std.testing.expectEqual(@as(usize, 251), corex.explain_cards.EXPLAIN_CARDS.len);
+    try std.testing.expectEqual(@as(usize, 49), corex.upgrade_rules.UPGRADE_RULE_CATALOG.len);
+    for (corex.upgrade_rules.UPGRADE_RULE_CATALOG, 0..) |rule_desc, idx| {
+        try std.testing.expectEqualStrings(EXPECTED_UPGRADE_RULE_CODES[idx], rule_desc.rule_code);
+        try std.testing.expect(!std.mem.startsWith(u8, rule_desc.rule_code, "UR-34-"));
+    }
+
+    // [2] 100% parity across `BUILTIN_ATTRIBUTE_MAP` and `BUILTIN_ATTRIBUTE_SPECS_MAP` (incl. every parameterized attr):
+    const builtin_attr_keys = corex.type_system.BUILTIN_ATTRIBUTE_MAP.keys();
+    try std.testing.expectEqual(@as(usize, 63), builtin_attr_keys.len);
+    try std.testing.expectEqual(
+        builtin_attr_keys.len,
+        corex.lsp_server.BUILTIN_ATTRIBUTE_SPECS_MAP.keys().len,
+    );
+
+    var marker_count: usize = 0;
+    var parameterized_count: usize = 0;
+    var retired_count: usize = 0;
+    for (builtin_attr_keys) |attr_name| {
+        const attr_spec = corex.lsp_server.BUILTIN_ATTRIBUTE_SPECS_MAP.get(attr_name) orelse {
+            std.debug.print("Missing BUILTIN_ATTRIBUTE_SPECS_MAP entry for `@{s}`\n", .{attr_name});
+            return error.MissingBuiltinAttrSpec;
+        };
+        try std.testing.expectEqualStrings(attr_name, attr_spec.name);
+        try std.testing.expect(attr_spec.signature.len > 0);
+        try std.testing.expect(std.mem.indexOf(u8, attr_spec.signature, ": ") == null);
+        try std.testing.expect(attr_spec.summary.len > 0);
+        switch (attr_spec.category) {
+            .marker => {
+                marker_count += 1;
+                try std.testing.expectEqual(@as(usize, 0), attr_spec.keys.len);
+                try std.testing.expectEqual(@as(usize, 0), attr_spec.atoms.len);
+            },
+            .parameterized => {
+                parameterized_count += 1;
+                try std.testing.expect(attr_spec.keys.len > 0 or attr_spec.atoms.len > 0);
+                for (attr_spec.keys) |key_spec| {
+                    try std.testing.expect(key_spec.name.len > 0);
+                    try std.testing.expect(key_spec.type_display.len > 0);
+                    try std.testing.expect(key_spec.summary.len > 0);
+                    for (key_spec.value_atoms) |val_atom| {
+                        try std.testing.expect(val_atom.label.len > 0);
+                        try std.testing.expect(val_atom.signature.len > 0);
+                        try std.testing.expect(val_atom.summary.len > 0);
+                    }
+                }
+                for (attr_spec.atoms) |pos_atom| {
+                    try std.testing.expect(pos_atom.label.len > 0);
+                    try std.testing.expect(pos_atom.signature.len > 0);
+                    try std.testing.expect(pos_atom.summary.len > 0);
+                }
+            },
+            .retired => {
+                retired_count += 1;
+            },
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 34), marker_count);
+    try std.testing.expectEqual(@as(usize, 22), parameterized_count);
+    try std.testing.expectEqual(@as(usize, 7), retired_count);
+
+    // [3] Verify all `DR-34` diagnostic codes are referenced across both `stage0/src` and `tests/unit`:
+    const phase114h_diag_tags = [_][]const u8{
+        @tagName(DiagnosticCode.e0223_retired_attribute_colon),
+        @tagName(DiagnosticCode.e0265_invalid_call_or_attr_kw_arg),
+        @tagName(DiagnosticCode.e0266_eq_in_struct_literal_or_pattern),
+        @tagName(DiagnosticCode.e0267_multidim_array_comma_len),
+        @tagName(DiagnosticCode.e0444_reified_or_hole_in_item_signature),
+        @tagName(DiagnosticCode.e0458_invalid_range_rest_or_repeat_pattern),
+        @tagName(DiagnosticCode.e0460_unconstrained_inferred_array_or_type_hole),
+    };
+    var has_src_ref: [phase114h_diag_tags.len]bool = @splat(false);
+    var has_test_ref: [phase114h_diag_tags.len]bool = @splat(false);
+    try markReferencedIdentifiersInDir(allocator, io, "stage0/src", &phase114h_diag_tags, &has_src_ref);
+    try markReferencedIdentifiersInDir(allocator, io, "tests/unit", &phase114h_diag_tags, &has_test_ref);
+    for (0..phase114h_diag_tags.len) |idx| {
+        try std.testing.expect(has_src_ref[idx]);
+        try std.testing.expect(has_test_ref[idx]);
+    }
+
+    // [4] Zero retired `/| =>` return sigils across `core/**/*.cx`, `stdlib/cx/**/*.cx`, `docs/llm_guide.md`, & `docs/COMPARISONS.md`:
+    try walkCxDirectoryZeroRetiredDocReturnSigil(allocator, io, "core");
+    try walkCxDirectoryZeroRetiredDocReturnSigil(allocator, io, "stdlib/cx");
+    try checkFileZeroRetiredDocReturnSigil(allocator, io, "docs/llm_guide.md");
+    try checkFileZeroRetiredDocReturnSigil(allocator, io, "docs/COMPARISONS.md");
 }

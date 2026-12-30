@@ -104,7 +104,7 @@ pub enum LogLevel: u8 {
 
 // ----------- Declarative CLI Schemas & Error Model ------------
 /| Declarative container schema for `@cli_command(…)` v2 structs and subcommand enums (`DR-05`, `STD-08`).
-@attribute_schema(targets: .Struct | .Enum) @derive(Copy, Equatable, Clone, Debug)
+@attribute_schema(targets=.Struct | .Enum) @derive(Copy, Equatable, Clone, Debug)
 pub struct CliCommandAttr {
     /| Canonical binary or command name rendered in `Usage:` and completion scripts.
     pub name: str,
@@ -133,7 +133,7 @@ pub struct CliCommandAttr {
 /| Declarative variant schema for `@cli_subcommand(…)` enum variants (`DR-05`).
 /|
 /| Struct payloads reflected via `MetaTypeId` initialize fields to canonical `@default_init` zero/empty/`.None` defaults.
-@attribute_schema(targets: .EnumVariant) @derive(Copy, Equatable, Clone, Debug)
+@attribute_schema(targets=.EnumVariant) @derive(Copy, Equatable, Clone, Debug)
 pub struct CliSubcommandAttr {
     /| Canonical subcommand token matched on `argv` (e.g., `"build"`, `"check"`).
     pub name: str,
@@ -146,7 +146,7 @@ pub struct CliSubcommandAttr {
 }
 
 /| Declarative field schema for value-bearing `@arg(…)` v2 options and positional arguments (`DR-05`, `STD-08`).
-@attribute_schema(targets: .StructField) @derive(Copy, Equatable, Clone, Debug)
+@attribute_schema(targets=.StructField) @derive(Copy, Equatable, Clone, Debug)
 pub struct ArgAttr {
     /| Optional single-character short flag (e.g., `'o'` for `-o <VAL>`).
     pub short: char? = .None,
@@ -173,7 +173,7 @@ pub struct ArgAttr {
 }
 
 /| Declarative field schema for boolean or countable `@flag(…)` v2 switches (`DR-05`, `STD-08`).
-@attribute_schema(targets: .StructField) @derive(Copy, Equatable, Clone, Debug)
+@attribute_schema(targets=.StructField) @derive(Copy, Equatable, Clone, Debug)
 pub struct FlagAttr {
     /| Optional single-character short switch (e.g., `'v'` for `-v` / `-vvv`).
     pub short: char? = .None,
@@ -233,7 +233,7 @@ pub enum CliError {
         /| Pre-rendered completion script frozen in `.rodata`.
         script: str,
     },
-    /| Required `@arg(required: true)` or subcommand was omitted on both `argv` and `env`.
+    /| Required `@arg(required=true)` or subcommand was omitted on both `argv` and `env`.
     MissingRequiredArg {
         /| Missing flag (`"--output"`) or positional placeholder (`"<INPUT>"`).
         flag_or_pos: str,
@@ -290,11 +290,11 @@ struct CliEnvFieldSpec {
     env_key: str = "",
     /| `true` when declared with `@arg` (consumes a value), `false` when `@flag`.
     takes_value: bool = false,
-    /| `true` when `@arg(default_missing: .Some(_))` (bare flag does not consume following token).
+    /| `true` when `@arg(default_missing=.Some(_))` (bare flag does not consume following token).
     has_default_missing: bool = false,
-    /| `true` when `@arg(positional: true)`.
+    /| `true` when `@arg(positional=true)`.
     is_positional: bool = false,
-    /| `true` when `@flag(negatable: true)`.
+    /| `true` when `@flag(negatable=true)`.
     is_negatable: bool = false,
     /| `true` when field type (`str`, `Path`, `str?`, `Path?`) requires arena-backed `env` storage.
     needs_arena_env: bool = false,
@@ -650,7 +650,7 @@ struct CliValidatedField {
     has_arg: bool = false,
     /| `true` if the field carries `@flag`.
     has_flag: bool = false,
-    /| `true` if `@arg(positional: true)` is set.
+    /| `true` if `@arg(positional=true)` is set.
     is_positional: bool = false,
     /| `true` if a positional `@arg` erroneously sets `short`, `short_alias`, or `long`.
     has_pos_switch: bool = false,
@@ -662,9 +662,9 @@ struct CliValidatedField {
     short_ch: char = '\0',
     /| Multi-character short alias (`""` when absent).
     short_alias: str = "",
-    /| `true` if `@flag(negatable: true)` is set.
+    /| `true` if `@flag(negatable=true)` is set.
     negatable: bool = false,
-    /| `true` if `@arg(default_missing: .Some(_))` is set.
+    /| `true` if `@arg(default_missing=.Some(_))` is set.
     has_default_missing: bool = false,
     /| `true` if `default_missing` parses cleanly into the target field type.
     is_default_missing_valid: bool = true,
@@ -678,23 +678,23 @@ struct CliValidatedField {
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| Static `0..=32`-space `.rodata` lookup table indexed in $O(1)$ by `ct_spaces`.
-const CT_SPACES_TABLE: [str; 33] = [
-                                    "",                                " ",
-                                  "  ",                              "   ",
-                                "    ",                            "     ",
-                              "      ",                          "       ",
-                            "        ",                        "         ",
-                          "          ",                      "           ",
-                        "            ",                    "             ",
-                      "              ",                  "               ",
-                    "                ",                "                 ",
-                  "                  ",              "                   ",
-                "                    ",            "                     ",
-              "                      ",          "                       ",
-            "                        ",        "                         ",
-          "                          ",      "                           ",
-        "                            ",    "                             ",
-      "                              ",  "                               ",
+const CT_SPACES_TABLE: [str; _] = [
+    "",                                 " ",
+    "  ",                               "   ",
+    "    ",                             "     ",
+    "      ",                           "       ",
+    "        ",                         "         ",
+    "          ",                       "           ",
+    "            ",                     "             ",
+    "              ",                   "               ",
+    "                ",                 "                 ",
+    "                  ",               "                   ",
+    "                    ",             "                     ",
+    "                      ",           "                       ",
+    "                        ",         "                         ",
+    "                          ",       "                           ",
+    "                            ",     "                             ",
+    "                              ",   "                               ",
     "                                ",
 ];
 
@@ -750,7 +750,7 @@ fn utf8_scalar_len(ch: char, /): usize {
 }
 
 /| Writes `text` directly as UTF-8 bytes into `out`.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic])
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic])
 fn write_str(out: &mut Writer, text: str, /): unit!IoError {
     return out.write_all(text.as_bytes());
 }
@@ -804,7 +804,7 @@ fn skip_ansi_escape(bytes: &[u8], start_idx: usize, /): usize {
 }
 
 /| Computes exact post-truncation visible display width (`<= max_cols`) emitted by `write_truncated_cell`.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 fn truncated_cell_width(text: str, max_cols: usize, /): usize {
     if max_cols == 0_usize {
         return 0_usize;
@@ -938,7 +938,7 @@ fn classify_osc8_escape(seq: &[u8], /): (bool, bool) {
 }
 
 /| Streams `text` clamped to `max_cols` (`UAX #29` graphemes), sanitizing SGR/`OSC 8` to `caps` and preserving `base_style`.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic])
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic])
 fn write_truncated_cell(
     out: &mut Writer,
     text: str,
@@ -1060,7 +1060,7 @@ fn write_truncated_cell(
 }
 
 /| Writes `glyph` repeated `count` times to `out`.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic])
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic])
 fn write_repeated_str(out: &mut Writer, glyph: str, count: usize, /): unit!IoError {
     let raw: &[u8] = glyph.as_bytes();
     var idx = 0_usize;
@@ -1403,7 +1403,7 @@ fn matches_cli_choice(raw: str, choices: &[str], ignore_case: bool, /): bool {
     var i = 0_usize;
     while i < choices.len() {
         let entry: str = choices.get_copy(i) orelse "";
-        if raw.equals(entry, ignore_ascii_case: ignore_case) {
+        if raw.equals(entry, ignore_ascii_case=ignore_case) {
             return true;
         }
         i += 1_usize;
@@ -1753,7 +1753,7 @@ comptime fn ct_format_example_cmd[T](example_cmd: str, cmd_name: str, color: boo
 }
 
 /| Validates all `@arg` and `@flag` v2 invariants on extracted struct field descriptors (`0..field_count`).
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 comptime fn validate_cli_field_specs(
     specs: &[CliValidatedField],
     field_count: usize,
@@ -1949,7 +1949,7 @@ comptime fn validate_cli_field_specs(
                 let is_neg_ok: bool = not is_neg_clash;
                 @compile_assert(
                     is_neg_ok,
-                    "`@flag(negatable: true)` collides with explicit `--no-<long>` flag",
+                    "`@flag(negatable=true)` collides with explicit `--no-<long>` flag",
                 );
             }
             var is_dup_short = false;
@@ -2166,7 +2166,7 @@ fn map_parse_int_reason(err: str.ParseIntError, /): str {
 }
 
 /| Parses base-10 or `0x`/`0o`/`0b`-prefixed CLI integer literals via `cx.str.parse_int`.
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
     let bytes: &[u8] = raw.as_bytes();
     if bytes.len() >= 2_usize and bytes[0] == b'0' {
@@ -2180,7 +2180,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
             if dig_bytes[0] == b'+' or dig_bytes[0] == b'-' {
                 return .Err("invalid digit in integer literal");
             }
-            return match str.parse_int[I](digits, radix: 16) {
+            return match str.parse_int[I](digits, radix=16) {
                 .Ok(val) => .Ok(val),
                 .Err(err) => .Err(map_parse_int_reason(err)),
             };
@@ -2193,7 +2193,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
             if dig_bytes[0] == b'+' or dig_bytes[0] == b'-' {
                 return .Err("invalid digit in integer literal");
             }
-            return match str.parse_int[I](digits, radix: 8) {
+            return match str.parse_int[I](digits, radix=8) {
                 .Ok(val) => .Ok(val),
                 .Err(err) => .Err(map_parse_int_reason(err)),
             };
@@ -2206,7 +2206,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
             if dig_bytes[0] == b'+' or dig_bytes[0] == b'-' {
                 return .Err("invalid digit in integer literal");
             }
-            return match str.parse_int[I](digits, radix: 2) {
+            return match str.parse_int[I](digits, radix=2) {
                 .Ok(val) => .Ok(val),
                 .Err(err) => .Err(map_parse_int_reason(err)),
             };
@@ -2219,7 +2219,7 @@ fn parse_cli_int[I: Integer & Copy](raw: str, /): I!str {
 }
 
 /| Queries `key` into `arena` and detaches the lexical `Arena` borrow so subsequent `arena` bumps do not overlap (`V4`).
-@std_cap_boundary(emits: [env], clears: [unsafe_op])
+@std_cap_boundary(emits=[env], clears=[unsafe_op])
 fn read_arena_env_detached(arena: &mut Arena, key: str, /): str {
     var ptr: *u8 = "".as_bytes().as_ptr();
     var len = 0_usize;
@@ -2237,14 +2237,14 @@ fn read_arena_env_detached(arena: &mut Arena, key: str, /): str {
 }
 
 /| Formats `--<long_name>=<env_val>` inside `arena` as a detached UTF-8 `str`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn format_arena_long_eq_arg(arena: &mut Arena, long_name: str, env_val: str, /): str {
     let long_b: &[u8] = long_name.as_bytes();
     let val_b: &[u8] = env_val.as_bytes();
     let total_len: usize = 2_usize + long_b.len() + 1_usize + val_b.len();
     var buf_ptr: *mut u8 = .null;
     {
-        let buf: &mut [u8] = arena.alloc_slice[u8](total_len, zeroed: false);
+        let buf: &mut [u8] = arena.alloc_slice[u8](total_len, zeroed=false);
         buf_ptr = buf.as_mut_ptr();
     }
     return unsafe {
@@ -2266,7 +2266,7 @@ fn format_arena_long_eq_arg(arena: &mut Arena, long_name: str, env_val: str, /):
 }
 
 /| Scans `base_args[arg_start_idx..]` and returns a non-empty `Vec[str].in_arena` iff unseen `env` fallbacks apply.
-@std_cap_boundary(emits: [env], clears: [may_panic])
+@std_cap_boundary(emits=[env], clears=[may_panic])
 fn materialize_arena_argv(
     arena: &mut Arena,
     base_args: &[str],
@@ -2681,7 +2681,7 @@ fn validate_and_parse_cli_arg[F: FromCliStr](
 }
 
 /| Zero-allocation single-pass `argv` v2 DFA parsing `@flag`/`@arg` tokens (`raw_args[1..]`) into struct `StructT`.
-@std_cap_boundary(emits: [env], clears: [ffi, indirect_opaque, alloc, may_panic]) @no_alloc
+@std_cap_boundary(emits=[env], clears=[ffi, indirect_opaque, alloc, may_panic]) @no_alloc
 fn parse_cli_struct_tokens[StructT, RootT](
     raw_args: &[str],
     help_str: str,
@@ -2832,7 +2832,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
                             let dist: u8 = damerau_levenshtein_osa(
                                 stripped,
                                 fl.long,
-                                max_dist: eff_max,
+                                max_dist=eff_max,
                             );
                             if dist < best_dist {
                                 best_dist = dist;
@@ -2845,7 +2845,7 @@ fn parse_cli_struct_tokens[StructT, RootT](
                             let dist: u8 = damerau_levenshtein_osa(
                                 stripped,
                                 ar.long,
-                                max_dist: eff_max,
+                                max_dist=eff_max,
                             );
                             if dist < best_dist {
                                 best_dist = dist;
@@ -3295,7 +3295,7 @@ fn store_inline_label(dst: &mut [u8; 96], text: str, /): u8 {
 }
 
 /| Borrows `buf[0..len]` as a valid UTF-8 `str`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn read_inline_label(buf: &[u8; 96], len: u8, /): str {
     let sub: &[u8] = buf.get_range(0_usize, len as usize) orelse return "";
     if sub.is_empty() {
@@ -3307,7 +3307,7 @@ fn read_inline_label(buf: &[u8; 96], len: u8, /): str {
 }
 
 /| Colorizes a monochrome `--help` card onto `out` when `caps.has_color()` is `true` (`0` heap allocations).
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 fn write_colorized_help_card(out: &mut Writer, card: str, caps: TermCaps, /): unit!IoError {
     if not caps.has_color() or card.contains("\x1B") {
         return write_str(out, card);
@@ -3723,7 +3723,7 @@ fn read_key_from_stdin_stream(): KeyEvent?!PromptError {
 }
 
 /| Returns `true` when the active Linux thread's `errno` equals `EINTR`.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn is_linux_eintr(): bool {
     let err_ptr = unsafe {
         sys.linux.linux_errno_location()
@@ -3738,7 +3738,7 @@ fn is_linux_eintr(): bool {
 }
 
 /| Retries `linux_poll` across `EINTR` signals (tracking remaining `timeout_ms` on bounded waits).
-@cfg(target.os == "linux") @std_cap_boundary(clears: [clock, ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[clock, ffi, unsafe_op])
 fn linux_poll_eintr_retry(pfd: &mut sys.linux.PosixPollFd, timeout_ms: i32, /): i32 {
     if timeout_ms <= 0 {
         let fixed_wait: i32 = if timeout_ms < 0 => -1 else 0;
@@ -3773,7 +3773,7 @@ fn linux_poll_eintr_retry(pfd: &mut sys.linux.PosixPollFd, timeout_ms: i32, /): 
 }
 
 /| Retries `linux_posix_read` across `EINTR` signals.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn linux_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
     loop {
         let nr: isize = unsafe {
@@ -3788,7 +3788,7 @@ fn linux_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
 
 /| Linux POSIX TTY `poll` + `read` raw-key reader (`25 ms` ESC disambiguation; stream fallback on pipe).
 @cfg(target.os == "linux")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits=[fs, blocking_sync], clears=[clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let is_tty: bool = unsafe {
         sys.linux.linux_isatty(sys.linux.STDIN_FILENO) == 1
@@ -3796,7 +3796,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     if not is_tty {
         return read_key_from_stdin_stream();
     }
-    let raw_guard: RawModeGuard = Term.enter_raw_mode(sys.linux.STDIN_FILENO, caps: caps)?;
+    let raw_guard: RawModeGuard = Term.enter_raw_mode(sys.linux.STDIN_FILENO, caps=)?;
     var pfd = sys.linux.PosixPollFd {
         file_desc: sys.linux.STDIN_FILENO,
         events: sys.linux.POLLIN,
@@ -3809,14 +3809,14 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
             return .Ok(.None);
         } else if ready < 0 {
             raw_guard.restore() catch {};
-            return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+            return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
         }
     }
     var buf: [u8; 32] = [0_u8; 32];
     let n0: isize = linux_read_eintr_retry(sys.linux.STDIN_FILENO, &raw mut buf[0], 1_usize);
     if n0 < 0_isize {
         raw_guard.restore() catch {};
-        return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+        return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
     } else if n0 == 0_isize {
         raw_guard.restore()?;
         return .Err(.NonInteractiveEof);
@@ -3894,7 +3894,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 }
 
 /| Returns `true` when the active macOS thread's `errno` equals `EINTR`.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn is_darwin_eintr(): bool {
     let err_ptr = unsafe {
         sys.macos.darwin_errno_location()
@@ -3909,7 +3909,7 @@ fn is_darwin_eintr(): bool {
 }
 
 /| Retries `darwin_poll` across `EINTR` signals (tracking remaining `timeout_ms` on bounded waits).
-@cfg(target.os == "macos") @std_cap_boundary(clears: [clock, ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[clock, ffi, unsafe_op])
 fn darwin_poll_eintr_retry(pfd: &mut sys.macos.PosixPollFd, timeout_ms: i32, /): i32 {
     if timeout_ms <= 0 {
         let fixed_wait: i32 = if timeout_ms < 0 => -1 else 0;
@@ -3944,7 +3944,7 @@ fn darwin_poll_eintr_retry(pfd: &mut sys.macos.PosixPollFd, timeout_ms: i32, /):
 }
 
 /| Retries `darwin_read` across `EINTR` signals.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op])
 fn darwin_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
     loop {
         let nr: isize = unsafe {
@@ -3959,7 +3959,7 @@ fn darwin_read_eintr_retry(fd: i32, dst: *mut u8, count: usize, /): isize {
 
 /| macOS Darwin TTY `poll` + `read` raw-key reader (`25 ms` ESC disambiguation; stream fallback on pipe).
 @cfg(target.os == "macos")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits=[fs, blocking_sync], clears=[clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let is_tty: bool = unsafe {
         sys.macos.darwin_isatty(sys.macos.STDIN_FILENO) == 1
@@ -3967,7 +3967,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     if not is_tty {
         return read_key_from_stdin_stream();
     }
-    let raw_guard: RawModeGuard = Term.enter_raw_mode(sys.macos.STDIN_FILENO, caps: caps)?;
+    let raw_guard: RawModeGuard = Term.enter_raw_mode(sys.macos.STDIN_FILENO, caps=)?;
     var pfd = sys.macos.PosixPollFd {
         file_desc: sys.macos.STDIN_FILENO,
         events: sys.macos.POLLIN,
@@ -3980,14 +3980,14 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
             return .Ok(.None);
         } else if ready < 0 {
             raw_guard.restore() catch {};
-            return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+            return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
         }
     }
     var buf: [u8; 32] = [0_u8; 32];
     let n0: isize = darwin_read_eintr_retry(sys.macos.STDIN_FILENO, &raw mut buf[0], 1_usize);
     if n0 < 0_isize {
         raw_guard.restore() catch {};
-        return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+        return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
     } else if n0 == 0_isize {
         raw_guard.restore()?;
         return .Err(.NonInteractiveEof);
@@ -4066,7 +4066,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 
 /| Windows `ReadConsoleInputW` raw-key reader with UTF-16 surrogate assembly (stream fallback on pipe).
 @cfg(target.os == "windows")
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [clock, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(emits=[fs, blocking_sync], clears=[clock, ffi, unsafe_op, alloc, may_panic])
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     let handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(sys.windows.STD_INPUT_HANDLE)
@@ -4082,7 +4082,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         return read_key_from_stdin_stream();
     }
 
-    let raw_guard: RawModeGuard = Term.enter_raw_mode(0, caps: caps)?;
+    let raw_guard: RawModeGuard = Term.enter_raw_mode(0, caps=)?;
     var pending_high_surrogate = 0_u16;
     let wait_started: Instant? = if timeout_ms > 0 => .Some(Instant.now()) else .None;
     let budget_ms: u64 = if timeout_ms > 0 => timeout_ms as| u64 else 0_u64;
@@ -4106,7 +4106,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
                 return .Ok(.None);
             } else if wait_rc != sys.windows.WAIT_OBJECT_0 {
                 raw_guard.restore() catch {};
-                return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+                return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
             }
         }
 
@@ -4117,7 +4117,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
         };
         if ok == 0 {
             raw_guard.restore() catch {};
-            return .Err(.Io(IoError.from_kind(.Other, op: .Read)));
+            return .Err(.Io(IoError.from_kind(.Other, op=.Read)));
         }
         if events_read == 0_u32 or rec.event_type != sys.windows.KEY_EVENT {
             continue;
@@ -4255,9 +4255,14 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 }
 
 /| Freestanding target stub returning `.Err(.NonInteractiveEof)` with zero host imports.
-@cfg(not (
-    target.os == "linux" or target.os == "macos" or target.os == "windows" or target.os == "wasi"
-))
+@cfg(
+    not (
+        target.os == "linux"
+            or target.os == "macos"
+            or target.os == "windows"
+            or target.os == "wasi"
+    ),
+)
 fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
     _ = timeout_ms;
     _ = caps;
@@ -4265,7 +4270,7 @@ fn read_key_os(timeout_ms: i32, caps: TermCaps, /): KeyEvent?!PromptError {
 }
 
 /| Returns `true` when interactive prompt input (`stdin` `fd = 0`) is attached to a live TTY.
-@std_cap_boundary(emits: [env, fs], clears: [ffi, unsafe_op, alloc, may_panic, indirect_opaque])
+@std_cap_boundary(emits=[env, fs], clears=[ffi, unsafe_op, alloc, may_panic, indirect_opaque])
 @no_alloc
 fn is_prompt_stdin_tty(caps: TermCaps?, /): bool {
     if not context.reactor.vtable.is_null() {
@@ -4275,13 +4280,16 @@ fn is_prompt_stdin_tty(caps: TermCaps?, /): bool {
 }
 
 /| Clears an active `LiveIndicatorSlot` and emits an optional `✓`/`✗` summary (`> 576 B` overflow-safe).
-@std_cap_boundary(emits: [fs, blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    indirect_opaque,
-])
+@std_cap_boundary(
+    emits=[fs, blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ],
+)
 @no_alloc
 fn finish_live_indicator_with_summary(
     active: bool,
@@ -4302,7 +4310,7 @@ fn finish_live_indicator_with_summary(
     var summary_buf: [u8; 576] = [0_u8; 576];
     var sw = SliceWriter.new(&mut summary_buf);
     var fw: Writer = sw.as_writer();
-    if ansi.write_fmt(&mut fw, f"{badge_st(badge)} {final_message}\n", caps: caps) is .Ok(_) {
+    if ansi.write_fmt(&mut fw, f"{badge_st(badge)} {final_message}\n", caps=) is .Ok(_) {
         let final_slice: &[u8] = sw.written();
         if active {
             return stdio_clear_live_frame(final_slice);
@@ -4322,7 +4330,7 @@ fn finish_live_indicator_with_summary(
     let fmt_res: unit!IoError = ansi.write_fmt(
         &mut out_w,
         f"{badge_st(badge)} {final_message}\n",
-        caps: caps,
+        caps=,
     );
     let flush_res: unit!IoError = stream_lock.flush_and_release();
     fmt_res?;
@@ -4330,7 +4338,7 @@ fn finish_live_indicator_with_summary(
 }
 
 /| Zeroizes a secret stack byte slice via volatile-barrier pointer writes (`password` hygiene).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn zeroize_secret_bytes(buf: &mut [u8], /) {
     let ptr: *mut u8 = buf.as_mut_ptr();
     var i = 0_usize;
@@ -4382,16 +4390,16 @@ fn encode_char_utf8(ch: char, dst: &mut [u8; 4], /): usize {
 // ---------------- ShellKind & FromCliStr Impls ----------------
 impl ShellKind {
     /| Parses `"bash"`, `"zsh"`, `"fish"`, or `"pwsh"`/`"powershell"` (ASCII case-insensitive).
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
     pub fn parse(raw: str, /): ShellKind? {
-        if raw.equals("bash", ignore_ascii_case: true) {
+        if raw.equals("bash", ignore_ascii_case=true) {
             return .Some(.Bash);
-        } else if raw.equals("zsh", ignore_ascii_case: true) {
+        } else if raw.equals("zsh", ignore_ascii_case=true) {
             return .Some(.Zsh);
-        } else if raw.equals("fish", ignore_ascii_case: true) {
+        } else if raw.equals("fish", ignore_ascii_case=true) {
             return .Some(.Fish);
-        } else if raw.equals("pwsh", ignore_ascii_case: true)
-            or raw.equals("powershell", ignore_ascii_case: true) {
+        } else if raw.equals("pwsh", ignore_ascii_case=true)
+            or raw.equals("powershell", ignore_ascii_case=true) {
             return .Some(.Pwsh);
         }
         return .None;
@@ -4417,18 +4425,18 @@ impl FromCliStr for str {
 
 impl FromCliStr for bool {
     /| Parses standard CLI boolean literals (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`).
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): bool!str {
-        if raw.equals("true", ignore_ascii_case: true)
+        if raw.equals("true", ignore_ascii_case=true)
             or raw == "1"
-            or raw.equals("yes", ignore_ascii_case: true)
-            or raw.equals("on", ignore_ascii_case: true) {
+            or raw.equals("yes", ignore_ascii_case=true)
+            or raw.equals("on", ignore_ascii_case=true) {
             return .Ok(true);
         }
-        if raw.equals("false", ignore_ascii_case: true)
+        if raw.equals("false", ignore_ascii_case=true)
             or raw == "0"
-            or raw.equals("no", ignore_ascii_case: true)
-            or raw.equals("off", ignore_ascii_case: true) {
+            or raw.equals("no", ignore_ascii_case=true)
+            or raw.equals("off", ignore_ascii_case=true) {
             return .Ok(false);
         }
         return .Err("expected boolean (`true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`)");
@@ -4437,7 +4445,7 @@ impl FromCliStr for bool {
 
 impl FromCliStr for char {
     /| Parses a single Unicode scalar value (`1` code point).
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): char!str {
         var iter = raw.chars();
         match iter.next() {
@@ -4528,13 +4536,13 @@ impl FromCliStr for f32 {
     /| Parses finite IEEE-754 `f32` via `cx.str.parse_float`.
     @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): f32!str {
-        if raw.equals("nan", ignore_ascii_case: true)
-            or raw.equals("inf", ignore_ascii_case: true)
-            or raw.equals("+inf", ignore_ascii_case: true)
-            or raw.equals("-inf", ignore_ascii_case: true)
-            or raw.equals("infinity", ignore_ascii_case: true)
-            or raw.equals("+infinity", ignore_ascii_case: true)
-            or raw.equals("-infinity", ignore_ascii_case: true) {
+        if raw.equals("nan", ignore_ascii_case=true)
+            or raw.equals("inf", ignore_ascii_case=true)
+            or raw.equals("+inf", ignore_ascii_case=true)
+            or raw.equals("-inf", ignore_ascii_case=true)
+            or raw.equals("infinity", ignore_ascii_case=true)
+            or raw.equals("+infinity", ignore_ascii_case=true)
+            or raw.equals("-infinity", ignore_ascii_case=true) {
             return .Err("non-finite floating-point literal is not permitted");
         }
         return match str.parse_float[f32](raw) {
@@ -4548,13 +4556,13 @@ impl FromCliStr for f64 {
     /| Parses finite IEEE-754 `f64` via `cx.str.parse_float`.
     @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): f64!str {
-        if raw.equals("nan", ignore_ascii_case: true)
-            or raw.equals("inf", ignore_ascii_case: true)
-            or raw.equals("+inf", ignore_ascii_case: true)
-            or raw.equals("-inf", ignore_ascii_case: true)
-            or raw.equals("infinity", ignore_ascii_case: true)
-            or raw.equals("+infinity", ignore_ascii_case: true)
-            or raw.equals("-infinity", ignore_ascii_case: true) {
+        if raw.equals("nan", ignore_ascii_case=true)
+            or raw.equals("inf", ignore_ascii_case=true)
+            or raw.equals("+inf", ignore_ascii_case=true)
+            or raw.equals("-inf", ignore_ascii_case=true)
+            or raw.equals("infinity", ignore_ascii_case=true)
+            or raw.equals("+infinity", ignore_ascii_case=true)
+            or raw.equals("-infinity", ignore_ascii_case=true) {
             return .Err("non-finite floating-point literal is not permitted");
         }
         return match str.parse_float[f64](raw) {
@@ -4588,13 +4596,13 @@ impl FromCliStr for SocketAddr {
 
 impl FromCliStr for ColorChoice {
     /| Parses `"auto"`, `"always"`, or `"never"` (ASCII case-insensitive).
-    @std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
     pub fn parse_cli_str(raw: str, /): ColorChoice!str {
-        if raw.equals("auto", ignore_ascii_case: true) {
+        if raw.equals("auto", ignore_ascii_case=true) {
             return .Ok(.Auto);
-        } else if raw.equals("always", ignore_ascii_case: true) {
+        } else if raw.equals("always", ignore_ascii_case=true) {
             return .Ok(.Always);
-        } else if raw.equals("never", ignore_ascii_case: true) {
+        } else if raw.equals("never", ignore_ascii_case=true) {
             return .Ok(.Never);
         }
         return .Err("expected color policy: `auto`, `always`, or `never`");
@@ -4622,12 +4630,11 @@ impl[T: FromCliStr] FromCliStr for T? {
 
 // --------- Typo OSA, Schema Validation & Completions ----------
 /| Computes restricted Damerau–Levenshtein (Optimal String Alignment) distance in `195 B` of stack memory (`0` heap).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 pub fn damerau_levenshtein_osa(
     lhs: str,
     rhs: str,
-    /,
-    *,
+    /, *,
     max_dist: u8 = MAX_TYPO_DIST,
 ): u8 {
     let lhs_b: &[u8] = lhs.as_bytes();
@@ -4719,12 +4726,11 @@ pub fn damerau_levenshtein_osa(
 }
 
 /| Returns the closest candidate in `candidates` within `max_dist` (`1` for `<= 3`-byte tokens) using `damerau_levenshtein_osa`.
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 pub fn suggest_closest_token(
     unknown: str,
     candidates: &[str],
-    /,
-    *,
+    /, *,
     max_dist: u8 = MAX_TYPO_DIST,
 ): str? {
     if unknown.is_empty() or unknown.len() > MAX_FLAG_LEN {
@@ -4741,7 +4747,7 @@ pub fn suggest_closest_token(
     var idx = 0_usize;
     while idx < candidates.len() {
         let cand: str = candidates[idx];
-        let dist: u8 = damerau_levenshtein_osa(unknown, cand, max_dist: eff_max);
+        let dist: u8 = damerau_levenshtein_osa(unknown, cand, max_dist=eff_max);
         if dist < best_dist {
             best_dist = dist;
             best_cand = .Some(cand);
@@ -4752,7 +4758,7 @@ pub fn suggest_closest_token(
 }
 
 /| Validates `@cli_command`, `@cli_subcommand`, `@arg`, and `@flag` uniqueness, reserved flags, and alphabetical order in `MirVm`.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 pub comptime fn validate_cli_schema[T]() {
     const INFO: TypeInfo = @type_info[T]();
     var cmd_name: str = INFO.name;
@@ -4997,7 +5003,7 @@ pub comptime fn validate_cli_schema[T]() {
             }
             @compile_assert(
                 has_sub_attr,
-                "every variant of a @cli_command enum must carry @cli_subcommand(name: …)",
+                "every variant of a @cli_command enum must carry @cli_subcommand(name=…)",
             );
         }
     }
@@ -5008,7 +5014,7 @@ pub comptime fn validate_cli_schema[T]() {
 }
 
 /| Synthesizes and freezes the monochrome (or pre-colored) box-drawn `--help` card for `T` into `.rodata` at `comptime`.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 pub comptime fn render_help_text[T](*, color: bool = false): str {
     const INFO: TypeInfo = @type_info[T]();
 
@@ -5292,7 +5298,7 @@ pub comptime fn render_help_text[T](*, color: bool = false): str {
 }
 
 /| Synthesizes and freezes a complete `bash`, `zsh`, `fish`, or `pwsh` completion script for `T` into `.rodata`.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 pub comptime fn render_completions[T](comptime shell: ShellKind): str {
     const INFO: TypeInfo = @type_info[T]();
 
@@ -5573,7 +5579,7 @@ pub fn write_completions[T](out: &mut Writer, shell: ShellKind, /): unit!IoError
 
 // ------------- Zero-Alloc CLI Parser & Error I/O --------------
 /| Zero-allocation single-pass `argv` DFA (`raw_args[0]` = binary name, `raw_args[1..]` = CLI tokens).
-@std_cap_boundary(emits: [env], clears: [ffi, indirect_opaque, alloc, may_panic]) @no_alloc
+@std_cap_boundary(emits=[env], clears=[ffi, indirect_opaque, alloc, may_panic]) @no_alloc
 pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
     comptime {
         validate_cli_schema[T]();
@@ -5683,13 +5689,13 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
             comptime for var_info in EN_INFO.variants {
                 comptime if var_info.get_attr[CliSubcommandAttr]() is .Some(sub_attr)
                     and not sub_attr.hidden {
-                    let dist: u8 = damerau_levenshtein_osa(tok, sub_attr.name, max_dist: eff_max);
+                    let dist: u8 = damerau_levenshtein_osa(tok, sub_attr.name, max_dist=eff_max);
                     if dist < best_dist {
                         best_dist = dist;
                         best_sug = .Some(sub_attr.name);
                     }
                     comptime if sub_attr.alias is .Some(al_name) {
-                        let al_dist: u8 = damerau_levenshtein_osa(tok, al_name, max_dist: eff_max);
+                        let al_dist: u8 = damerau_levenshtein_osa(tok, al_name, max_dist=eff_max);
                         if al_dist < best_dist {
                             best_dist = al_dist;
                             best_sug = .Some(al_name);
@@ -5703,7 +5709,7 @@ pub fn parse_from_slice[T](raw_args: &[str], /): T!CliError {
 }
 
 /| Loads OS `argv` into `arena` via `cx.env.args_in` (plus borrowed `str`/`Path` `env` fallbacks) and delegates to `parse_from_slice`.
-@std_cap_boundary(emits: [env], clears: [unsafe_op, may_panic])
+@std_cap_boundary(emits=[env], clears=[unsafe_op, may_panic])
 pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
     var os_addr = 1_usize;
     var os_len = 0_usize;
@@ -5808,12 +5814,11 @@ pub fn parse_args[T](arena: &mut Arena, /): T!CliError {
 }
 
 /| Streams a `CliError` (`--help` card, `--version`, `--completions`, or monochrome error frame) with `0` heap allocations.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn write_cli_error(
     out: &mut Writer,
     err: &CliError,
-    /,
-    *,
+    /, *,
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
     let corner_tl: str = glyphs.CORNER_TL;
@@ -5906,14 +5911,13 @@ pub fn write_cli_error(
 
 // -------- Unified Diff, Patcher, Table, Diag & Widgets --------
 /| Renders a Histogram + linear-space Myers `O(ND)` unified diff (`cx/diff`) inside monochrome box borders.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 pub fn render_unified_diff(
     out: &mut Writer,
     file_path: str,
     old_src: str,
     new_src: str,
-    /,
-    *,
+    /, *,
     context_lines: usize = 3,
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
@@ -6054,7 +6058,7 @@ impl TransactionalPatcher {
     }
 
     /| Validates that `edits` are sorted and non-overlapping, then stages a deep arena copy for `file_path`.
-    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @std_cap_boundary(clears=[unsafe_op, may_panic])
     pub fn stage_edits(
         &mut self,
         file_path: str,
@@ -6066,7 +6070,7 @@ impl TransactionalPatcher {
         let arena: &mut Arena = unsafe {
             &mut self.arena_ptr.*
         };
-        let path_bytes: &mut [u8] = arena.alloc_slice[u8](file_path.len(), zeroed: false);
+        let path_bytes: &mut [u8] = arena.alloc_slice[u8](file_path.len(), zeroed=false);
         let src_path_b: &[u8] = file_path.as_bytes();
         var pi = 0_usize;
         while pi < src_path_b.len() and pi < path_bytes.len() {
@@ -6079,13 +6083,13 @@ impl TransactionalPatcher {
 
         let copied_edits: &mut [ByteTextEdit] = arena.alloc_slice[ByteTextEdit](
             edits.len(),
-            zeroed: false,
+            zeroed=false,
         );
         var ei = 0_usize;
         while ei < edits.len() and ei < copied_edits.len() {
             let orig: ByteTextEdit = edits[ei];
             let rep_b: &[u8] = orig.replacement.as_bytes();
-            let rep_dst: &mut [u8] = arena.alloc_slice[u8](rep_b.len(), zeroed: false);
+            let rep_dst: &mut [u8] = arena.alloc_slice[u8](rep_b.len(), zeroed=false);
             var ri = 0_usize;
             while ri < rep_b.len() and ri < rep_dst.len() {
                 rep_dst[ri] = rep_b[ri];
@@ -6124,7 +6128,7 @@ impl TransactionalPatcher {
     }
 
     /| Applies sorted, non-overlapping `edits` to `source` in a single `arena` allocation, verifying UTF-8 boundaries.
-    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @std_cap_boundary(clears=[unsafe_op, may_panic])
     pub fn apply_in_memory(
         arena: &mut Arena,
         source: str,
@@ -6173,8 +6177,8 @@ impl TransactionalPatcher {
             return .Ok(source);
         }
 
-        let out_buf: &mut [u8] = arena.try_alloc_slice[u8](total_out, zeroed: false) catch {
-            return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Write)));
+        let out_buf: &mut [u8] = arena.try_alloc_slice[u8](total_out, zeroed=false) catch {
+            return .Err(.Io(IoError.from_kind(.OutOfMemory, op=.Write)));
         };
         var src_cursor = 0_usize;
         var dst_cursor = 0_usize;
@@ -6223,8 +6227,7 @@ impl TransactionalPatcher {
         file_path: str,
         old_src: str,
         new_src: str,
-        /,
-        *,
+        /, *,
         context_lines: usize = 3,
         caps: TermCaps = TermCaps { .. },
     ): unit!IoError {
@@ -6234,13 +6237,13 @@ impl TransactionalPatcher {
             file_path,
             old_src,
             new_src,
-            context_lines: context_lines,
-            caps: caps,
+            context_lines=,
+            caps=,
         );
     }
 
     /| Validates and materializes all staged patches in memory before publishing each file via `cx.fs.write_atomic`.
-    @std_cap_boundary(clears: [unsafe_op, may_panic])
+    @std_cap_boundary(clears=[unsafe_op, may_panic])
     pub fn commit_atomic(own self): unit!PatchError {
         let arena: &mut Arena = unsafe {
             &mut self.arena_ptr.*
@@ -6273,13 +6276,12 @@ impl TransactionalPatcher {
 }
 
 /| Streams an auto-sized monochrome Unicode box table (`MAX_TABLE_COLS = 16`) with ANSI-stripped alignment and `…` clamping.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn render_box_table(
     out: &mut Writer,
     columns: &[ColumnSpec],
     rows: &[&[str]],
-    /,
-    *,
+    /, *,
     title: str? = .None,
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
@@ -6480,12 +6482,11 @@ pub fn render_box_table(
 }
 
 /| Streams a multi-span monochrome diagnostic with `8`-lane non-crossing vertical bridges and `0` heap allocations.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn render_diagnostic(
     out: &mut Writer,
     report: &DiagReportView,
-    /,
-    *,
+    /, *,
     caps: TermCaps = TermCaps { .. },
 ): unit!IoError {
     let accent: Style = severity_style(report.severity);
@@ -6775,12 +6776,11 @@ pub fn render_diagnostic(
 
 // -------- Console Widgets, Live Progress & Raw Prompts --------
 /| Streams a monochrome Unicode + ANSI banner (`HalfBlock` `▄`/`▀`/`█` + APCA contrast, `Box`, or `Rule`) with `0` heap allocs.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn write_banner(
     out: &mut Writer,
     title: str,
-    /,
-    *,
+    /, *,
     subtitle: str = "",
     preset: BannerStyle = .HalfBlock,
     accent: Style = S.BOLD,
@@ -7009,12 +7009,11 @@ pub fn write_banner(
 }
 
 /| Streams `content` inside monochrome Unicode borders (`Rounded`, `Standard`, `Heavy`, `Double`, `None`) supporting `{hr}` dividers.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn write_box(
     out: &mut Writer,
     content: str,
-    /,
-    *,
+    /, *,
     title: str = "",
     options: BoxOptions = BoxOptions { .. },
     caps: TermCaps = TermCaps { .. },
@@ -7195,13 +7194,12 @@ pub fn write_box(
 }
 
 /| Streams a structured monochrome badge log line (`✓`, `•`, `▸`, `⚠\u{FE0E}`, `✗`) with optional dimmed timestamp and scope.
-@std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
 pub fn write_log(
     out: &mut Writer,
     level: LogLevel,
     message: str,
-    /,
-    *,
+    /, *,
     scope: str = "",
     timestamp: str = "",
     caps: TermCaps = TermCaps { .. },
@@ -7237,18 +7235,20 @@ pub fn write_log(
 
 impl ProgressBarGuard {
     /| Starts a `@linear` `40 Hz` `1/8`-block live progress bar (`stdout` `fd = 1` or `stderr` `fd = 2`) with `0` heap allocs.
-    @std_cap_boundary(emits: [clock, env, fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[clock, env, fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc @must_use
     pub fn start(
         total: u64,
-        /,
-        *,
+        /, *,
         message: str = "",
         fd: i32 = 2,
         bar_style: Style = S.BR.CYAN,
@@ -7282,7 +7282,7 @@ impl ProgressBarGuard {
     }
 
     /| Formats `self`'s live progress frame (`<= term_cols` visible columns) into `fw`.
-    @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
     fn write_progress_frame(&self, fw: &mut Writer, /): unit!IoError {
         let term_cols: usize = if self.caps.width_cols == 0_u16 => 80_usize
             else self.caps.width_cols as usize;
@@ -7382,17 +7382,17 @@ impl ProgressBarGuard {
                         ansi.write_fmt(
                             &mut stats_w,
                             f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}% {S.DIM(f"ETA {eta_secs}s")})",
-                            caps: self.caps,
+                            caps=self.caps,
                         )?;
                     } else {
                         ansi.write_fmt(
                             &mut stats_w,
                             f" {S.BOLD(clamped_cur)}/{self.total} ({pct_whole}.{pct_frac}%)",
-                            caps: self.caps,
+                            caps=self.caps,
                         )?;
                     }
                 } else {
-                    ansi.write_fmt(&mut stats_w, f" {S.BOLD(self.current)}", caps: self.caps)?;
+                    ansi.write_fmt(&mut stats_w, f" {S.BOLD(self.current)}", caps=self.caps)?;
                 }
                 if str.from_utf8(stats_sw.written()) is .Ok(stats_str) {
                     _ = write_truncated_cell(
@@ -7409,13 +7409,16 @@ impl ProgressBarGuard {
     }
 
     /| Renders one `<= 512 B` stack progress frame via `ansi.write_fmt(…, caps: self.caps)` into `LiveIndicatorSlot`.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     fn render_live_frame(&mut self, now: Instant, force_hide: bool, /): unit!IoError {
         var frame_storage: [u8; 512] = [0_u8; 512];
         var sw = SliceWriter.new(&mut frame_storage);
@@ -7434,13 +7437,16 @@ impl ProgressBarGuard {
     }
 
     /| Updates `self.current` to `pos`, recomputing 64-bit integer fixed-point EWMA throughput and throttling redraws to `40 Hz`.
-    @std_cap_boundary(emits: [clock, fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[clock, fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc
     pub fn set_position(&mut self, pos: u64, /): unit!IoError {
         let next_pos: u64 = if self.total > 0_u64 and pos > self.total => self.total else pos;
@@ -7487,13 +7493,16 @@ impl ProgressBarGuard {
     }
 
     /| Updates the inline prefix message (`<= 96 B`) and triggers a `40 Hz`-throttled redraw.
-    @std_cap_boundary(emits: [clock, fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[clock, fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc
     pub fn set_message(&mut self, message: str, /): unit!IoError {
         self.msg_len = store_inline_label(&mut self.msg_buf, message);
@@ -7509,13 +7518,16 @@ impl ProgressBarGuard {
     }
 
     /| Clears the live progress bar and optionally emits a `✓`/`✗` summary line (`0` heap allocations).
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc
     pub fn finish(
         own self,
@@ -7557,18 +7569,20 @@ impl Scoped for ProgressBarGuard {
 
 impl ThrobberGuard {
     /| Starts a `@linear` indeterminate Braille / Windmill throbber (`FRAMES_STANDARD` by default, `--sim` deterministic).
-    @std_cap_boundary(emits: [clock, env, fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[clock, env, fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc @must_use
     pub fn start(
         message: str,
-        /,
-        *,
+        /, *,
         frames: &[str] = &FRAMES_STANDARD,
         fd: i32 = 2,
         style: Style = S.BOLD | S.CYAN,
@@ -7600,7 +7614,7 @@ impl ThrobberGuard {
     }
 
     /| Formats `self`'s live throbber frame (`<= term_cols` visible columns) into `fw`.
-    @std_cap_boundary(clears: [alloc, indirect_opaque, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, indirect_opaque, may_panic]) @no_alloc
     fn write_throbber_frame(&self, fw: &mut Writer, /): unit!IoError {
         let term_cols: usize = if self.caps.width_cols == 0_u16 => 80_usize
             else self.caps.width_cols as usize;
@@ -7622,21 +7636,24 @@ impl ThrobberGuard {
             0_usize
         };
         if label.is_empty() or avail_label_cols == 0_usize {
-            return ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)}", caps: self.caps);
+            return ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)}", caps=self.caps);
         }
-        ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)} ", caps: self.caps)?;
+        ansi.write_fmt(&mut fw.*, f"{self.spinner_style(glyph)} ", caps=self.caps)?;
         _ = write_truncated_cell(&mut fw.*, label, avail_label_cols, Style.PLAIN, self.caps)?;
         return .Ok(());
     }
 
     /| Formats and publishes the current throbber frame into `LiveIndicatorSlot`.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     fn render_live_frame(&mut self, now: Instant, force_hide: bool, /): unit!IoError {
         var frame_storage: [u8; 512] = [0_u8; 512];
         var sw = SliceWriter.new(&mut frame_storage);
@@ -7655,13 +7672,16 @@ impl ThrobberGuard {
     }
 
     /| Advances the throbber frame deterministically from `Instant.now()` (`>= 80 ms` cadence) with optional new `message`.
-    @std_cap_boundary(emits: [clock, fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[clock, fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc
     pub fn tick(&mut self, *, message: str? = .None): unit!IoError {
         if message is .Some(new_msg) {
@@ -7687,13 +7707,16 @@ impl ThrobberGuard {
     }
 
     /| Clears the transient throbber line and emits a final `✓`/`✗` summary line when `final_message` is non-empty.
-    @std_cap_boundary(emits: [fs, blocking_sync], clears: [
-        ffi,
-        unsafe_op,
-        alloc,
-        may_panic,
-        indirect_opaque,
-    ])
+    @std_cap_boundary(
+        emits=[fs, blocking_sync],
+        clears=[
+            ffi,
+            unsafe_op,
+            alloc,
+            may_panic,
+            indirect_opaque,
+        ],
+    )
     @no_alloc
     pub fn finish(
         own self,
@@ -7734,13 +7757,16 @@ impl Scoped for ThrobberGuard {
 }
 
 /| Reads a single decoded [KeyEvent] (or `.Ok(.None)` on `timeout_ms >= 0` expiry) without `ncurses` or `libc`.
-@std_cap_boundary(emits: [env, fs, blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    indirect_opaque,
-])
+@std_cap_boundary(
+    emits=[env, fs, blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ],
+)
 @no_alloc
 pub fn read_key(
     *,
@@ -7755,18 +7781,20 @@ pub fn read_key(
 }
 
 /| Prompts the user for a boolean `y`/`n` confirmation (`Enter` accepts `default_val` when `.Some(_)`).
-@std_cap_boundary(emits: [env, fs, blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    indirect_opaque,
-])
+@std_cap_boundary(
+    emits=[env, fs, blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ],
+)
 @no_alloc
 pub fn confirm(
     question: str,
-    /,
-    *,
+    /, *,
     default_val: bool? = .Some(true),
     caps: TermCaps? = .None,
 ): bool!PromptError {
@@ -7781,7 +7809,7 @@ pub fn confirm(
         ansi.write_fmt(
             &mut ew,
             f"{(S.BOLD | S.CYAN)(glyphs.POINTER)} {S.BOLD(question)} {S.DIM(hint)} ",
-            caps: resolved_caps,
+            caps=resolved_caps,
         ) catch |io_e| {
             err_lock.release();
             return .Err(.Io(io_e));
@@ -7790,7 +7818,7 @@ pub fn confirm(
     }
 
     loop {
-        let next_ev: KeyEvent? = match read_key(caps: .Some(resolved_caps)) {
+        let next_ev: KeyEvent? = match read_key(caps=.Some(resolved_caps)) {
             .Ok(ev_opt) => ev_opt,
             .Err(.NonInteractiveEof) => {
                 if default_val is .Some(def_ans) {
@@ -7848,8 +7876,7 @@ pub fn confirm(
 /| Prompts for a single-line UTF-8 string with `Backspace`, `placeholder`, and `default_val` support.
 pub fn prompt_input(
     label: str,
-    /,
-    *,
+    /, *,
     default_val: str = "",
     placeholder: str = "",
     caps: TermCaps? = .None,
@@ -7861,15 +7888,15 @@ pub fn prompt_input(
         ansi.write_fmt(
             &mut ew,
             f"{(S.BOLD | S.CYAN)(glyphs.POINTER)} {S.BOLD(label)}",
-            caps: resolved_caps,
+            caps=resolved_caps,
         ) catch |io_e| {
             err_lock.release();
             return .Err(.Io(io_e));
         };
         if not default_val.is_empty() {
-            ansi.write_fmt(&mut ew, f" {S.DIM(f"({default_val})")}", caps: resolved_caps) catch {};
+            ansi.write_fmt(&mut ew, f" {S.DIM(f"({default_val})")}", caps=resolved_caps) catch {};
         } else if not placeholder.is_empty() {
-            ansi.write_fmt(&mut ew, f" {S.DIM(f"<{placeholder}>")}", caps: resolved_caps) catch {};
+            ansi.write_fmt(&mut ew, f" {S.DIM(f"<{placeholder}>")}", caps=resolved_caps) catch {};
         }
         ew.write_all(b": ") catch {};
         err_lock.flush_and_release()?;
@@ -7877,7 +7904,7 @@ pub fn prompt_input(
 
     var out = String.with_capacity(64_usize);
     loop {
-        let next_ev: KeyEvent? = match read_key(caps: .Some(resolved_caps)) {
+        let next_ev: KeyEvent? = match read_key(caps=.Some(resolved_caps)) {
             .Ok(ev_opt) => ev_opt,
             .Err(.NonInteractiveEof) => {
                 if not out.is_empty() {
@@ -7955,15 +7982,14 @@ pub fn prompt_input(
 /| Prompts for a typed [FromCliStr] value (`retry` on interactive TTY, `.Err(.InvalidInput)` on non-TTY stream).
 pub fn prompt_parsed[T: FromCliStr](
     label: str,
-    /,
-    *,
+    /, *,
     default_val: own T? = .None,
     caps: TermCaps? = .None,
 ): T!PromptError {
     let resolved_caps: TermCaps = caps orelse TermCaps.detect(2);
     let stdin_is_tty: bool = is_prompt_stdin_tty(caps);
     loop {
-        let raw_line: String = match prompt_input(label, caps: .Some(resolved_caps)) {
+        let raw_line: String = match prompt_input(label, caps=.Some(resolved_caps)) {
             .Ok(val_s) => val_s,
             .Err(.NonInteractiveEof) => {
                 if (&default_val) is .Some(_) {
@@ -7989,7 +8015,7 @@ pub fn prompt_parsed[T: FromCliStr](
             .Err(reason) => {
                 var err_lock: StdoutLock = stderr_locked();
                 var ew: Writer = err_lock.writer().as_writer();
-                write_log(&mut ew, .Error, reason, caps: resolved_caps) catch {};
+                write_log(&mut ew, .Error, reason, caps=resolved_caps) catch {};
                 err_lock.flush_and_release()?;
                 if not resolved_caps.is_tty or not stdin_is_tty {
                     return .Err(.InvalidInput("failed to parse non-interactive prompt input"));
@@ -8002,8 +8028,7 @@ pub fn prompt_parsed[T: FromCliStr](
 /| Prompts for a secret password string without terminal echo, zeroizing the intermediate stack buffer on exit.
 pub fn password(
     label: str,
-    /,
-    *,
+    /, *,
     mask_char: char? = .None,
     caps: TermCaps? = .None,
 ): String!PromptError {
@@ -8014,7 +8039,7 @@ pub fn password(
         ansi.write_fmt(
             &mut ew,
             f"{(S.BOLD | S.CYAN)(glyphs.POINTER)} {S.BOLD(label)}: ",
-            caps: resolved_caps,
+            caps=resolved_caps,
         ) catch |io_e| {
             err_lock.release();
             return .Err(.Io(io_e));
@@ -8027,7 +8052,7 @@ pub fn password(
     defer zeroize_secret_bytes(&mut secret_buf);
 
     loop {
-        let next_ev: KeyEvent? = match read_key(caps: .Some(resolved_caps)) {
+        let next_ev: KeyEvent? = match read_key(caps=.Some(resolved_caps)) {
             .Ok(ev_opt) => ev_opt,
             .Err(.NonInteractiveEof) => {
                 if secret_len > 0_usize {
@@ -8119,19 +8144,21 @@ pub fn password(
 }
 
 /| Interactive single-choice menu returning the selected `0`-based index into `items` (`0` heap allocations).
-@std_cap_boundary(emits: [env, fs, blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    indirect_opaque,
-])
+@std_cap_boundary(
+    emits=[env, fs, blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ],
+)
 @no_alloc
 pub fn select(
     label: str,
     items: &[str],
-    /,
-    *,
+    /, *,
     initial: usize = 0,
     page_size: usize = 10,
     caps: TermCaps? = .None,
@@ -8151,12 +8178,12 @@ pub fn select(
             ansi.write_fmt(
                 &mut ew,
                 f"\r\x1B[2K{(S.BOLD | S.CYAN)(glyphs.POINTER)} {S.BOLD(label)}: {(S.BOLD | S.GREEN)(cur_item)}",
-                caps: resolved_caps,
+                caps=resolved_caps,
             ) catch {};
             err_lock.flush_and_release()?;
         }
 
-        let next_ev: KeyEvent? = read_key(caps: .Some(resolved_caps))?;
+        let next_ev: KeyEvent? = read_key(caps=.Some(resolved_caps))?;
         let ev: KeyEvent = next_ev orelse continue;
         if ev.mods.ctrl {
             if ev.code == .Char('c') {
@@ -8210,20 +8237,22 @@ pub fn select(
 }
 
 /| Interactive multi-choice checklist writing selections into `selected_out` and returning the selected count (`0` heap allocs).
-@std_cap_boundary(emits: [env, fs, blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    indirect_opaque,
-])
+@std_cap_boundary(
+    emits=[env, fs, blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        indirect_opaque,
+    ],
+)
 @no_alloc
 pub fn multi_select(
     label: str,
     items: &[str],
     selected_out: &mut [bool],
-    /,
-    *,
+    /, *,
     min_selected: usize = 0,
     max_selected: usize = usize.MAX,
     page_size: usize = 10,
@@ -8267,12 +8296,12 @@ pub fn multi_select(
             ansi.write_fmt(
                 &mut ew,
                 f"\r\x1B[2K{(S.BOLD | S.CYAN)(glyphs.POINTER)} {S.BOLD(label)} ({selected_count}): {mark} {cur_item}",
-                caps: resolved_caps,
+                caps=resolved_caps,
             ) catch {};
             err_lock.flush_and_release()?;
         }
 
-        let next_ev: KeyEvent? = read_key(caps: .Some(resolved_caps))?;
+        let next_ev: KeyEvent? = read_key(caps=.Some(resolved_caps))?;
         let ev: KeyEvent = next_ev orelse continue;
         if ev.mods.ctrl {
             if ev.code == .Char('c') {
@@ -8371,43 +8400,43 @@ pub fn multi_select(
 // ---------------------------------------- TESTS ----------------------------------------
 /| Demo build command struct exercising `@flag`, `@arg`, `env` fallback, and positional parsing.
 @derive(Copy, Equatable, Clone, Debug)
-@cli_command(name: "corex-demo", version: "0.2.0", about: "Demo zero-alloc CLI")
+@cli_command(name="corex-demo", version="0.2.0", about="Demo zero-alloc CLI")
 struct DemoBuildOpts {
     /| Toggleable ANSI color switch (`--[no-]color`, `-c`).
-    @flag(short: 'c', long: "color", help: "Enable ANSI colors", negatable: true)
+    @flag(short='c', long="color", help="Enable ANSI colors", negatable=true)
     color: bool = true,
     /| Worker thread count (`-j`, `--jobs`, `COREX_TEST_JOBS`).
-    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker count", env: "COREX_TEST_JOBS")
+    @arg(short='j', long="jobs", value_name="N", help="Worker count", env="COREX_TEST_JOBS")
     jobs: u16 = 4,
     /| Optional output path (`-o`, `--output`).
-    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output artifact path")
+    @arg(short='o', long="output", value_name="PATH", help="Output artifact path")
     output: Path? = .None,
     /| Quiet mode switch (`-q`, `--quiet`).
-    @flag(short: 'q', long: "quiet", help: "Suppress non-error output")
+    @flag(short='q', long="quiet", help="Suppress non-error output")
     quiet: bool = false,
     /| Countable verbosity level (`-v`, `--verbose`).
-    @flag(short: 'v', long: "verbose", help: "Verbosity count")
+    @flag(short='v', long="verbose", help="Verbosity count")
     verbose: u8 = 0,
     /| Required positional entry file (`<INPUT>`).
-    @arg(value_name: "INPUT", help: "Entry source file", positional: true, required: true)
+    @arg(value_name="INPUT", help="Entry source file", positional=true, required=true)
     input: str = "",
 }
 
 /| Demo fieldless subcommand router enum exercising `@cli_subcommand` and `alias`.
 @derive(Copy, Equatable, Clone, Debug)
-@cli_command(name: "corex-sub", version: "0.2.0", about: "Subcommand router demo")
+@cli_command(name="corex-sub", version="0.2.0", about="Subcommand router demo")
 enum DemoSubCmd: u8 {
     /| Statistical benchmark subcommand (`bench`, `b`).
-    @cli_subcommand(name: "bench", alias: "b", about: "Run MAD benchmarks")
+    @cli_subcommand(name="bench", alias="b", about="Run MAD benchmarks")
     Bench = 0,
     /| Workspace build subcommand (`build`).
-    @cli_subcommand(name: "build", about: "Compile workspace")
+    @cli_subcommand(name="build", about="Compile workspace")
     Build = 1,
     /| Fast check subcommand (`check`, `c`).
-    @cli_subcommand(name: "check", alias: "c", about: "Type-check and SAST verify")
+    @cli_subcommand(name="check", alias="c", about="Type-check and SAST verify")
     Check = 2,
     /| Test runner subcommand (`test`, `t`).
-    @cli_subcommand(name: "test", alias: "t", about: "Execute test suite")
+    @cli_subcommand(name="test", alias="t", about="Execute test suite")
     Test = 3,
 }
 
@@ -8415,43 +8444,67 @@ enum DemoSubCmd: u8 {
 @derive(Copy, Equatable, Clone, Debug)
 struct DemoRunPayload {
     /| Release optimization flag (`-r`, `--release`, `COREX_TEST_RUN_REL`).
-    @flag(short: 'r', long: "release", help: "Optimize binary", env: "COREX_TEST_RUN_REL", negatable: true,)
+    @flag(
+        short='r',
+        long="release",
+        help="Optimize binary",
+        env="COREX_TEST_RUN_REL",
+        negatable=true,
+    )
     release: bool = false,
     /| 128-bit execution trace seed (`-s`, `--seed128`) exercising `16 B`-aligned payload storage.
-    @arg(short: 's', long: "seed128", value_name: "SEED", help: "128-bit seed")
+    @arg(short='s', long="seed128", value_name="SEED", help="128-bit seed")
     seed128: u128 = 0,
     /| Execution thread limit (`-t`, `--threads`, `COREX_TEST_RUN_THREADS`).
-    @arg(short: 't', long: "threads", value_name: "N", help: "Worker threads", env: "COREX_TEST_RUN_THREADS",)
+    @arg(
+        short='t',
+        long="threads",
+        value_name="N",
+        help="Worker threads",
+        env="COREX_TEST_RUN_THREADS",
+    )
     threads: u32 = 0,
     /| Countable verbosity switch (`-v`, `--verbose`) supporting `--verbose=<N>`.
-    @flag(short: 'v', long: "verbose", help: "Verbosity count")
+    @flag(short='v', long="verbose", help="Verbosity count")
     verbose: u8 = 0,
     /| Required positional script target (`<SCRIPT>`).
-    @arg(value_name: "SCRIPT", help: "Target script", positional: true, required: true)
+    @arg(value_name="SCRIPT", help="Target script", positional=true, required=true)
     script: str = "",
 }
 
 /| Demo command struct exercising `parse_args` arena `env` fallbacks on option and positional fields.
 @derive(Copy, Equatable, Clone, Debug)
-@cli_command(name: "corex-env", version: "0.4.0", about: "Arena env fallback demo")
+@cli_command(name="corex-env", version="0.4.0", about="Arena env fallback demo")
 struct DemoEnvArgsOpts {
     /| Optional output path (`-o`, `--output`, `COREX_TEST_OUT_PATH`).
-    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output path", env: "COREX_TEST_OUT_PATH",)
+    @arg(
+        short='o',
+        long="output",
+        value_name="PATH",
+        help="Output path",
+        env="COREX_TEST_OUT_PATH",
+    )
     output: Path? = .None,
     /| Required positional input (`<INPUT>`, `COREX_TEST_POS_INPUT`).
-    @arg(value_name: "INPUT", help: "Entry source", env: "COREX_TEST_POS_INPUT", positional: true, required: true,)
+    @arg(
+        value_name="INPUT",
+        help="Entry source",
+        env="COREX_TEST_POS_INPUT",
+        positional=true,
+        required=true,
+    )
     input: str = "",
 }
 
 /| Demo subcommand enum mixing fieldless and struct-payload variants.
 @derive(Copy, Equatable, Clone, Debug)
-@cli_command(name: "corex-rich", version: "0.3.0", about: "Payload subcommand router")
+@cli_command(name="corex-rich", version="0.3.0", about="Payload subcommand router")
 enum DemoRichCmd {
     /| Clean build artifacts (`clean`).
-    @cli_subcommand(name: "clean", about: "Remove build directory")
+    @cli_subcommand(name="clean", about="Remove build directory")
     Clean,
     /| Compile and execute script (`run`, `r`).
-    @cli_subcommand(name: "run", alias: "r", about: "Execute script")
+    @cli_subcommand(name="run", alias="r", about="Execute script")
     Run(DemoRunPayload),
 }
 
@@ -8741,7 +8794,7 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
     ];
     let row0: [str; 3] = ["lexer_simd_very_long_name", "1.24 ms", "PASS"];
     let rows: [&[str]; 1] = [&row0];
-    assert(render_box_table(&mut tbl_writer, &cols, &rows, title: .Some("Bench")) is .Ok(_));
+    assert(render_box_table(&mut tbl_writer, &cols, &rows, title=.Some("Bench")) is .Ok(_));
     let tbl_text: str = str.from_utf8(tbl_sw.written()) catch "";
     assert(tbl_text.contains("lexer_sim…"));
     assert(tbl_text.contains("  1.24 ms"));
@@ -8770,7 +8823,7 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
             "eof.cx",
             "hello",
             "hello\n",
-            caps: TermCaps.NONE,
+            caps=TermCaps.NONE,
         ) is .Ok(_),
     );
     let eof_nl_text: str = str.from_utf8(eof_nl_sw.written()) catch "";
@@ -8802,19 +8855,19 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
         write_banner(
             &mut widget_w,
             "CoreX Toolchain",
-            subtitle: "v0.0.1",
-            preset: .HalfBlock,
-            accent: S.BG.BLUE,
-            caps: mono_caps,
+            subtitle="v0.0.1",
+            preset=.HalfBlock,
+            accent=S.BG.BLUE,
+            caps=mono_caps,
         ) is .Ok(_),
     );
     assert(
         write_box(
             &mut widget_w,
             "Stage 0 ready\n{hr}\nStage 1 ready",
-            title: "Pipeline",
-            options: BoxOptions { border: .Heavy, .. },
-            caps: mono_caps,
+            title="Pipeline",
+            options=BoxOptions { border: .Heavy, .. },
+            caps=mono_caps,
         ) is .Ok(_),
     );
     assert(
@@ -8822,9 +8875,9 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
             &mut widget_w,
             .Warn,
             "strict mode active",
-            scope: "sast",
-            timestamp: "12:00:00",
-            caps: mono_caps,
+            scope="sast",
+            timestamp="12:00:00",
+            caps=mono_caps,
         ) is .Ok(_),
     );
     let widget_text: str = str.from_utf8(widget_sw.written()) catch "";
@@ -8836,43 +8889,60 @@ test "cli monochrome diagnostic 8_lane bridges box_table diff patcher and spinne
     assert(widget_text.contains(glyphs.WARN));
 
     // Non-TTY `ProgressBarGuard` & `ThrobberGuard` clean degradation (`0` intermediate `\r`, single summary):
-    var pb = ProgressBarGuard.start(10_u64, message: "Compiling", caps: .Some(mono_caps));
+    var pb = ProgressBarGuard.start(10_u64, message="Compiling", caps=.Some(mono_caps));
     assert(pb.inc(5_u64) is .Ok(_));
     assert((own pb).finish_and_clear() is .Ok(_));
 
-    var th = ThrobberGuard.start("Linking", frames: &FRAMES_WINDMILL, caps: .Some(mono_caps));
+    var th = ThrobberGuard.start("Linking", frames=&FRAMES_WINDMILL, caps=.Some(mono_caps));
     assert(th.tick() is .Ok(_));
     assert((own th).finish_and_clear() is .Ok(_));
 }
 
 /| Declarative `@cli_command` v2 fixture exercising `short_alias`, `default_missing`, `choices`, `examples`, and `controls`.
 @derive(Copy, Equatable, Clone, Debug)
-@cli_command(name: "corex-v2", version: "0.2.0", about: "Run {cmd}", subtitle: "Flow {cmd}", banner: .Rule, notice: "Fast {cmd}", controls: &[
-    ("Ctrl+C", "Abort active prompt"),
-    ("Up/Down", "Navigate menu"),
-], examples: &[("{cmd} -nt --context=5", "Run {cmd}")], epilog: "Report {cmd} issues.", intermixed: false,)
+@cli_command(
+    name="corex-v2",
+    version="0.2.0",
+    about="Run {cmd}",
+    subtitle="Flow {cmd}",
+    banner=.Rule,
+    notice="Fast {cmd}",
+    controls=&[
+        ("Ctrl+C", "Abort active prompt"),
+        ("Up/Down", "Navigate menu"),
+    ],
+    examples=&[("{cmd} -nt --context=5", "Run {cmd}")],
+    epilog="Report {cmd} issues.",
+    intermixed=false,
+)
 struct DemoV2Opts {
     /| Optional context lines (`--context[=N]`, bare `--context` → `3`).
-    @arg(short: 'C', long: "context", value_name: "N", help: "Context lines", default_missing: "3")
+    @arg(short='C', long="context", value_name="N", help="Context lines", default_missing="3")
     context_lines: u16? = .None,
     /| Output format restricted to `choices`.
-    @arg(short: 'f', long: "format", value_name: "FMT", help: "Output format", choices: &[
-        "json",
-        "table",
-        "csv",
-    ],)
+    @arg(
+        short='f',
+        long="format",
+        value_name="FMT",
+        help="Output format",
+        choices=&[
+            "json",
+            "table",
+            "csv",
+        ],
+    )
     format: str = "table",
     /| No-trace multi-char short alias (`-nt`, `--no-trace`).
-    @flag(short_alias: "nt", long: "no-trace", help: "Disable trace emission")
+    @flag(short_alias="nt", long="no-trace", help="Disable trace emission")
     no_trace: bool = false,
     /| Counted verbosity (`-v` / `-vvv`).
-    @flag(short: 'v', long: "verbose", help: "Verbosity level")
+    @flag(short='v', long="verbose", help="Verbosity level")
     verbose: u8 = 0,
     /| Signed integer offset positional testing negative numbers (`-42`).
-    @arg(value_name: "OFFSET", help: "Signed offset", positional: true)
+    @arg(value_name="OFFSET", help="Signed offset", positional=true)
     offset: i32 = 0,
     /| Trailing positional argument capturing unparsed flag-like token under `intermixed: false`.
-    @arg(value_name: "EXTRA", help: "Extra arg", positional: true)
+    @arg(value_name="EXTRA", help="Extra arg", positional=true)
     extra: str = "",
 }
 
@@ -8938,7 +9008,7 @@ test "cli v2 short_alias default_missing choices intermixed comptime_examples an
     assert(mono_help.contains("corex-v2 -nt --context=5"));
     assert(not mono_help.contains("{cmd}"));
 
-    let colored_help: str = comptime render_help_text[DemoV2Opts](color: true);
+    let colored_help: str = comptime render_help_text[DemoV2Opts](color=true);
     assert(colored_help.contains("\x1B["));
 
     // Verify CSI, SS3, Alt+UTF-8, Kitty CSI-u, and `modifyOtherKeys` escape sequence decoding:
@@ -9271,8 +9341,8 @@ test "cli non_sgr_strip narrow_progress_ewma cjk_right_truncation and short_alia
     let narrow_caps = TermCaps { color_depth: .TrueColor, is_tty: false, width_cols: 14_u16, .. };
     var pb = ProgressBarGuard.start(
         100_u64,
-        message: "Compiling stdlib/cx/cli.cx",
-        caps: .Some(narrow_caps),
+        message="Compiling stdlib/cx/cli.cx",
+        caps=.Some(narrow_caps),
     );
     assert(pb.set_position(45_u64) is .Ok(_));
     {
@@ -9287,8 +9357,8 @@ test "cli non_sgr_strip narrow_progress_ewma cjk_right_truncation and short_alia
 
     let th = ThrobberGuard.start(
         "Linking stage1 compiler binary",
-        frames: &FRAMES_WINDMILL,
-        caps: .Some(narrow_caps),
+        frames=&FRAMES_WINDMILL,
+        caps=.Some(narrow_caps),
     );
     {
         var th_sw = SliceWriter.new(&mut scratch);
@@ -9312,7 +9382,7 @@ test "cli non_sgr_strip narrow_progress_ewma cjk_right_truncation and short_alia
         ];
         let cjk_row0: [str; 2] = ["甲乙丙丁", "测试数据"];
         let cjk_rows: [&[str]; 1] = [&cjk_row0];
-        assert(render_box_table(&mut cjk_w, &cjk_cols, &cjk_rows, caps: TermCaps.NONE) is .Ok(_));
+        assert(render_box_table(&mut cjk_w, &cjk_cols, &cjk_rows, caps=TermCaps.NONE) is .Ok(_));
         let cjk_tbl: str = str.from_utf8(cjk_sw.written()) catch "";
         var expected_row_w = 0_usize;
         for tbl_line in cjk_tbl.lines() {
@@ -9333,9 +9403,9 @@ test "cli non_sgr_strip narrow_progress_ewma cjk_right_truncation and short_alia
             write_box(
                 &mut box_w,
                 "测试数据",
-                title: "你好世界",
-                options: BoxOptions { width: 8_u16, title_align: .Right, content_align: .Right, .. },
-                caps: TermCaps.NONE,
+                title="你好世界",
+                options=BoxOptions { width: 8_u16, title_align: .Right, content_align: .Right, .. },
+                caps=TermCaps.NONE,
             ) is .Ok(_),
         );
         let cjk_box: str = str.from_utf8(box_sw.written()) catch "";

@@ -413,7 +413,7 @@ fn wy_mix(lhs: u64, rhs: u64, /): u64 {
 }
 
 /| Reads an unaligned little-endian `u64` from `ptr` safely across all architectures.
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
 fn wy_read_u64_le(ptr: *u8, /): u64 {
     var raw: [u8; 8] = [0_u8; 8];
     unsafe {
@@ -423,7 +423,7 @@ fn wy_read_u64_le(ptr: *u8, /): u64 {
 }
 
 /| Reads an unaligned little-endian `u32` (zero-extended to `u64`) from `ptr`.
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
 fn wy_read_u32_le(ptr: *u8, /): u64 {
     var raw: [u8; 4] = [0_u8; 4];
     unsafe {
@@ -434,7 +434,7 @@ fn wy_read_u32_le(ptr: *u8, /): u64 {
 
 // ---------------- SlotMap Layout & Key Helpers ----------------
 /| Projects generic 8-byte `SlotKey`-shaped handle `K` into `RawSlotKey`.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @inline @no_alloc @no_panic
 fn unpack_slot_key[K](key: &K, /): RawSlotKey {
     @compile_assert(@size_of[K]() == 8, "SlotMap key K must be an 8-byte SlotKey handle");
     return unsafe {
@@ -443,7 +443,7 @@ fn unpack_slot_key[K](key: &K, /): RawSlotKey {
 }
 
 /| Reconstructs generic 8-byte `SlotKey`-shaped handle `K` from `(index, odd_generation)`.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @inline @no_alloc @no_panic
 fn pack_slot_key[K](index: u32, generation: u32, /): K {
     @compile_assert(@size_of[K]() == 8, "SlotMap key K must be an 8-byte SlotKey handle");
     let raw_key = RawSlotKey {
@@ -532,7 +532,7 @@ impl SwarGroupBitMask {
 @cfg(target.arch == "x86_64" or target.arch == "aarch64")
 impl SimdProbeGroup {
     /| Loads 16 control bytes starting at `ptr` (unaligned).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn load(ptr: *u8, /): Self {
         return Self {
             lanes: unsafe {
@@ -626,7 +626,7 @@ fn raw_table_slab_layout(
 }
 
 /| Swaps `elem_size` bytes between non-overlapping `slot_a` and `slot_b` in 64-byte stack chunks.
-@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 fn swap_raw_bytes(slot_a: *mut u8, slot_b: *mut u8, elem_size: usize, /) {
     var chunk: [u8; 64] = [0_u8; 64];
     var offset: usize = 0;
@@ -645,7 +645,7 @@ fn swap_raw_bytes(slot_a: *mut u8, slot_b: *mut u8, elem_size: usize, /) {
 
 impl RawTableInner {
     /| Constructs an unallocated `RawTableInner` pointing at static `.rodata` `EMPTY_CTRL_GROUP`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn empty(alloc: AllocatorHandle, /): Self {
         return Self {
             ctrl: unsafe {
@@ -658,7 +658,7 @@ impl RawTableInner {
     }
 
     /| Computes bucket `idx` address relative to `alloc_base = self.ctrl.sub(8)` so `>= 16B` alignments never misalign.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn bucket_ptr(&self, idx: usize, elem_size: usize, elem_align: usize, /): *mut u8 {
         if elem_size == 0 or self.bucket_mask == 0 {
             return (*mut u8).from_addr(elem_align);
@@ -671,7 +671,7 @@ impl RawTableInner {
     }
 
     /| Returns a mutable reference to `growth_left: u32` stored at `alloc_base` (`self.ctrl.sub(8)`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn growth_left_mut(&mut self): &mut u32 {
         return (SliceOps[u32] {}).ptr_mut(
             unsafe {
@@ -681,7 +681,7 @@ impl RawTableInner {
     }
 
     /| Reads `growth_left: u32` at `alloc_base` (`0` when unallocated).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn growth_left(&self): u32 {
         if self.bucket_mask == 0 {
             return 0;
@@ -692,7 +692,7 @@ impl RawTableInner {
     }
 
     /| Updates `ctrl[idx]` and mirrors indices `0..GROUP_WIDTH` at `ctrl[buckets + idx]` branchlessly.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn set_ctrl(&mut self, idx: usize, ctrl_byte: u8, /) {
         let mask = self.bucket_mask as usize;
         let mirror_idx: usize = ((idx -% GROUP_WIDTH) & mask) +% GROUP_WIDTH;
@@ -703,7 +703,7 @@ impl RawTableInner {
     }
 
     /| Type-erased `@noinline` SwissTable lookup shared across `Map`/`Set` instantiations via linker ICF.
-    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @noinline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op, alloc, may_panic]) @noinline @no_alloc @no_panic
     fn find_raw(
         &self,
         hash_val: u64,
@@ -743,7 +743,7 @@ impl RawTableInner {
     }
 
     /| Finds the first `EMPTY` or `DELETED` slot for `hash_val` when key absence is already known.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     fn find_first_avail_slot(&self, hash_val: u64, /): usize {
         let mask = self.bucket_mask as usize;
         var pos: usize = ((hash_val >> 7_u64) as% usize) & mask;
@@ -766,7 +766,7 @@ impl RawTableInner {
     }
 
     /| Type-erased `@noinline` SwissTable find-or-insert slot preparation returning `(slot_idx, found_existing)`.
-    @std_cap_boundary(clears: [unsafe_op]) @noinline
+    @std_cap_boundary(clears=[unsafe_op]) @noinline
     fn find_or_prepare_insert_raw(
         &mut self,
         hash_val: u64,
@@ -839,7 +839,7 @@ impl RawTableInner {
     }
 
     /| Adaptive tombstone erasure marking `idx` `CTRL_EMPTY` whenever surrounding window has `< GROUP_WIDTH` full/tombstone bytes.
-    @std_cap_boundary(clears: [unsafe_op]) @noinline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @noinline @no_alloc @no_panic
     fn erase_slot_ctrl(&mut self, idx: usize, /) {
         let mask = self.bucket_mask as usize;
         let idx_before: usize = (idx -% GROUP_WIDTH) & mask;
@@ -869,7 +869,7 @@ impl RawTableInner {
     }
 
     /| Zero-allocation in-place tombstone compaction used when `items <= buckets / 2` and `growth_left == 0`.
-    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op, alloc, may_panic]) @no_alloc @no_panic
     fn rehash_in_place_raw(
         &mut self,
         seed: u64,
@@ -934,7 +934,7 @@ impl RawTableInner {
     }
 
     /| Allocates and migrates live entries to `next_buckets` power-of-two capacity (`next_buckets >= GROUP_WIDTH`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn grow_to_buckets_raw(
         &mut self,
         next_buckets: usize,
@@ -1059,7 +1059,7 @@ impl RawTableInner {
     }
 
     /| Resets all allocated control bytes to `CTRL_EMPTY` and restores full `growth_left`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     fn reset_ctrl_empty(&mut self) {
         if self.bucket_mask != 0 {
             let buckets: usize = (self.bucket_mask as usize) +% 1;
@@ -1072,7 +1072,7 @@ impl RawTableInner {
     }
 
     /| Frees the backing SwissTable slab (when heap-owned and allocated) and resets `self` to `empty`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     fn dealloc_slab_raw(&mut self, elem_size: usize, elem_align: usize, /) {
         if self.bucket_mask != 0 and not self.alloc.is_arena_or_static() {
             let buckets: usize = (self.bucket_mask as usize) +% 1;
@@ -1111,7 +1111,7 @@ fn ilog2_usize_local(n: usize, /): u32 {
 }
 
 /| Munro & Wild (2018) `u128`-widened `Powersort` node power (`0` overflow traps across 32-bit and 64-bit).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn powersort_node_power(n: usize, start_a: usize, end_a: usize, end_b: usize, /): u8 {
     if n == 0 {
         return 0_u8;
@@ -1125,7 +1125,7 @@ fn powersort_node_power(n: usize, start_a: usize, end_a: usize, end_b: usize, /)
 
 impl[T] SliceOps[T] {
     /| Projects non-null `ptr` as `&T` with dominating non-null proof (`0` bounds traps, `0` recursion).
-    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
     fn ptr_ref(&self, ptr: *T, /): &T {
         if not ptr.is_null() {
             return unsafe {
@@ -1142,7 +1142,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Projects non-null `ptr` as `&mut T` with dominating non-null proof (`0` bounds traps, `0` recursion).
-    @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
     fn ptr_mut(&self, ptr: *mut T, /): &mut T {
         if not ptr.is_null() {
             return unsafe {
@@ -1159,7 +1159,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Swaps `base[idx_a]` and `base[idx_b]` in place via `swap_raw_bytes` (`AutoDrop`/ZST-safe).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn swap_at(&self, base: *mut T, idx_a: usize, idx_b: usize, /) {
         let elem_size: usize = @size_of[T]();
         if elem_size == 0 or idx_a == idx_b {
@@ -1187,7 +1187,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Small-range linear insertion sort (`N <= 24`; `AutoDrop`-safe via `defer` writeback on comparator panic).
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @inline @no_alloc
     fn insertion_sort(&self, base: *mut T, n: usize, less: |&T, &T|: bool, /) {
         if n < 2 or @size_of[T]() == 0 {
             return;
@@ -1229,7 +1229,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Restores max-heap invariant on `base[root..heap_len]` in $O(\log N)$ swaps.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn sift_down_heap(
         &self,
         base: *mut T,
@@ -1278,7 +1278,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Guaranteed $O(N \log N)$ worst-case heapsort fallback when `ipnsort` exhausts recursion depth.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @noinline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @noinline @no_alloc
     fn heapsort_fallback(&self, base: *mut T, n: usize, less: |&T, &T|: bool, /) {
         if n < 2 or @size_of[T]() == 0 {
             return;
@@ -1297,7 +1297,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Branchless cyclic Lomuto partition (`2` moves/item via `@ptr_copy` + `defer` gap guard for unwind safety).
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn partition_lomuto_branchless_cyclic(
         &self,
         base: *mut T,
@@ -1352,7 +1352,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Returns the median index of `(idx_a, idx_b, idx_c)` under `less`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @inline @no_alloc
     fn median3_index(
         &self,
         base: *T,
@@ -1408,7 +1408,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Selects pivot index via Tukey's ninther (`N >= 50`) or median-of-three (`N < 50`).
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn choose_pivot_ninther(&self, base: *T, n: usize, less: |&T, &T|: bool, /): usize {
         let mid: usize = n / 2;
         if n >= 50 {
@@ -1428,7 +1428,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Outlined `ipnsort` quicksort loop (`@noinline` to keep `<= 24` fast path tiny in caller I-cache).
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @noinline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @noinline @no_alloc
     fn ipnsort_loop(
         &self,
         var base: *mut T,
@@ -1499,7 +1499,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Detects the natural ascending or strictly-descending run starting at `start`, extending short runs to `>= 24`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn next_natural_run(
         &self,
         base: *mut T,
@@ -1576,7 +1576,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Merges adjacent sorted runs `base[start..mid]` and `base[mid..end_idx]` stably using `scratch`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn merge_runs_stable(
         &self,
         base: *mut T,
@@ -1697,7 +1697,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Outlined Munro–Wild `Powersort` merge driver borrowing `<= (N + 1) / 2` scratch space from `with_scratch`.
-    @std_cap_boundary(clears: [unsafe_op]) @noinline
+    @std_cap_boundary(clears=[unsafe_op]) @noinline
     fn powersort_driver(&self, base: *mut T, n: usize, less: |&T, &T|: bool, /) {
         let half_cap: usize = (n +% 1) / 2;
         let scratch_layout = Layout {
@@ -1772,7 +1772,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Introselect loop partitioning `base[0..n]` in place until `base[nth]` holds its sorted order statistic.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @noinline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @noinline @no_alloc
     fn introselect_loop(
         &self,
         var base: *mut T,
@@ -1818,7 +1818,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Unconstrained `ipnsort` entry point shared by `sort_unstable`, `sort_unstable_by`, and `sort_unstable_by_key`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @inline @no_alloc
     fn sort_unstable_by_impl(&self, slice: &mut [T], less: |&T, &T|: bool, /) {
         let n: usize = slice.len();
         let base: *mut T = slice.as_mut_ptr();
@@ -1880,7 +1880,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Unconstrained `Quickselect` entry point shared by `select_nth_unstable` and `select_nth_unstable_by`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     fn select_nth_by_impl(&self, slice: &mut [T], nth: usize, less: |&T, &T|: bool, /) {
         let n: usize = slice.len();
         assert(nth < n, "select_nth_unstable index out of bounds");
@@ -1895,7 +1895,7 @@ impl[T] SliceOps[T] {
     }
 
     /| Swap-based consecutive deduplication kernel shared by `Vec.dedup_by` and free `dedup_by`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     fn dedup_by_impl(&self, slice: &mut [T], same_bucket: |&T, &mut T|: bool, /): usize {
         let n: usize = slice.len();
         if n <= 1_usize {
@@ -1940,7 +1940,7 @@ impl[T] SliceOps[T] {
 // --------------------------- Vec[T] ---------------------------
 impl[T] Vec[T] {
     /| Constructs an empty `Vec[T]` without allocating (`cap = u32.MAX` when `@size_of[T]() == 0`).
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc @no_panic
     pub fn new(): Self {
         return Self {
             ptr: dangling_ptr[T](),
@@ -1999,7 +1999,7 @@ impl[T] Vec[T] {
     }
 
     /| Borrows `self` as an immutable slice `&[T]`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_slice(&self): &[T] {
         return unsafe {
             @slice_from_raw_parts(self.ptr as *T, self.elem_len as usize)
@@ -2007,7 +2007,7 @@ impl[T] Vec[T] {
     }
 
     /| Borrows `self` as a mutable slice `&mut [T]`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_mut_slice(&mut self): &mut [T] {
         return unsafe {
             @slice_from_raw_parts_mut(self.ptr, self.elem_len as usize)
@@ -2027,7 +2027,7 @@ impl[T] Vec[T] {
     }
 
     /| Bounds-checked element projection supporting both shared (`&`) and mutable (`&mut`) access.
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc
     pub subscript(idx: usize, /): T {
         & {
             let view: &[T] = self.as_slice();
@@ -2053,7 +2053,7 @@ impl[T] Vec[T] {
     }
 
     /| Fallibly appends `item` to the back of `self` without panicking on `AllocError`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_push(&mut self, item: own T, /): unit!AllocError {
         if self.elem_len == self.cap {
             self.try_reserve(1)?;
@@ -2071,7 +2071,7 @@ impl[T] Vec[T] {
     }
 
     /| Removes and returns the last element of `self`, or `.None` when empty.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn pop(&mut self): T? {
         if self.elem_len == 0 {
             return .None;
@@ -2100,7 +2100,7 @@ impl[T] Vec[T] {
     }
 
     /| Fallibly reserves capacity for at least `additional` more elements.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_reserve(&mut self, additional: usize, /): unit!AllocError {
         let cur_len = self.elem_len as usize;
         if additional > (u32.MAX as usize) -% cur_len {
@@ -2135,7 +2135,7 @@ impl[T] Vec[T] {
     }
 
     /| Inserts `item` at `idx` (`idx <= len`), shifting subsequent elements right by one slot.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn insert(&mut self, idx: usize, item: own T, /) {
         let cur_len = self.elem_len as usize;
         assert(idx <= cur_len, f"Vec.insert index {idx=} out of bounds (len={self.elem_len})");
@@ -2154,7 +2154,7 @@ impl[T] Vec[T] {
     }
 
     /| Removes and returns the element at `idx`, shifting subsequent elements left to preserve order.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     pub fn remove(&mut self, idx: usize, /): T {
         let cur_len = self.elem_len as usize;
         assert(idx < cur_len, "Vec.remove index out of bounds");
@@ -2177,7 +2177,7 @@ impl[T] Vec[T] {
     }
 
     /| Removes and returns the element at `idx` in $O(1)$ by moving the last element into `idx`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     pub fn swap_remove(&mut self, idx: usize, /): T {
         let cur_len = self.elem_len as usize;
         assert(idx < cur_len, "Vec.swap_remove index out of bounds");
@@ -2200,7 +2200,7 @@ impl[T] Vec[T] {
     }
 
     /| Shortens `self` to `new_len`, dropping excess tail elements in order.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn truncate(&mut self, new_len: usize, /) {
         let old_len = self.elem_len as usize;
         if new_len >= old_len {
@@ -2231,7 +2231,7 @@ impl[T] Vec[T] {
     }
 
     /| Retains only elements satisfying `keep(&elem)` in original order (`100%` unwind-safe via swap compaction).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn retain(&mut self, keep: |&T|: bool, /) {
         let total = self.elem_len as usize;
         var write_idx: usize = 0;
@@ -2254,7 +2254,7 @@ impl[T] Vec[T] {
     }
 
     /| Removes consecutive duplicate elements in place where `same_bucket(&candidate, &mut kept)` holds, dropping removed items.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn dedup_by(&mut self, same_bucket: |&T, &mut T|: bool, /) {
         let unique_len: usize = (SliceOps[T] {}).dedup_by_impl(self.as_mut_slice(), same_bucket);
         self.truncate(unique_len);
@@ -2293,7 +2293,7 @@ impl[T] Vec[T] {
 
 impl[T] AutoDrop for Vec[T] {
     /| Drops live elements (when `not TrivialDrop`) and frees general-heap storage (`0` ops on `Arena` + `TrivialDrop`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn drop(&mut self) {
         self.truncate(0);
         let cur_cap = self.cap as usize;
@@ -2312,7 +2312,7 @@ impl[T] AutoDrop for Vec[T] {
 
 impl[T: Copy] Vec[T] {
     /| Allocates a new `Vec[T]` populated by copying `src`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn from_slice(src: &[T], /): Self {
         let count: usize = src.len();
         var out: Self = Self.with_capacity(count);
@@ -2326,7 +2326,7 @@ impl[T: Copy] Vec[T] {
     }
 
     /| Appends a bitwise copy of all elements in `src`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn extend_from_slice(&mut self, src: &[T], /) {
         let count: usize = src.len();
         if count == 0 {
@@ -2353,7 +2353,7 @@ impl[T] Default for Vec[T] {
 
 impl[T: Clone] Clone for Vec[T] {
     /| Deep-clones every element into a fresh `Vec[T]` allocated from `context.allocator` (unwind-safe).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn clone(&self): Self {
         let count = self.elem_len as usize;
         var out: Self = Self.with_capacity(count);
@@ -2385,7 +2385,7 @@ impl[T: Clone] Clone for Vec[T] {
 
 impl[T: Equatable] Equatable for Vec[T] {
     /| Compares two vectors element-by-element for structural equality (`0` bounds traps).
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
         if self.elem_len != other.elem_len {
             return false;
@@ -2427,7 +2427,7 @@ impl[T: Equatable] Equatable for Vec[T] {
 
 impl[T: Debug] Debug for Vec[T] {
     /| Formats `self` as `[elem0, elem1, …]` into `out` without heap allocation.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         out.write_str("[")?;
         let count = self.elem_len as usize;
@@ -2524,7 +2524,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Returns a raw immutable pointer to the active inline or spilled element buffer.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_ptr(&self): *T {
         if @size_of[T]() == 0 {
             return dangling_ptr[T]() as *T;
@@ -2540,7 +2540,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Returns a raw mutable pointer to the active inline or spilled element buffer.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_mut_ptr(&mut self): *mut T {
         if @size_of[T]() == 0 {
             return dangling_ptr[T]();
@@ -2556,7 +2556,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Borrows `self` as an immutable slice `&[T]`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_slice(&self): &[T] {
         return unsafe {
             @slice_from_raw_parts(self.as_ptr(), self.len())
@@ -2564,7 +2564,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Borrows `self` as a mutable slice `&mut [T]`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn as_mut_slice(&mut self): &mut [T] {
         return unsafe {
             @slice_from_raw_parts_mut(self.as_mut_ptr(), self.len())
@@ -2572,7 +2572,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Bounds-checked element projection supporting shared and mutable indexing.
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc
     pub subscript(idx: usize, /): T {
         & {
             let view: &[T] = self.as_slice();
@@ -2598,7 +2598,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Fallibly reserves space for `additional` more elements.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_reserve(&mut self, additional: usize, /): unit!AllocError {
         let cur_len: usize = self.len();
         if additional > (SMALLVEC_LEN_MASK as usize) -% cur_len {
@@ -2676,7 +2676,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Fallibly appends `item` without panicking on `AllocError`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_push(&mut self, item: own T, /): unit!AllocError {
         let cur_len: usize = self.len();
         if cur_len == self.capacity() {
@@ -2695,7 +2695,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Removes and returns the last element, or `.None` if empty.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn pop(&mut self): T? {
         let cur_len: usize = self.len();
         if cur_len == 0 {
@@ -2719,7 +2719,7 @@ impl[T, const N: usize] SmallVec[T, N] {
     }
 
     /| Shortens `self` to `new_len`, dropping excess tail elements while preserving spill state.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn truncate(&mut self, new_len: usize, /) {
         let old_len: usize = self.len();
         if new_len >= old_len {
@@ -2754,7 +2754,7 @@ impl[T, const N: usize] SmallVec[T, N] {
 
 impl[T, const N: usize] AutoDrop for SmallVec[T, N] {
     /| Drops live elements and frees spilled general-heap backing memory.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn drop(&mut self) {
         self.truncate(0);
         if self.is_spilled() {
@@ -2802,7 +2802,7 @@ impl[T: Clone, const N: usize] Clone for SmallVec[T, N] {
 
 impl[T: Equatable, const N: usize] Equatable for SmallVec[T, N] {
     /| Compares two `SmallVec` instances element-by-element.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
         let count: usize = self.len();
         if count != other.len() {
@@ -2841,7 +2841,7 @@ impl[T: Equatable, const N: usize] Equatable for SmallVec[T, N] {
 
 impl[T: Debug, const N: usize] Debug for SmallVec[T, N] {
     /| Formats `self` as `[elem0, elem1, …]` into `out`.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         out.write_str("[")?;
@@ -2871,7 +2871,7 @@ impl[T: Debug, const N: usize] Debug for SmallVec[T, N] {
 // -------------------------- Deque[T] --------------------------
 impl[T] Deque[T] {
     /| Constructs an empty `Deque[T]` without heap allocation (`24 B` on 64-bit, `16 B` on `wasm32`).
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc @no_panic
     pub fn new(): Self {
         return Self {
             ptr: dangling_ptr[T](),
@@ -2940,7 +2940,7 @@ impl[T] Deque[T] {
     }
 
     /| Projects the ring buffer as two contiguous ordered slices `(front_slice, back_slice)`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn as_slices(&self): (&[T], &[T]) {
         let cur_len = self.elem_len as usize;
         if cur_len == 0 or @size_of[T]() == 0 {
@@ -2974,7 +2974,7 @@ impl[T] Deque[T] {
     }
 
     /| Bounds-checked logical ring indexing `0..len` using branchless power-of-two mask wrap.
-    @std_cap_boundary(clears: [unsafe_op, alloc]) @inline @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc]) @inline @no_alloc
     pub subscript(idx: usize, /): T {
         & {
             if idx >= (self.elem_len as usize) {
@@ -3014,7 +3014,7 @@ impl[T] Deque[T] {
     }
 
     /| Fallibly reserves power-of-two capacity (`<= 2^27` elements) linearizing wrapped elements to `head = 0`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_reserve(&mut self, additional: usize, /): unit!AllocError {
         let max_ring_cap: usize = 1_usize << 27_usize;
         let cur_len = self.elem_len as usize;
@@ -3083,7 +3083,7 @@ impl[T] Deque[T] {
     }
 
     /| Fallibly appends `item` to the back of the ring buffer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_push_back(&mut self, item: own T, /): unit!AllocError {
         if (self.elem_len as usize) == self.capacity() {
             self.try_reserve(1)?;
@@ -3109,7 +3109,7 @@ impl[T] Deque[T] {
     }
 
     /| Fallibly prepends `item` to the front of the ring buffer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_push_front(&mut self, item: own T, /): unit!AllocError {
         if (self.elem_len as usize) == self.capacity() {
             self.try_reserve(1)?;
@@ -3129,7 +3129,7 @@ impl[T] Deque[T] {
     }
 
     /| Removes and returns the front element in $O(1)$, or `.None` when empty.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn pop_front(&mut self): T? {
         if self.elem_len == 0_u32 {
             return .None;
@@ -3153,7 +3153,7 @@ impl[T] Deque[T] {
     }
 
     /| Removes and returns the back element in $O(1)$, or `.None` when empty.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn pop_back(&mut self): T? {
         if self.elem_len == 0_u32 {
             return .None;
@@ -3176,7 +3176,7 @@ impl[T] Deque[T] {
     }
 
     /| Drops all live elements and resets `head = 0` while preserving ring capacity.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn clear(&mut self) {
         let old_len = self.elem_len as usize;
         let old_head = self.head_exp.head as usize;
@@ -3204,7 +3204,7 @@ impl[T] Deque[T] {
 
 impl[T] AutoDrop for Deque[T] {
     /| Drops live elements across wrapped ring segments and frees general-heap storage.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn drop(&mut self) {
         self.clear();
         let cap_val: usize = self.capacity();
@@ -3250,7 +3250,7 @@ impl[T: Clone] Clone for Deque[T] {
 
 impl[T: Equatable] Equatable for Deque[T] {
     /| Compares two `Deque` instances in logical order across ring wrap boundaries.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
         if self.elem_len != other.elem_len {
             return false;
@@ -3286,7 +3286,7 @@ impl[T: Equatable] Equatable for Deque[T] {
 
 impl[T: Debug] Debug for Deque[T] {
     /| Formats `self` as `[elem0, elem1, …]` in logical front-to-back order.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         out.write_str("[")?;
@@ -3325,7 +3325,7 @@ impl[V] Hash for SlotKey[V] {
 
 impl[K, V] SlotMap[K, V] {
     /| Constructs an empty `SlotMap[K, V]` without allocating.
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc @no_panic
     pub fn new(): Self {
         return Self {
             base_ptr: dangling_ptr[u32]().cast[u8](),
@@ -3390,7 +3390,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Returns raw pointer to `slots: [SlotUnion[V]; cap]` inside `base_ptr`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn slots_ptr(&self): *mut SlotUnion[V] {
         let gens_bytes: usize = (self.cap as usize) *% 4;
         let slots_off: usize = align_up_wrapping(gens_bytes, @align_of[SlotUnion[V]]());
@@ -3400,7 +3400,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Verifies `index < cap`, odd live generation bit `(gen_val & 1) != 0`, and exact generation match.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     fn is_live_slot(&self, raw_key: RawSlotKey, /): bool {
         if raw_key.index >= self.cap or (raw_key.generation & 1_u32) == 0_u32 {
             return false;
@@ -3412,7 +3412,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Fallibly grows the combined `[generations | slots]` slab to hold `additional` more items.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_reserve(&mut self, additional: usize, /): unit!AllocError {
         let cur_len = self.live_len as usize;
         if additional > ((SLOT_FREE_NONE -% 1_u32) as usize) -% cur_len {
@@ -3476,7 +3476,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Fallibly inserts `val` and returns its unique odd-generation `K` handle.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_insert(&mut self, val: own V, /): K!AllocError {
         if self.free_head == SLOT_FREE_NONE {
             self.try_reserve(1)?;
@@ -3517,7 +3517,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Borrows the value associated with `key`, or returns `.None` if `key` is stale or out of bounds.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn get(&self, key: K, /): (&V)? {
         let raw_key: RawSlotKey = unpack_slot_key(&key);
         if not self.is_live_slot(raw_key) {
@@ -3536,7 +3536,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Mutably borrows the value associated with `key`, or returns `.None` if `key` is stale.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn get_mut(&mut self, key: K, /): (&mut V)? {
         let raw_key: RawSlotKey = unpack_slot_key(&key);
         if not self.is_live_slot(raw_key) {
@@ -3555,7 +3555,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Mutably borrows two distinct live slots `(key_a, key_b)` simultaneously, returning `.None` if aliased or stale.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn get_disjoint_mut(&mut self, key_a: K, key_b: K, /): (&mut V, &mut V)? {
         let raw_a: RawSlotKey = unpack_slot_key(&key_a);
         let raw_b: RawSlotKey = unpack_slot_key(&key_b);
@@ -3588,7 +3588,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Removes and returns the value at `key`, advancing its generation to an even free value (retiring on `u32.MAX`).
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn remove(&mut self, key: K, /): V? {
         let raw_key: RawSlotKey = unpack_slot_key(&key);
         if not self.is_live_slot(raw_key) {
@@ -3622,7 +3622,7 @@ impl[K, V] SlotMap[K, V] {
     }
 
     /| Drops all live values while advancing their generations so existing `SlotKey`s become stale.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn clear(&mut self) {
         if self.live_len == 0_u32 {
             return;
@@ -3670,7 +3670,7 @@ impl[K, V] SlotMap[K, V] {
 
 impl[K, V] AutoDrop for SlotMap[K, V] {
     /| Drops all live slot values and frees general-heap slab storage.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn drop(&mut self) {
         self.clear();
         let cur_cap = self.cap as usize;
@@ -3694,7 +3694,7 @@ impl[K, V] Default for SlotMap[K, V] {
 
 // ------------------- Wyhash & WyHasher API --------------------
 /| Hashes `bytes` into a 64-bit `Wyhash` digest seeded with `seed` (`0` unaligned UB, `0` heap allocs).
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
 pub fn wyhash_bytes(bytes: &[u8], seed: u64, /): u64 {
     let total_len: usize = bytes.len();
     let base: *u8 = bytes.as_ptr();
@@ -3868,7 +3868,7 @@ impl Hasher for WyHasher {
 // ------------------------ Map[K, V, H] ------------------------
 impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     /| Constructs an empty `Map` seeded deterministically from `@ctx_next_rng_seed()` (`0` heap allocs).
-    @std_cap_boundary(clears: [alloc]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[alloc]) @no_alloc @no_panic
     pub fn new(): Self {
         return Self {
             raw: RawTableInner.empty(context.allocator),
@@ -3952,7 +3952,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Borrows the value associated with `key`, or `.None` if absent.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn get(&self, key: &K, /): (&V)? {
         if self.find_bucket_idx(key) is .Some(idx) {
             let bucket_ptr: *MapBucket[K, V] = self
@@ -3970,7 +3970,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Mutably borrows the value associated with `key`, or `.None` if absent.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn get_mut(&mut self, key: &K, /): (&mut V)? {
         if self.find_bucket_idx(key) is .Some(idx) {
             let bucket_ptr: *mut MapBucket[K, V] = self
@@ -3988,7 +3988,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Borrows both the stored `(&K, &V)` entry matching `key`, or `.None` if absent.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn get_key_value(&self, key: &K, /): (&K, &V)? {
         if self.find_bucket_idx(key) is .Some(idx) {
             let bucket_ptr: *MapBucket[K, V] = self
@@ -4013,7 +4013,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Fallibly inserts `(key, val)`, returning `.Ok(.Some(old_val))` on overwrite or `.Ok(.None)` on new key.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn try_insert(&mut self, key: own K, val: own V, /): (V?)!AllocError {
         let hash_val: u64 = hash_key_seeded[K, H](self.seed, &key);
         let target_ptr: *K = &raw key;
@@ -4064,7 +4064,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Returns a mutable reference to `key`'s value, lazily evaluating `default_fn()` only when absent.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn get_or_insert_with(&mut self, key: own K, default_fn: ||: V, /): &mut V {
         let hash_val: u64 = hash_key_seeded[K, H](self.seed, &key);
         let target_ptr: *K = &raw key;
@@ -4145,7 +4145,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Removes `key` from `self` and returns `(K, V)`, or `.None` if absent.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn remove_entry(&mut self, key: &K, /): (K, V)? {
         if self.find_bucket_idx(key) is .Some(idx) {
             let bucket_ptr: *MapBucket[K, V] = self
@@ -4166,7 +4166,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Removes `key` from `self` and returns its `V`, dropping the stored `K` (`@no_alloc @no_panic` when `K: TrivialDrop`).
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn remove(&mut self, key: &K, /): V? {
         if self.find_bucket_idx(key) is .Some(idx) {
             let bucket_ptr: *mut MapBucket[K, V] = self
@@ -4216,7 +4216,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Drops all live `(K, V)` entries while retaining the allocated bucket slab.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn clear(&mut self) {
         if self.raw.items == 0_u32 {
             return;
@@ -4250,7 +4250,7 @@ impl[K: Equatable & Hash, V, H: Hasher] Map[K, V, H] {
     }
 
     /| Retains only entries satisfying `keep(&key, &mut val)`, erasing rejected slots cleanly on unwind.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn retain(&mut self, keep: |&K, &mut V|: bool, /) {
         if self.raw.items == 0_u32 {
             return;
@@ -4328,7 +4328,7 @@ impl[K: Equatable & Hash, H: Hasher] Map[K, u64, H] {
 
 impl[K, V] MapIter[K, V] {
     /| Advances the iterator and returns the next live `(&K, &V)` pair, or `.None` when exhausted.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn next(&mut self): (&K, &V)? {
         if self.remaining == 0 {
             return .None;
@@ -4433,7 +4433,7 @@ impl[K: Equatable & Hash, V: Equatable, H: Hasher] Equatable for Map[K, V, H] {
 
 impl[K: Equatable & Hash & Debug, V: Debug, H: Hasher] Debug for Map[K, V, H] {
     /| Formats `self` as `{k0: v0, k1: v1, …}` into `out`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         out.write_str("{")?;
@@ -4453,7 +4453,7 @@ impl[K: Equatable & Hash & Debug, V: Debug, H: Hasher] Debug for Map[K, V, H] {
 // ------------------------- Set[T, H] --------------------------
 impl[T: Equatable & Hash, H: Hasher] Set[T, H] {
     /| Constructs an empty `Set[T, H]` seeded deterministically from `@ctx_next_rng_seed()`.
-    @std_cap_boundary(clears: [alloc]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[alloc]) @inline @no_alloc @no_panic
     pub fn new(): Self {
         return Self {
             inner: Map {
@@ -4612,7 +4612,7 @@ impl[T: Equatable & Hash, H: Hasher] Equatable for Set[T, H] {
 
 impl[T: Equatable & Hash & Debug, H: Hasher] Debug for Set[T, H] {
     /| Formats `self` as `{e0, e1, …}` into `out`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         out.write_str("{")?;
@@ -4631,19 +4631,19 @@ impl[T: Equatable & Hash & Debug, H: Hasher] Debug for Set[T, H] {
 
 // ----------------- Slice & Sorting Algorithms -----------------
 /| Sorts `slice` in place in $O(N \log N)$ worst-case time without allocating (`ipnsort`, not stable).
-@std_cap_boundary(clears: [alloc]) @inline @no_alloc
+@std_cap_boundary(clears=[alloc]) @inline @no_alloc
 pub fn sort_unstable[T: Comparable](slice: &mut [T], /) {
     (SliceOps[T] {}).sort_unstable_by_impl(slice, |lhs: &T, rhs: &T| lhs.* < rhs.*);
 }
 
 /| Sorts `slice` in place under strict weak ordering `less` (`ipnsort` + cyclic Lomuto + heapsort fallback).
-@std_cap_boundary(clears: [alloc]) @inline @no_alloc
+@std_cap_boundary(clears=[alloc]) @inline @no_alloc
 pub fn sort_unstable_by[T](slice: &mut [T], less: |&T, &T|: bool, /) {
     (SliceOps[T] {}).sort_unstable_by_impl(slice, less);
 }
 
 /| Sorts `slice` in place unstable-order by projected key `key_fn(&elem)`.
-@std_cap_boundary(clears: [alloc]) @inline @no_alloc
+@std_cap_boundary(clears=[alloc]) @inline @no_alloc
 pub fn sort_unstable_by_key[T, K: Comparable](slice: &mut [T], key_fn: |&T|: K, /) {
     (SliceOps[T] {}).sort_unstable_by_impl(slice, |lhs: &T, rhs: &T| key_fn(lhs) < key_fn(rhs));
 }
@@ -4664,19 +4664,19 @@ pub fn sort_by_key[T, K: Comparable](slice: &mut [T], key_fn: |&T|: K, /) {
 }
 
 /| Reorders `slice` in place so `slice[nth]` holds its sorted element (`<` to the left, `>=` to the right).
-@std_cap_boundary(clears: [alloc]) @inline @no_alloc
+@std_cap_boundary(clears=[alloc]) @inline @no_alloc
 pub fn select_nth_unstable[T: Comparable](slice: &mut [T], nth: usize, /) {
     (SliceOps[T] {}).select_nth_by_impl(slice, nth, |lhs: &T, rhs: &T| lhs.* < rhs.*);
 }
 
 /| Reorders `slice` in place under `less` so `slice[nth]` holds its sorted order statistic.
-@std_cap_boundary(clears: [alloc]) @inline @no_alloc
+@std_cap_boundary(clears=[alloc]) @inline @no_alloc
 pub fn select_nth_unstable_by[T](slice: &mut [T], nth: usize, less: |&T, &T|: bool, /) {
     (SliceOps[T] {}).select_nth_by_impl(slice, nth, less);
 }
 
 /| Searches sorted `slice` for `target`, returning `.Ok(found_idx)` or `.Err(insert_idx)` (`0` bounds traps).
-@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 pub fn binary_search[T: Comparable](slice: &[T], target: &T, /): usize!usize {
     var size: usize = slice.len();
     if size == 0 {
@@ -4718,7 +4718,7 @@ pub fn binary_search[T: Comparable](slice: &[T], target: &T, /): usize!usize {
 }
 
 /| Searches sorted `slice` via `cmp_fn(&elem)` (`elem.cmp(target)` convention), returning `.Ok(idx)` or `.Err(ins_idx)`.
-@std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, alloc, may_panic]) @no_alloc @no_panic
 pub fn binary_search_by[T](slice: &[T], cmp_fn: |&T|: Ordering, /): usize!usize {
     var size: usize = slice.len();
     if size == 0 {
@@ -4763,7 +4763,7 @@ pub fn binary_search_by[T](slice: &[T], cmp_fn: |&T|: Ordering, /): usize!usize 
 }
 
 /| Binary-searches `slice` ordered by `key_fn`, returning `.Ok(idx)` on match or `.Err(insert_idx)` on miss.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc @no_panic
 pub fn binary_search_by_key[T, K: Comparable](
     slice: &[T],
     target: &K,
@@ -4785,7 +4785,7 @@ pub fn binary_search_by_key[T, K: Comparable](
 }
 
 /| Returns the first index where partitioned `pred(&elem)` becomes `false` (`0` Pentagon bounds traps).
-@std_cap_boundary(clears: [unsafe_op, alloc, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, alloc, may_panic]) @no_alloc @no_panic
 pub fn partition_point[T](slice: &[T], pred: |&T|: bool, /): usize {
     var base: usize = 0;
     var size: usize = slice.len();
@@ -4811,7 +4811,7 @@ pub fn partition_point[T](slice: &[T], pred: |&T|: bool, /): usize {
 }
 
 /| Compacts consecutive equal elements to the prefix of `slice`, returning the unique prefix length.
-@std_cap_boundary(clears: [unsafe_op]) @no_alloc
+@std_cap_boundary(clears=[unsafe_op]) @no_alloc
 pub fn dedup_slice[T: Equatable](slice: &mut [T], /): usize {
     let n: usize = slice.len();
     if n <= 1 or @size_of[T]() == 0 {
@@ -4840,12 +4840,12 @@ pub fn dedup_slice[T: Equatable](slice: &mut [T], /): usize {
 }
 
 /| Coalesces consecutive duplicate elements in place using `same_bucket(&candidate, &mut kept)`, returning unique prefix length.
-@std_cap_boundary(clears: [alloc]) @no_alloc
+@std_cap_boundary(clears=[alloc]) @no_alloc
 pub fn dedup_by[T](slice: &mut [T], same_bucket: |&T, &mut T|: bool, /): usize =>
     (SliceOps[T] {}).dedup_by_impl(slice, same_bucket);
 
 /| Partitions `slice` in place so elements satisfying `pred` precede those that do not, returning the split index.
-@std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+@std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
 pub fn partition_in_place[T](slice: &mut [T], pred: |&T|: bool, /): usize {
     let n: usize = slice.len();
     if n == 0 {
@@ -4900,7 +4900,7 @@ pub fn partition_in_place[T](slice: &mut [T], pred: |&T|: bool, /): usize {
 }
 
 /| Rotates `slice` left by `mid % max(slice.len(), 1)` positions in place using three reversals (`@no_panic`).
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
 pub fn rotate_left[T](slice: &mut [T], mid: usize, /) {
     let n: usize = slice.len();
     if n <= 1 or @size_of[T]() == 0 {
@@ -4948,7 +4948,7 @@ pub fn chunks[T](slice: &[T], chunk_size: usize, /): ChunksIter[T] {
 
 impl[T] WindowsIter[T] {
     /| Advances by 1 element and returns the next `&[T]` window of length `self.width`, or `.None`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn next(&mut self): (&[T])? {
         let rem: usize = self.slice.len();
         if self.width == 0 or rem < self.width {
@@ -4974,7 +4974,7 @@ impl[T] WindowsIter[T] {
 
 impl[T] ChunksIter[T] {
     /| Advances by `min(rem, chunk_size)` and returns the next `&[T]` chunk, or `.None` when empty.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn next(&mut self): (&[T])? {
         let rem: usize = self.slice.len();
         if rem == 0 or self.chunk_size == 0 {
@@ -5016,7 +5016,7 @@ pub fn zip[A, B](left: &[A], right: &[B], /): ZipSliceIter[A, B] => ZipSliceIter
 
 impl[T] ChunkByIter[T] {
     /| Advances to the next maximal equivalence run `&[T]`, or returns `.None` when exhausted.
-    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op, alloc, may_panic, indirect_opaque]) @no_alloc @no_panic
     pub fn next(&mut self): (&[T])? {
         let rem: usize = self.slice.len();
         if rem == 0_usize {
@@ -5077,7 +5077,7 @@ impl[A, B] ZipSliceIter[A, B] {
     pub fn is_empty(&self): bool => self.remaining == 0_usize;
 
     /| Yields the next `(&A, &B)` pair in lockstep, or `.None` when either slice reaches its end.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn next(&mut self): (&A, &B)? {
         if self.remaining == 0_usize {
             return .None;
@@ -5203,7 +5203,7 @@ struct DropTrackedBucket {
 @cfg(test)
 impl AutoDrop for DropTrackedBucket {
     /| Records a single destructor execution into `*self.drop_counter`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn drop(&mut self) {
         if not self.drop_counter.is_null() {
             unsafe {

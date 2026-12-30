@@ -3333,11 +3333,11 @@ test "test_codegen_abi_wasm32_overaligned_and_win_arm64_variadic" {
     var sym_table = try SymbolTable.init(allocator, &interner);
     defer sym_table.deinit();
 
-    // Verify `@repr(C, align: 8) struct { val: i32 }` (`size == 8 != 4`) uses `.indirect_by_ref` on `wasm32`:
+    // Verify `@repr(C, align=8) struct { val: i32 }` (`size == 8 != 4`) uses `.indirect_by_ref` on `wasm32`:
     var check_res = try type_system.typecheckSource(
         allocator,
         mem_foundation.FileId.fromInt(90),
-        "@repr(C, align: 8)\npub struct OverAlignedI32 { pub val: i32 }\n",
+        "@repr(C, align=8)\npub struct OverAlignedI32 { pub val: i32 }\n",
     );
     defer check_res.deinit();
     const mod_scope = check_res.symbol_table.file_module_scopes.get(90).?;
@@ -3507,12 +3507,12 @@ test "test_codegen_abi_future_and_context_layouts" {
 test "test_dr24_codegen_abi_packed_cap_align_enum_repr_c_and_transparent" {
     const allocator = std.testing.allocator;
     const source =
-        \\@repr(C, packed: true, align: 64)
+        \\@repr(C, packed=true, align=64)
         \\pub struct PackedAligned64 {
         \\    pub a: u8,
         \\    pub b: u32,
         \\}
-        \\@repr(C, packed: 2)
+        \\@repr(C, packed=2)
         \\pub struct PackedCap2 {
         \\    pub a: u8,
         \\    pub b: u32,

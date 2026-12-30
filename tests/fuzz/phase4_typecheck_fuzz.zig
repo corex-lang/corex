@@ -145,10 +145,10 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "        .SeqCst => left_n + right_n,\n" ++
         "    };\n" ++
         "}\n",
-    "@repr(C, align: .CacheLine, zero_pad: true)\n@derive(Copy, Equatable)\n" ++
+    "@repr(C, align=.CacheLine, zero_pad=true)\n@derive(Copy, Equatable)\n" ++
         "pub struct AlignedPacket { pub seq_id: u64, pub tag_id: u32 }\n",
-    "@repr(C, packed: true, align: 8)\npub struct PackedWireHdr { pub tag_b: u8, pub body_len: u32 }\n",
-    "@link(name: \"cx_ext_probe\", section: \".text\")\nextern \"C\" fn ext_probe(val_in: i32): i32;\n",
+    "@repr(C, packed=true, align=8)\npub struct PackedWireHdr { pub tag_b: u8, pub body_len: u32 }\n",
+    "@link(name=\"cx_ext_probe\", section=\".text\")\nextern \"C\" fn ext_probe(val_in: i32): i32;\n",
     "pub fn dr24_inline_if_and_strings(opt_v: i32?, flag_b: bool): str {\n" ++
         "    let picked: i32 = if (cand_v := opt_v) is .Some(num_v) and (doubled := num_v * 2) > 4 => doubled\n" ++
         "        else if flag_b => 1\n" ++
@@ -163,7 +163,7 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
     "pub fn read_assoc_and_tuple(nested: ((i32, i32), i32)): i32 =>\n" ++
         "    PairCounter.with_seed(PairCounter.DEFAULT_SEED).count + nested.0.1 + nested.1;\n",
     "pub fn call_named_and_defaults(val_in: i32): i32 =>\n" ++
-        "    affine_calc(val_in) + affine_calc(bias: 5, base: val_in) + affine_calc(val_in, scale: 3);\n",
+        "    affine_calc(val_in) + affine_calc(bias=5, base=val_in) + affine_calc(val_in, scale=3);\n",
     "pub fn read_port(raw: u16): PortNum!IoError {\n" ++
         "    if raw == 80 { return .Ok(PortNum(80)); }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
@@ -252,7 +252,7 @@ const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
         "    if raw_val is bound_val { return bound_val; }\n" ++
         "    return 0;\n" ++
         "}\n",
-    "pub fn bad_named_arg_order(): i32 => affine_calc(scale: 2, 10);\n",
+    "pub fn bad_named_arg_order(): i32 => affine_calc(scale=2, 10);\n",
     "pub fn bad_slice_len_field(items: &[i32]): usize => items.len;\n",
     "pub fn bad_opaque_deref(ptr: *opaque) { unsafe { _ = ptr.*; } }\n",
     "pub fn bad_noncopy_val_param(err: IoError): i32 => err.code;\n",
@@ -262,9 +262,9 @@ const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
         "    take_owned_box(box_v, &out slot);\n" ++
         "}\n",
     "pub bit_field BadBitSum: u8 { pub low_bits: u8[3], pub high_bits: u8[3] }\n",
-    "pub fn bad_zone_call(): usize => strip_head(data: \"hi\");\n",
+    "pub fn bad_zone_call(): usize => strip_head(data=\"hi\");\n",
     "pub fn bad_fmt_spec(name: str): str => f\"{name:#x}\";\n",
-    "@repr(packed: true)\npub struct BadPackedNoC { pub x_val: u32 }\n",
+    "@repr(packed=true)\npub struct BadPackedNoC { pub x_val: u32 }\n",
     "pub fn bad_packed_borrow(hdr_in: &PackedWireHdr): &u32 => &hdr_in.body_len;\n",
     "pub fn bad_inline_if_no_else(flag_b: bool): i32 => if flag_b => 1;\n",
     "pub fn bad_missing_field(): IoError => IoError {};\n",
@@ -298,7 +298,7 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
     "    let opt_in: i32? = if input_val > 0 => .Some(input_val) else .None;\n" ++
         "    if (cand_opt := opt_in) is .Some(inner_val) and (shifted := inner_val + 3) > 5 {\n" ++
         "        let _keep = cand_opt;\n" ++
-        "        return .Ok(scale_step(bonus: shifted, base: inner_val));\n" ++
+        "        return .Ok(scale_step(bonus=shifted, base=inner_val));\n" ++
         "    }\n" ++
         "    return .Ok(opt_in orelse 7);\n",
     "    let fixed_nums: [i32; 4] = [input_val, 4, 8, 12];\n" ++

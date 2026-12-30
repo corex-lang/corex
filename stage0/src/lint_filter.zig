@@ -1675,7 +1675,7 @@ pub fn extractFileSuppressionTable(
                         continue;
                     }
 
-                    // Check `reason: "…"`:
+                    // Check `reason="…"`:
                     if (cur_rec.kind == .ident and idx_l + 2 < leaf_count) {
                         const sep_kind = token_buffer.getToken(leaf_toks[idx_l + 1]).kind;
                         if (sep_kind == .colon or sep_kind == .eq) {
@@ -2061,7 +2061,7 @@ pub fn collectStaleExpectDiagnosticsAndEdits(
     if (effective_rules.isEnabled(.non_idiomatic_syntax)) {
         for (table.above_line_hoists) |hoist| {
             const cmt_span = Span.init(file_id, hoist.comment_start_byte, hoist.comment_end_byte);
-            // Format `@expect(<selectors>[, reason: "<escaped>"])`:
+            // Format `@expect(<selectors>[, reason="<escaped>"])`:
             var attr_buf: std.ArrayListUnmanaged(u8) = .empty;
             defer attr_buf.deinit(allocator);
             const use_allow = hoist.target_has_cfg or table.is_generated_file or
@@ -2069,7 +2069,7 @@ pub fn collectStaleExpectDiagnosticsAndEdits(
             try attr_buf.appendSlice(allocator, if (use_allow) "@allow(" else "@expect(");
             try attr_buf.appendSlice(allocator, source[hoist.selectors_raw_start..hoist.selectors_raw_end]);
             if (hoist.reason_end > hoist.reason_start) {
-                try attr_buf.appendSlice(allocator, ", reason: \"");
+                try attr_buf.appendSlice(allocator, ", reason=\"");
                 for (source[hoist.reason_start..hoist.reason_end]) |ch| {
                     if (ch == '"' or ch == '\\') try attr_buf.append(allocator, '\\');
                     try attr_buf.append(allocator, ch);
@@ -2179,7 +2179,7 @@ pub fn collectStaleExpectDiagnosticsAndEdits(
                         .code = .w0003_missing_suppression_reason,
                         .severity = .warning,
                         .primary_span = Span.init(file_id, head_start, head_end),
-                        .message = "suppression attribute requires a meaningful `reason: \"…\"` (`>= 4` non-placeholder chars)",
+                        .message = "suppression attribute requires a meaningful `reason=\"…\"` (`>= 4` non-placeholder chars)",
                     });
                 }
             }
@@ -3633,7 +3633,7 @@ test "test_lint_filter_surgical_multi_selector_w0002_w0003_w0004_and_w0202_hoist
     const expected_patched =
         "// corex check: file-expect(unused-import) -- module migration\n\n" ++
         "/| Computes step value.\n" ++
-        "@expect(single-char-ident, reason: \"math kernel\")\n" ++
+        "@expect(single-char-ident, reason=\"math kernel\")\n" ++
         "@expect(unused-binding)\n" ++
         "pub fn step(c: i32) -> i32 {\n" ++
         "    let val = c + 1; // corex check: expect(redundant-literal-type) -- test\n" ++

@@ -111,7 +111,7 @@ fn checked_b64_encoded_len(raw_len: usize, variant: Base64Variant, /): usize? {
 }
 
 /| Allocates an exact-capacity `Vec[u8]` of length `byte_len` from `context.allocator` for single-pass fill.
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque])
 fn alloc_exact_byte_vec(byte_len: usize, /): Vec[u8] {
     assert(byte_len <= 0x7FFF_FFFF_usize, "cx.encoding buffer exceeds 2 GiB String/Vec limit");
     let alloc_handle: AllocatorHandle = context.allocator;
@@ -138,9 +138,9 @@ pub mod Hex {
     /| : src: Input binary byte slice.
     /| : dst: Destination ASCII byte buffer.
     /| : upper: Emits `'A'..'F'` instead of `'a'..'f'` when `true`.
-    /| => Validated UTF-8 subslice of `dst` containing the encoded hexadecimal text.
+    /| = Validated UTF-8 subslice of `dst` containing the encoded hexadecimal text.
     /| ! OutputBufferTooSmall: `src.len() > usize.MAX / 2` or `dst.len() < src.len() * 2`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn encode_into(src: &[u8], dst: &mut [u8], /, *, upper: bool = false): str!HexError {
         let req_len: usize = src.len().checked_mul(2_usize) orelse {
             return .Err(.OutputBufferTooSmall);
@@ -178,7 +178,7 @@ pub mod Hex {
         }
         if src.len() <= 11_usize {
             var inline_buf: [u8; 24] = [0_u8; 24];
-            let view: str = Hex.encode_into(src, &mut inline_buf, upper: upper) catch {
+            let view: str = Hex.encode_into(src, &mut inline_buf, upper=) catch {
                 return String.new();
             };
             return String.from_str(view);
@@ -187,7 +187,7 @@ pub mod Hex {
             return panic("Hex.encode length overflow");
         };
         var out_vec: Vec[u8] = alloc_exact_byte_vec(req_len);
-        _ = Hex.encode_into(src, out_vec.as_mut_slice(), upper: upper) catch {
+        _ = Hex.encode_into(src, out_vec.as_mut_slice(), upper=) catch {
             return panic("Hex.encode buffer mismatch");
         };
         return String.from_utf8(own out_vec) catch {
@@ -204,8 +204,8 @@ pub mod Hex {
         let req_len: usize = src.len().checked_mul(2_usize) orelse {
             return panic("Hex.encode_in length overflow");
         };
-        let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed: false);
-        return Hex.encode_into(src, dst, upper: upper) catch {
+        let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed=false);
+        return Hex.encode_into(src, dst, upper=) catch {
             return panic("Hex.encode_in buffer mismatch");
         };
     }
@@ -214,7 +214,7 @@ pub mod Hex {
     /|
     /| : hex_text: Even-length ASCII hexadecimal slice.
     /| : dst: Destination binary byte buffer.
-    /| => Number of decoded bytes written (`hex_text.len() / 2`).
+    /| = Number of decoded bytes written (`hex_text.len() / 2`).
     /| ! OddLength: `hex_text.len() % 2 != 0`.
     /| ! InvalidHexByte: Non-hexadecimal byte encountered anywhere in `hex_text`.
     /| ! OutputBufferTooSmall: `dst.len() < hex_text.len() / 2`.
@@ -258,7 +258,7 @@ pub mod Hex {
     /|
     /| : N: Target fixed byte-array length.
     /| : hex_text: Hexadecimal string of exact byte length `2 * N`.
-    /| => Decoded `[u8; N]` array.
+    /| = Decoded `[u8; N]` array.
     /| ! OddLength: `N > usize.MAX / 2` or `hex_text.len() != 2 * N`.
     /| ! InvalidHexByte: Non-hexadecimal byte encountered in `hex_text`.
     @no_alloc @no_panic
@@ -292,14 +292,13 @@ pub mod Base64 {
     /| : src: Input binary slice.
     /| : dst: Destination ASCII byte buffer.
     /| : variant: Alphabet (`Standard` vs. `UrlSafe`) and `=` padding policy.
-    /| => Validated UTF-8 subslice of `dst` holding the Base64 representation.
+    /| = Validated UTF-8 subslice of `dst` holding the Base64 representation.
     /| ! OutputBufferTooSmall: Encoded length overflows `usize` or exceeds `dst.len()`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn encode_into(
         src: &[u8],
         dst: &mut [u8],
-        /,
-        *,
+        /, *,
         variant: Base64Variant = .Standard,
     ): str!Base64Error {
         let req_len: usize = checked_b64_encoded_len(src.len(), variant) orelse {
@@ -378,13 +377,13 @@ pub mod Base64 {
         };
         if req_len <= 23_usize {
             var inline_buf: [u8; 24] = [0_u8; 24];
-            let view: str = Base64.encode_into(src, &mut inline_buf, variant: variant) catch {
+            let view: str = Base64.encode_into(src, &mut inline_buf, variant=) catch {
                 return String.new();
             };
             return String.from_str(view);
         }
         var out_vec: Vec[u8] = alloc_exact_byte_vec(req_len);
-        _ = Base64.encode_into(src, out_vec.as_mut_slice(), variant: variant) catch {
+        _ = Base64.encode_into(src, out_vec.as_mut_slice(), variant=) catch {
             return panic("Base64.encode buffer mismatch");
         };
         return String.from_utf8(own out_vec) catch {
@@ -401,8 +400,8 @@ pub mod Base64 {
         let req_len: usize = checked_b64_encoded_len(src.len(), variant) orelse {
             return panic("Base64.encode_in output length overflow");
         };
-        let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed: false);
-        return Base64.encode_into(src, dst, variant: variant) catch {
+        let dst: &mut [u8] = arena.alloc_slice[u8](req_len, zeroed=false);
+        return Base64.encode_into(src, dst, variant=) catch {
             return panic("Base64.encode_in buffer mismatch");
         };
     }
@@ -413,7 +412,7 @@ pub mod Base64 {
     /| : dst: Destination binary slice.
     /| : variant: Alphabet and `=` padding variant.
     /| : strict_canonical: Rejects non-zero unused trailing pad bits (`TR==`, `TR`, `TWF=`, `TWF`) when `true`.
-    /| => Exact decoded byte count written into `dst`.
+    /| = Exact decoded byte count written into `dst`.
     /| ! InvalidLength: Malformed `len % 4 == 1` or missing mandatory `=` padding.
     /| ! InvalidCharacter: Character outside the selected alphabet (including interior `=` or `=` in unpadded modes).
     /| ! NonCanonicalPaddingBits: Unused trailing pad bits are non-zero while `strict_canonical` is `true`.
@@ -422,8 +421,7 @@ pub mod Base64 {
     pub fn decode_into(
         encoded: str,
         dst: &mut [u8],
-        /,
-        *,
+        /, *,
         variant: Base64Variant = .Standard,
         strict_canonical: bool = true,
     ): usize!Base64Error {
@@ -529,8 +527,7 @@ pub mod Base64 {
     /| Decodes `encoded` into a newly allocated `Vec[u8]`.
     pub fn decode(
         encoded: str,
-        /,
-        *,
+        /, *,
         variant: Base64Variant = .Standard,
         strict_canonical: bool = true,
     ): Vec[u8]!Base64Error {
@@ -550,8 +547,8 @@ pub mod Base64 {
         let written: usize = Base64.decode_into(
             encoded,
             out_vec.as_mut_slice(),
-            variant: variant,
-            strict_canonical: strict_canonical,
+            variant=,
+            strict_canonical=,
         )?;
         out_vec.truncate(written);
         return .Ok(own out_vec);
@@ -563,7 +560,7 @@ pub mod Base64 {
 @compile_assert(@size_of[Base64Variant]() == 1_usize and @align_of[Base64Variant]() == 1_usize);
 @compile_assert(@size_of[Base64Error]() == 1_usize and @align_of[Base64Error]() == 1_usize);
 @compile_assert(Base64.encoded_len(57_usize) == 76_usize);
-@compile_assert(Base64.encoded_len(1_usize, variant: .UrlSafeUnpadded) == 2_usize);
+@compile_assert(Base64.encoded_len(1_usize, variant=.UrlSafeUnpadded) == 2_usize);
 @compile_assert(Base64.max_decoded_len(4_usize) == 5_usize);
 
 // ---------------------------------------- TESTS ----------------------------------------
@@ -577,7 +574,7 @@ test "Hex constant-time full 256-byte sweep, case modes, arena encoding, and err
 
     // [1] Full `0x00..=0xFF` round-trip in both lowercase and uppercase:
     let lower_hex: String = Hex.encode(&all_bytes);
-    let upper_hex: String = Hex.encode(&all_bytes, upper: true);
+    let upper_hex: String = Hex.encode(&all_bytes, upper=true);
     assert(lower_hex.len() == 512_usize);
     assert(upper_hex.len() == 512_usize);
     assert(lower_hex.starts_with("000102030405060708090a0b0c0d0e0f"));
@@ -598,7 +595,7 @@ test "Hex constant-time full 256-byte sweep, case modes, arena encoding, and err
     assert(Hex.encode(b"").as_str() == "");
     assert(Hex.encode_in(&mut arena, b"") == "");
     assert(Hex.encode(b"\xde\xad\xbe\xef").as_str() == "deadbeef");
-    assert(Hex.encode_in(&mut arena, b"\xde\xad\xbe\xef", upper: true) == "DEADBEEF");
+    assert(Hex.encode_in(&mut arena, b"\xde\xad\xbe\xef", upper=true) == "DEADBEEF");
     let exact4 = Hex.decode_exact[4]("DeAdBeEf") catch [0_u8; 4];
     assert(exact4[0..4] == b"\xde\xad\xbe\xef");
     let exact0 = Hex.decode_exact[0]("") catch [1_u8; 0];
@@ -638,12 +635,12 @@ test "Base64 RFC 4648 §10 test vectors, 256-byte 4-variant sweep, and §3.5 can
     assert(Base64.encode(b"fooba").as_str() == "Zm9vYmE=");
     assert(Base64.encode(b"foobar").as_str() == "Zm9vYmFy");
 
-    assert(Base64.encode(b"f", variant: .StandardUnpadded).as_str() == "Zg");
-    assert(Base64.encode(b"fo", variant: .StandardUnpadded).as_str() == "Zm8");
-    assert(Base64.encode(b"\xfb\xff\xbf", variant: .Standard).as_str() == "+/+/");
-    assert(Base64.encode(b"\xfb\xff\xbf", variant: .UrlSafe).as_str() == "-_-_");
-    assert(Base64.encode(b"\xfb\xef", variant: .UrlSafe).as_str() == "--8=");
-    assert(Base64.encode(b"\xfb\xef", variant: .UrlSafeUnpadded).as_str() == "--8");
+    assert(Base64.encode(b"f", variant=.StandardUnpadded).as_str() == "Zg");
+    assert(Base64.encode(b"fo", variant=.StandardUnpadded).as_str() == "Zm8");
+    assert(Base64.encode(b"\xfb\xff\xbf", variant=.Standard).as_str() == "+/+/");
+    assert(Base64.encode(b"\xfb\xff\xbf", variant=.UrlSafe).as_str() == "-_-_");
+    assert(Base64.encode(b"\xfb\xef", variant=.UrlSafe).as_str() == "--8=");
+    assert(Base64.encode(b"\xfb\xef", variant=.UrlSafeUnpadded).as_str() == "--8");
 
     // [2] Full `0x00..=0xFF` round-trip across all 4 `Base64Variant`s (including 254/255/256 lengths):
     var all_bytes: [u8; 256] = [0_u8; 256];
@@ -659,11 +656,11 @@ test "Base64 RFC 4648 §10 test vectors, 256-byte 4-variant sweep, and §3.5 can
         var slice_len = 253_usize;
         while slice_len <= 256_usize {
             let sub: &[u8] = all_bytes[0..slice_len];
-            let enc_owned: String = Base64.encode(sub, variant: variant_mode);
-            let enc_arena: str = Base64.encode_in(&mut arena, sub, variant: variant_mode);
+            let enc_owned: String = Base64.encode(sub, variant=variant_mode);
+            let enc_arena: str = Base64.encode_in(&mut arena, sub, variant=variant_mode);
             assert(enc_owned.as_str() == enc_arena);
-            assert(enc_owned.len() == Base64.encoded_len(slice_len, variant: variant_mode));
-            let dec_vec = Base64.decode(enc_arena, variant: variant_mode) catch Vec[u8].new();
+            assert(enc_owned.len() == Base64.encoded_len(slice_len, variant=variant_mode));
+            let dec_vec = Base64.decode(enc_arena, variant=variant_mode) catch Vec[u8].new();
             assert(dec_vec.as_slice() == sub);
             slice_len += 1_usize;
         }
@@ -675,22 +672,22 @@ test "Base64 RFC 4648 §10 test vectors, 256-byte 4-variant sweep, and §3.5 can
     assert(pad_buf[0] == b'M');
     assert(Base64.decode_into("TR==", &mut pad_buf) == .Err(.NonCanonicalPaddingBits));
     assert(
-        Base64.decode_into("TR", &mut pad_buf, variant: .StandardUnpadded)
+        Base64.decode_into("TR", &mut pad_buf, variant=.StandardUnpadded)
             == .Err(.NonCanonicalPaddingBits),
     );
     assert(Base64.decode_into("TWE=", &mut pad_buf) == .Ok(2_usize));
     assert(pad_buf[0..2] == b"Ma");
     assert(Base64.decode_into("TWF=", &mut pad_buf) == .Err(.NonCanonicalPaddingBits));
     assert(
-        Base64.decode_into("TWF", &mut pad_buf, variant: .UrlSafeUnpadded)
+        Base64.decode_into("TWF", &mut pad_buf, variant=.UrlSafeUnpadded)
             == .Err(.NonCanonicalPaddingBits),
     );
 
     // Permissive `strict_canonical: false` accepts non-zero pad bits when interoperating with legacy encoders:
-    assert(Base64.decode_into("TR==", &mut pad_buf, strict_canonical: false) == .Ok(1_usize));
+    assert(Base64.decode_into("TR==", &mut pad_buf, strict_canonical=false) == .Ok(1_usize));
     assert(pad_buf[0] == b'M');
     assert(
-        Base64.decode_into("TWF", &mut pad_buf, variant: .StandardUnpadded, strict_canonical: false)
+        Base64.decode_into("TWF", &mut pad_buf, variant=.StandardUnpadded, strict_canonical=false)
             == .Ok(2_usize),
     );
     assert(pad_buf[0..2] == b"Ma");
@@ -700,13 +697,13 @@ test "Base64 RFC 4648 §10 test vectors, 256-byte 4-variant sweep, and §3.5 can
     assert(Base64.decode_into("A===", &mut pad_buf) == .Err(.InvalidCharacter));
     assert(Base64.decode_into("====", &mut pad_buf) == .Err(.InvalidCharacter));
     assert(
-        Base64.decode_into("TQ==", &mut pad_buf, variant: .StandardUnpadded)
+        Base64.decode_into("TQ==", &mut pad_buf, variant=.StandardUnpadded)
             == .Err(.InvalidCharacter),
     );
-    assert(Base64.decode_into("+/+/", &mut pad_buf, variant: .UrlSafe) == .Err(.InvalidCharacter));
-    assert(Base64.decode_into("-_-_", &mut pad_buf, variant: .Standard) == .Err(.InvalidCharacter));
-    assert(Base64.decode_into("A", &mut pad_buf, variant: .UrlSafeUnpadded) == .Err(.InvalidLength));
-    assert(Base64.decode_into("TQ", &mut pad_buf, variant: .Standard) == .Err(.InvalidLength));
+    assert(Base64.decode_into("+/+/", &mut pad_buf, variant=.UrlSafe) == .Err(.InvalidCharacter));
+    assert(Base64.decode_into("-_-_", &mut pad_buf, variant=.Standard) == .Err(.InvalidCharacter));
+    assert(Base64.decode_into("A", &mut pad_buf, variant=.UrlSafeUnpadded) == .Err(.InvalidLength));
+    assert(Base64.decode_into("TQ", &mut pad_buf, variant=.Standard) == .Err(.InvalidLength));
     var one_byte: [u8; 1] = [0_u8; 1];
     assert(Base64.encode_into(b"f", &mut one_byte) == .Err(.OutputBufferTooSmall));
     assert(Base64.decode_into("TWE=", &mut one_byte) == .Err(.OutputBufferTooSmall));

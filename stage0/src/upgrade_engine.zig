@@ -674,19 +674,19 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
     },
     .{
         .id = .ur_22_04_attributes_enums_and_bitfields,
-        .explanation = "Attribute arguments use ':', 'bit_field' and integer-backed 'enum' items use " ++
+        .explanation = "Attribute arguments use compact 'key=val', 'bit_field' and integer-backed 'enum' items use " ++
             "': BackingType', nominal members use ',', and 'fn' items omit redundant '-> unit'.",
         .before_cx =
         \\@repr(u8)
         \\enum Mode { Read = 0; Write = 1; }
         \\type Flags = bit_field u8 { ready: bool | 1; };
-        \\@align(bytes = 16)
+        \\@align(bytes: 16)
         \\fn reset() -> unit {}
         ,
         .after_cx =
         \\enum Mode: u8 { Read = 0, Write = 1 }
         \\bit_field Flags: u8 { ready: bool | 1 }
-        \\@align(bytes: 16)
+        \\@align(bytes=16)
         \\fn reset() {}
         ,
     },
@@ -902,7 +902,7 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
         \\pub struct SlabHeader { pub addr: u64 }
         ,
         .after_cx =
-        \\@repr(C, align: .CacheLine, zero_pad: true)
+        \\@repr(C, align=.CacheLine, zero_pad=true)
         \\pub struct SlabHeader {
         \\    pub addr: u64,
         \\}
@@ -986,7 +986,7 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
     },
     .{
         .id = .ur_29_02_return_docstring_fat_arrow,
-        .explanation = "Return documentation lines use '/| => …' (matching 'fn f(): T => expr;') and embedded " ++
+        .explanation = "Return documentation lines use '/| = …' and embedded " ++
             "CoreX docstring code fences migrate legacy '->' return clauses to ':'.",
         .before_cx =
         \\/| Parses an unsigned port.
@@ -995,7 +995,7 @@ pub const UPGRADE_RULE_EXAMPLES: [upgrade_rules.UPGRADE_RULE_COUNT]UpgradeRuleEx
         ,
         .after_cx =
         \\/| Parses an unsigned port.
-        \\/| => The decoded port value.
+        \\/| = The decoded port value.
         \\pub fn port(): u16 => 80_u16;
         ,
     },
@@ -3648,7 +3648,7 @@ fn collectCorexDocFenceLineArrowFixes(
     }
 }
 
-/// Collects Tier 1 `UR-29-02` fixes rewriting `/| ->` return docstring sigils to `/| =>` and upgrading fenced CoreX snippets.
+/// Collects Tier 1 `UR-29-02` fixes rewriting `/| ->` and `/| =>` return docstring sigils to `/| =` and upgrading fenced CoreX snippets.
 fn collectReturnDocstringFatArrowTier1Fixes(
     source: []const u8,
     base_offset: u32,
@@ -3726,15 +3726,15 @@ fn collectReturnDocstringFatArrowTier1Fixes(
                     is_corex_fence = false;
                 }
             } else if (!in_doc_fence) {
-                if (std.mem.startsWith(u8, content, "->") and
+                if ((std.mem.startsWith(u8, content, "->") or std.mem.startsWith(u8, content, "=>")) and
                     (content.len == 2 or isAsciiWhitespace(content[2])))
                 {
                     try collector.appendSingleEdit(
                         .syntax_canonicalization,
                         base_offset +| @as(u32, @intCast(content_start)),
                         base_offset +| @as(u32, @intCast(content_start + 2)),
-                        "=>",
-                        "UR-29-02: rewrite `/| ->` return docstring sigil to `/| =>`",
+                        "=",
+                        "UR-29-02: rewrite legacy return docstring sigil to `/| =`",
                     );
                 }
             } else if (is_corex_fence) {
@@ -6296,7 +6296,7 @@ fn tryCollectOmitFnUnitReturnFix(
     );
 }
 
-/// Collects `UR-22-04` (`@$attr($k = $v)` -> `@$attr($k: $v)`, `bit_field`, `enum`, `,` fields, omit `-> unit`) fixes.
+/// Collects `UR-22-04` (`@$attr($k: $v)` -> `@$attr($k=$v)`, `bit_field`, `enum`, `,` fields, omit `-> unit`) fixes.
 fn collectAttrEnumBitfieldAndUnitFixes(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -6314,7 +6314,7 @@ fn collectAttrEnumBitfieldAndUnitFixes(
         const rec = cst_arena.getNode(cst_id);
         const sub_end = @min(idx + @max(@as(usize, rec.subtree_size), 1), cst_count);
 
-        // [1] `@$attr($k = $v)` -> `@$attr($k: $v)` (deferring layout/link attrs to `UR-24-03` when active):
+        // [1] `@$attr($k: $v)` -> `@$attr($k=$v)` (deferring layout/link attrs to `UR-24-03` when active):
         if (rec.kind == .attribute) {
             if (extractCstTokenSpan(cst_arena, tok_buf, cst_id)) |attr_sp| {
                 if (is_ur24_03_enabled and attr_sp.first_tok.asInt() + 1 <= attr_sp.last_tok.asInt() and
@@ -6342,20 +6342,26 @@ fn collectAttrEnumBitfieldAndUnitFixes(
                     if (paren_depth == 1 and tok_i >= 1 and tok_i + 1 <= attr_sp.last_tok.asInt()) {
                         const prev_k = tok_buf.getToken(TokenIndex.fromInt(tok_i - 1)).kind;
                         const cur_rec = tok_buf.getToken(TokenIndex.fromInt(tok_i));
-                        const eq_rec = tok_buf.getToken(TokenIndex.fromInt(tok_i + 1));
+                        const colon_rec = tok_buf.getToken(TokenIndex.fromInt(tok_i + 1));
                         if ((prev_k == .lparen or prev_k == .comma) and
                             (cur_rec.kind == .ident or cur_rec.kind.isKeyword()) and
-                            eq_rec.kind == .eq and
-                            !hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, eq_rec.byte_offset))
+                            colon_rec.kind == .colon)
                         {
                             const key_end = cur_rec.byte_offset +| cur_rec.byte_len;
-                            try collector.appendSingleEdit(
-                                .syntax_canonicalization,
-                                key_end,
-                                eq_rec.byte_offset +| eq_rec.byte_len,
-                                ":",
-                                "UR-22-04: replace retired `=` in attribute argument with `:`",
-                            );
+                            var replace_end: usize = colon_rec.byte_offset +| colon_rec.byte_len;
+                            while (replace_end < source.len and
+                                (source[replace_end] == ' ' or source[replace_end] == '\t')) : (replace_end += 1)
+                            {}
+                            const clamped_end: u32 = @intCast(replace_end);
+                            if (!hasCommentsInByteRange(source, tok_buf, cur_rec.byte_offset, clamped_end)) {
+                                try collector.appendSingleEdit(
+                                    .syntax_canonicalization,
+                                    key_end,
+                                    clamped_end,
+                                    "=",
+                                    "UR-22-04: replace retired `:` in attribute argument with `=`",
+                                );
+                            }
                         }
                     }
                 }
@@ -8676,7 +8682,7 @@ fn stripOptionalAttrKeyPrefix(raw_arg: []const u8, allowed_keys: []const []const
     return trimmed;
 }
 
-/// Normalizes an `@align(…)` / `@repr(align: …)` value (`cache_line` -> `.CacheLine`).
+/// Normalizes an `@align(…)` / `@repr(align=…)` value (`cache_line` -> `.CacheLine`).
 fn normalizeReprAlignValue(raw_arg: []const u8) []const u8 {
     const clean = stripOptionalAttrKeyPrefix(raw_arg, &.{ "bytes", "align" });
     if (CACHE_LINE_ALIAS_SET.has(clean)) {
@@ -8685,7 +8691,7 @@ fn normalizeReprAlignValue(raw_arg: []const u8) []const u8 {
     return clean;
 }
 
-/// Normalizes a `@packed` / `@packed(k)` / `@repr(packed: …)` value.
+/// Normalizes a `@packed` / `@packed(k)` / `@repr(packed=…)` value.
 fn normalizeReprPackedValue(raw_arg: []const u8) []const u8 {
     const clean = stripOptionalAttrKeyPrefix(raw_arg, &.{ "packed", "align", "bytes" });
     return if (clean.len > 0) clean else "true";
@@ -8898,19 +8904,19 @@ fn collectConsolidatedReprAndLinkFixes(
                 }
                 if (packed_val) |pk_str| {
                     if (has_emitted_arg) try repr_buf.appendSlice(allocator, ", ");
-                    try repr_buf.appendSlice(allocator, "packed: ");
+                    try repr_buf.appendSlice(allocator, "packed=");
                     try repr_buf.appendSlice(allocator, pk_str);
                     has_emitted_arg = true;
                 }
                 if (align_val) |al_str| {
                     if (has_emitted_arg) try repr_buf.appendSlice(allocator, ", ");
-                    try repr_buf.appendSlice(allocator, "align: ");
+                    try repr_buf.appendSlice(allocator, "align=");
                     try repr_buf.appendSlice(allocator, al_str);
                     has_emitted_arg = true;
                 }
                 if (zero_pad_val) |zp_str| {
                     if (has_emitted_arg) try repr_buf.appendSlice(allocator, ", ");
-                    try repr_buf.appendSlice(allocator, "zero_pad: ");
+                    try repr_buf.appendSlice(allocator, "zero_pad=");
                     try repr_buf.appendSlice(allocator, zp_str);
                 }
                 try repr_buf.append(allocator, ')');
@@ -9009,12 +9015,12 @@ fn collectConsolidatedReprAndLinkFixes(
                 defer link_buf.deinit(allocator);
                 try link_buf.appendSlice(allocator, "@link(");
                 if (link_name_val) |nm_str| {
-                    try link_buf.appendSlice(allocator, "name: ");
+                    try link_buf.appendSlice(allocator, "name=");
                     try link_buf.appendSlice(allocator, nm_str);
                 }
                 if (link_section_val) |sec_str| {
                     if (link_name_val != null) try link_buf.appendSlice(allocator, ", ");
-                    try link_buf.appendSlice(allocator, "section: ");
+                    try link_buf.appendSlice(allocator, "section=");
                     try link_buf.appendSlice(allocator, sec_str);
                 }
                 try link_buf.append(allocator, ')');
@@ -19921,12 +19927,12 @@ test "test_tier1_and_tier2_synergy_ur21_and_ur22_rewrites" {
     try std.testing.expect(std.mem.indexOf(u8, out, "extern \"C\" fn free_raw(ptr: *opaque);") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "test \"bitfield and modes\" {") != null);
 
-    // `UR-22-04` & `UR-24-03` (`enum`, `bit_field` member preservation, `@repr(align: 16)`, `,` fields, omit `-> unit`):
+    // `UR-22-04` & `UR-24-03` (`enum`, `bit_field` member preservation, `@repr(align=16)`, `,` fields, omit `-> unit`):
     try std.testing.expect(std.mem.indexOf(u8, out, "pub enum Mode: u8 {") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "bit_field RegFlags: u8 {") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "ready: bool | 1,") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "mode: u8 | 7,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "@repr(align: 16)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@repr(align=16)") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "@no_alloc") != null);
 
     // `UR-22-00`, `UR-22-01`, `UR-22-02`, `UR-22-03`, `UR-21-01`, `UR-21-03`, `UR-24-01`:
@@ -20026,7 +20032,7 @@ test "test_tier3_semantic_modernizers_and_surgical_rule_filter" {
 
     // `UR-21-06` (`with_arena` without `return` upgrades; `with_arena` containing `return` is skipped) + `W0403`:
     const arena_and_dep_in =
-        \\@deprecated(upgrade: "modern_inc($0)")
+        \\@deprecated(upgrade="modern_inc($0)")
         \\pub fn legacy_inc(val: i32) -> i32 {
         \\    return modern_inc(val);
         \\}
@@ -20257,7 +20263,7 @@ test "test_precedence_rewrites_ur21_05_pipe_and_ur22_03_slice_array_fn_ptr" {
 
 test "test_deprecated_variadic_and_comment_guards_plus_standalone_fix_inline" {
     const dep_src =
-        \\@deprecated("use c_printf_v2", upgrade: "c_printf_v2($0)")
+        \\@deprecated("use c_printf_v2", upgrade="c_printf_v2($0)")
         \\extern "C" fn c_printf(fmt_ptr: *u8, ...) -> i32;
         \\
         \\extern "C" fn c_printf_v2(fmt_ptr: *u8, ...) -> i32;
@@ -20266,7 +20272,7 @@ test "test_deprecated_variadic_and_comment_guards_plus_standalone_fix_inline" {
         \\    return lhs +% rhs;
         \\}
         \\
-        \\@deprecated("use modern_add", upgrade: "modern_add($0, $1)")
+        \\@deprecated("use modern_add", upgrade="modern_add($0, $1)")
         \\pub fn legacy_add(lhs: i32, rhs: i32) -> i32 {
         \\    return modern_add(lhs, rhs);
         \\}
@@ -20677,11 +20683,11 @@ test "test_dr24_ur24_00_through_ur24_06_showcases_and_idempotency" {
 
     // `UR-24-03` & `UR-24-04` + horizontal `fmt_engine` attribute packing (`<= 100` cols, `.CacheLine`):
     try std.testing.expect(
-        std.mem.indexOf(u8, out, "@repr(C, align: .CacheLine, zero_pad: true) @derive(Copy, Clone, Equatable)\npub struct Span16") != null,
+        std.mem.indexOf(u8, out, "@repr(C, align=.CacheLine, zero_pad=true) @derive(Copy, Clone, Equatable)\npub struct Span16") != null,
     );
-    try std.testing.expect(std.mem.indexOf(u8, out, "@repr(C, packed: 2)\npub struct WireHdr") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "@repr(C, packed=2)\npub struct WireHdr") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, out, "@link(name: \"__cx_ring_sym\", section: \".text.hot\")\npub fn exported_hook()") != null,
+        std.mem.indexOf(u8, out, "@link(name=\"__cx_ring_sym\", section=\".text.hot\")\npub fn exported_hook()") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, out, "@no_alloc @no_panic @must_use\npub fn id(") != null);
 
@@ -20803,9 +20809,9 @@ test "test_phase114a_ur26_ur29_ur30_ur31_ur32_upgrade_rules" {
     try std.testing.expect(!pass1.is_rolled_back);
 
     const out = pass1.upgraded_source;
-    // `UR-29-02` docstring return fat-arrow & fenced `->` -> `:`:
+    // `UR-29-02` docstring return `=` & fenced `->` -> `:`:
     try std.testing.expect(std.mem.indexOf(u8, out, "/# fn demo(val: i32): i32 => val;") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "/| => Doubled 32-bit integer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "/| = Doubled 32-bit integer.") != null);
     // `UR-30-01`, `UR-30-02`, `UR-30-03` + `fmt_engine` 4-tier `use` canonicalization:
     try std.testing.expect(std.mem.indexOf(u8, out, "mod dead_submod") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "use cx/fs.File;") != null);

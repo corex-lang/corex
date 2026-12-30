@@ -844,10 +844,10 @@ test "test_std03_step1_redteam_and_gate_stage0_regressions_4tier" {
         "}\n\n" ++
         "impl LockCell {\n" ++
         "    pub fn new(): LockCell => LockCell { state: AtomicU32.new(0_u32) };\n\n" ++
-        "    pub fn read(&self): u32 => self.state.load(order: .Acquire);\n\n" ++
+        "    pub fn read(&self): u32 => self.state.load(order=.Acquire);\n\n" ++
         "    pub fn with_lock[R](&self, body: ||: R, /): R {\n" ++
-        "        self.state.store(9_u32, order: .Release);\n" ++
-        "        defer self.state.store(0_u32, order: .Release);\n" ++
+        "        self.state.store(9_u32, order=.Release);\n" ++
+        "        defer self.state.store(0_u32, order=.Release);\n" ++
         "        return body();\n" ++
         "    }\n" ++
         "}\n\n" ++

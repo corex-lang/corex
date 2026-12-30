@@ -84,67 +84,67 @@ const FUZZ_CLI_PROBE_SRC =
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| Declarative `@cli_command` fuzz target with negatable switches, countable `-v`, and positionals.
     \\@derive(Copy, Equatable, Clone, Debug)
-    \\@cli_command(name: "fuzz-cli", version: "1.2.3", about: "Deterministic CLI fuzz target")
+    \\@cli_command(name="fuzz-cli", version="1.2.3", about="Deterministic CLI fuzz target")
     \\struct FuzzCliOpts {
     \\    /| Toggleable ANSI color switch (`-c`, `--[no-]color`).
-    \\    @flag(short: 'c', long: "color", help: "Toggle ANSI color", negatable: true)
+    \\    @flag(short='c', long="color", help="Toggle ANSI color", negatable=true)
     \\    color: bool = true,
     \\    /| Output format selector (`-f`, `--format`).
-    \\    @arg(short: 'f', long: "format", value_name: "FMT", help: "Output format")
+    \\    @arg(short='f', long="format", value_name="FMT", help="Output format")
     \\    format: str = "text",
     \\    /| Worker thread count (`-j`, `--jobs`).
-    \\    @arg(short: 'j', long: "jobs", value_name: "N", help: "Worker thread count")
+    \\    @arg(short='j', long="jobs", value_name="N", help="Worker thread count")
     \\    jobs: u16 = 4,
     \\    /| Optional output path (`-o`, `--output`).
-    \\    @arg(short: 'o', long: "output", value_name: "PATH", help: "Output artifact")
+    \\    @arg(short='o', long="output", value_name="PATH", help="Output artifact")
     \\    output: str? = .None,
     \\    /| Non-negatable quiet flag (`-q`, `--quiet`).
-    \\    @flag(short: 'q', long: "quiet", help: "Suppress non-error output")
+    \\    @flag(short='q', long="quiet", help="Suppress non-error output")
     \\    quiet: bool = false,
     \\    /| Negatable release optimization flag (`-r`, `--[no-]release`).
-    \\    @flag(short: 'r', long: "release", help: "Enable release mode", negatable: true)
+    \\    @flag(short='r', long="release", help="Enable release mode", negatable=true)
     \\    release: bool = false,
     \\    /| Countable verbosity counter (`-v`, `--verbose`).
-    \\    @flag(short: 'v', long: "verbose", help: "Increase verbosity")
+    \\    @flag(short='v', long="verbose", help="Increase verbosity")
     \\    verbose: u8 = 0,
     \\    /| Optional primary positional entry target (`<ENTRY>`).
-    \\    @arg(value_name: "ENTRY", help: "Primary target path", positional: true)
+    \\    @arg(value_name="ENTRY", help="Primary target path", positional=true)
     \\    entry: str = "",
     \\    /| Optional secondary positional target (`<EXTRA>`).
-    \\    @arg(value_name: "EXTRA", help: "Secondary target path", positional: true)
+    \\    @arg(value_name="EXTRA", help="Secondary target path", positional=true)
     \\    extra: str = "",
     \\}
     \\
     \\/| Declarative `@cli_subcommand` router exercising exact dispatch, aliases, and OSA typo suggestions.
     \\@derive(Copy, Equatable, Clone, Debug)
-    \\@cli_command(name: "fuzz-sub", version: "1.2.3", about: "Subcommand fuzz router")
+    \\@cli_command(name="fuzz-sub", version="1.2.3", about="Subcommand fuzz router")
     \\enum FuzzCliSub: u8 {
     \\    /| Benchmark subcommand (`bench`, `b`).
-    \\    @cli_subcommand(name: "bench", alias: "b", about: "Run benchmarks")
+    \\    @cli_subcommand(name="bench", alias="b", about="Run benchmarks")
     \\    Bench = 0,
     \\    /| Build subcommand (`build`).
-    \\    @cli_subcommand(name: "build", about: "Build targets")
+    \\    @cli_subcommand(name="build", about="Build targets")
     \\    Build = 1,
     \\    /| Check subcommand (`check`, `c`).
-    \\    @cli_subcommand(name: "check", alias: "c", about: "Check workspace")
+    \\    @cli_subcommand(name="check", alias="c", about="Check workspace")
     \\    Check = 2,
     \\    /| Format subcommand (`fmt`, `f`).
-    \\    @cli_subcommand(name: "fmt", alias: "f", about: "Format sources")
+    \\    @cli_subcommand(name="fmt", alias="f", about="Format sources")
     \\    Fmt = 3,
     \\    /| Test subcommand (`test`, `t`).
-    \\    @cli_subcommand(name: "test", alias: "t", about: "Execute tests")
+    \\    @cli_subcommand(name="test", alias="t", about="Execute tests")
     \\    Test = 4,
     \\}
     \\
     \\/| Payload-carrying `@cli_command` subcommand router exercising `@Type` & `@variant_init`.
     \\@derive(Equatable, Clone, Debug)
-    \\@cli_command(name: "fuzz-rich", version: "1.2.3", about: "Payload subcommand router")
+    \\@cli_command(name="fuzz-rich", version="1.2.3", about="Payload subcommand router")
     \\enum FuzzCliRichSub {
     \\    /| Payload subcommand carrying `FuzzCliOpts` (`exec`, `x`).
-    \\    @cli_subcommand(name: "exec", alias: "x", about: "Execute with flags")
+    \\    @cli_subcommand(name="exec", alias="x", about="Execute with flags")
     \\    Exec(FuzzCliOpts),
     \\    /| Payloadless ping subcommand (`ping`, `p`).
-    \\    @cli_subcommand(name: "ping", alias: "p", about: "Ping target")
+    \\    @cli_subcommand(name="ping", alias="p", about="Ping target")
     \\    Ping,
     \\}
     \\
@@ -247,17 +247,17 @@ const FUZZ_CLI_PROBE_SRC =
     \\        enable_alloc_telemetry();
     \\        reset_alloc_telemetry();
     \\
-    \\        let self_d: u8 = damerau_levenshtein_osa(str_a.as_str(), str_a.as_str(), max_dist: 64_u8);
-    \\        let d_ab_64: u8 = damerau_levenshtein_osa(str_a.as_str(), str_b.as_str(), max_dist: 64_u8);
-    \\        let d_ba_64: u8 = damerau_levenshtein_osa(str_b.as_str(), str_a.as_str(), max_dist: 64_u8);
+    \\        let self_d: u8 = damerau_levenshtein_osa(str_a.as_str(), str_a.as_str(), max_dist=64_u8);
+    \\        let d_ab_64: u8 = damerau_levenshtein_osa(str_a.as_str(), str_b.as_str(), max_dist=64_u8);
+    \\        let d_ba_64: u8 = damerau_levenshtein_osa(str_b.as_str(), str_a.as_str(), max_dist=64_u8);
     \\        let d_ab_def: u8 = damerau_levenshtein_osa(str_a.as_str(), str_b.as_str());
     \\        let d_ba_def: u8 = damerau_levenshtein_osa(str_b.as_str(), str_a.as_str());
-    \\        let d_bc_64: u8 = damerau_levenshtein_osa(str_b.as_str(), str_c.as_str(), max_dist: 64_u8);
-    \\        let d_ac_64: u8 = damerau_levenshtein_osa(str_a.as_str(), str_c.as_str(), max_dist: 64_u8);
+    \\        let d_bc_64: u8 = damerau_levenshtein_osa(str_b.as_str(), str_c.as_str(), max_dist=64_u8);
+    \\        let d_ac_64: u8 = damerau_levenshtein_osa(str_a.as_str(), str_c.as_str(), max_dist=64_u8);
     \\        let closest: str? = suggest_closest_token(
     \\            str_a.as_str(),
     \\            candidates,
-    \\            max_dist: MAX_TYPO_DIST,
+    \\            max_dist=MAX_TYPO_DIST,
     \\        );
     \\
     \\        let osa_snap = snapshot_alloc_telemetry();
@@ -300,9 +300,9 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\            let mid_s = String.from_utf8(own mut_mid) catch return 15;
     \\            let end_s = String.from_utf8(own mut_end) catch return 15;
-    \\            let step1: u8 = damerau_levenshtein_osa(str_c.as_str(), mid_s.as_str(), max_dist: 64_u8);
-    \\            let step2: u8 = damerau_levenshtein_osa(mid_s.as_str(), end_s.as_str(), max_dist: 64_u8);
-    \\            let direct: u8 = damerau_levenshtein_osa(str_c.as_str(), end_s.as_str(), max_dist: 64_u8);
+    \\            let step1: u8 = damerau_levenshtein_osa(str_c.as_str(), mid_s.as_str(), max_dist=64_u8);
+    \\            let step2: u8 = damerau_levenshtein_osa(mid_s.as_str(), end_s.as_str(), max_dist=64_u8);
+    \\            let direct: u8 = damerau_levenshtein_osa(str_c.as_str(), end_s.as_str(), max_dist=64_u8);
     \\            if step1 != 1_u8 or step2 != 1_u8 or direct > (step1 + step2) {
     \\                return 16;
     \\            }
@@ -383,7 +383,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\        let opts_res: FuzzCliOpts!CliError = cli.parse_from_slice[FuzzCliOpts](active_argv);
     \\        let sub_res: FuzzCliSub!CliError = cli.parse_from_slice[FuzzCliSub](&sub_argv);
     \\        if opts_res is .Err(cli_err) {
-    \\            write_cli_error(&mut writer, &cli_err, caps: plain_caps) catch {};
+    \\            write_cli_error(&mut writer, &cli_err, caps=plain_caps) catch {};
     \\        }
     \\
     \\        let cli_snap = snapshot_alloc_telemetry();
@@ -501,9 +501,9 @@ const FUZZ_CLI_PROBE_SRC =
     \\    let severities: [DiagSeverity; 4] = [.Error, .Warning, .Note, .Help];
     \\    let notes_view: &[str] = &DIAG_NOTES;
     \\    var render_buf: [u8; 8_192] = [0_u8; 8_192];
-    \\    var stage_arena = Arena.new(slab_bytes: 4_096_usize);
+    \\    var stage_arena = Arena.new(slab_bytes=4_096_usize);
     \\    defer stage_arena.release();
-    \\    var apply_arena = Arena.new(slab_bytes: 4_096_usize);
+    \\    var apply_arena = Arena.new(slab_bytes=4_096_usize);
     \\    defer apply_arena.release();
     \\
     \\    var idx = 0_usize;
@@ -580,7 +580,7 @@ const FUZZ_CLI_PROBE_SRC =
     \\
     \\        enable_alloc_telemetry();
     \\        reset_alloc_telemetry();
-    \\        let diag_res = render_diagnostic(&mut diag_w, &report, caps: caps);
+    \\        let diag_res = render_diagnostic(&mut diag_w, &report, caps=);
     \\        let diag_snap = snapshot_alloc_telemetry();
     \\        disable_alloc_telemetry();
     \\
@@ -640,8 +640,8 @@ const FUZZ_CLI_PROBE_SRC =
     \\                    "fuzz.cx",
     \\                    src_text,
     \\                    patched_str,
-    \\                    context_lines: idx % 4_usize,
-    \\                    caps: caps,
+    \\                    context_lines=idx % 4_usize,
+    \\                    caps=,
     \\                ) is .Ok(_) {
     \\                    if not is_valid_utf8(diff_sw.written()) {
     \\                        return 34;
@@ -662,8 +662,8 @@ const FUZZ_CLI_PROBE_SRC =
     \\                "pair.cx",
     \\                src_text,
     \\                alt_src,
-    \\                context_lines: (idx + 1_usize) % 4_usize,
-    \\                caps: caps,
+    \\                context_lines=(idx + 1_usize) % 4_usize,
+    \\                caps=,
     \\            ) is .Ok(_) {
     \\                if not is_valid_utf8(cross_sw.written()) {
     \\                    return 37;
@@ -732,8 +732,8 @@ const FUZZ_JSON_PROBE_SRC =
     \\    Pair(i32, bool),
     \\}
     \\
-    \\/| Nested `@serde(rename_all: .CamelCase)` item struct with optional `skip_if_none` note.
-    \\@derive(Equatable, Debug, Serialize, Deserialize) @serde(rename_all: .CamelCase)
+    \\/| Nested `@serde(rename_all=.CamelCase)` item struct with optional `skip_if_none` note.
+    \\@derive(Equatable, Debug, Serialize, Deserialize) @serde(rename_all=.CamelCase)
     \\struct FuzzJsonItem {
     \\    /| Unsigned 64-bit identifier (`"itemId"`).
     \\    item_id: u64,
@@ -744,12 +744,12 @@ const FUZZ_JSON_PROBE_SRC =
     \\    /| Escaped or UTF-8 string (`"label"`).
     \\    label: String,
     \\    /| Optional note omitted when `.None`.
-    \\    @serde(skip_if_none: true, default_if_missing: true)
+    \\    @serde(skip_if_none=true, default_if_missing=true)
     \\    note: String? = .None,
     \\}
     \\
     \\/| Root JSON fuzz document exercising 64-bit ints, Eisel–Lemire floats, escapes, and nested arrays.
-    \\@derive(Equatable, Debug, Serialize, Deserialize) @serde(deny_unknown_fields: true)
+    \\@derive(Equatable, Debug, Serialize, Deserialize) @serde(deny_unknown_fields=true)
     \\struct FuzzJsonDoc {
     \\    /| Sequence counter (`0..u64.MAX`).
     \\    seq: u64,
@@ -1411,7 +1411,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\        "\\u0041\\u03BB\\uD834\\uDD1E",
     \\    ];
     \\
-    \\    var arena = Arena.new(slab_bytes: 8_192_usize);
+    \\    var arena = Arena.new(slab_bytes=8_192_usize);
     \\    defer arena.release();
     \\    var swar_words = Vec[json.TapeWord].with_capacity(128_usize);
     \\    var swar_strs = Vec[u8].with_capacity(128_usize);
@@ -1619,7 +1619,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\        ],
     \\    ];
     \\
-    \\    var arena = Arena.new(slab_bytes: 8_192_usize);
+    \\    var arena = Arena.new(slab_bytes=8_192_usize);
     \\    defer arena.release();
     \\    let baseline_blocks: u64 = snapshot_alloc_telemetry().live_system_blocks;
     \\
@@ -1687,7 +1687,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\                );
     \\            },
     \\            6_usize => {
-    \\                // Unknown field against `@serde(deny_unknown_fields: true)`:
+    \\                // Unknown field against `@serde(deny_unknown_fields=true)`:
     \\                buf.extend_from_slice(
     \\                    b"{\"seq\":1,\"signed_big\":0,\"sci_val\":0.0,\"escaped_txt\":\"\",",
     \\                );
@@ -1741,7 +1741,7 @@ const FUZZ_JSON_PROBE_SRC =
     \\        };
     \\        var brd = ByteReader.new(bad_frame);
     \\        var bufr = BufReader.over_slice(brd.as_reader(), &mut lsp_rbuf);
-    \\        let frame_res = json.read_lsp_frame(&mut arena, &mut bufr, max_bytes: 1_024_usize);
+    \\        let frame_res = json.read_lsp_frame(&mut arena, &mut bufr, max_bytes=1_024_usize);
     \\        if frame_res is .Ok(_) {
     \\            return 45;
     \\        }
@@ -1820,10 +1820,10 @@ const FUZZ_TOML_PROBE_SRC =
     \\    /| Retained core runtime dependency.
     \\    core_rt: String,
     \\    /| Surgically inserted extra dependency.
-    \\    @serde(skip_if_none: true, default_if_missing: true)
+    \\    @serde(skip_if_none=true, default_if_missing=true)
     \\    extra_dep: String? = .None,
     \\    /| Optional legacy dependency removed by `TomlEditor.remove_key`.
-    \\    @serde(skip_if_none: true, default_if_missing: true)
+    \\    @serde(skip_if_none=true, default_if_missing=true)
     \\    legacy_dep: String? = .None,
     \\}
     \\
@@ -1837,7 +1837,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\    /| Optimization level.
     \\    opt_level: u32 = 2,
     \\    /| Optional description (`inserted surgically via TomlEditor.set_key`).
-    \\    @serde(skip_if_none: true, default_if_missing: true)
+    \\    @serde(skip_if_none=true, default_if_missing=true)
     \\    summary: String? = .None,
     \\    /| Feature flag array (`modified via array_push_unique and array_remove`).
     \\    default_set: Vec[String],
@@ -1970,11 +1970,11 @@ const FUZZ_TOML_PROBE_SRC =
     \\        "'single-line-literal'",
     \\    ];
     \\
-    \\    var cst_arena = Arena.new(slab_bytes: 4_096_usize);
+    \\    var cst_arena = Arena.new(slab_bytes=4_096_usize);
     \\    defer cst_arena.release();
-    \\    var ed_arena = Arena.new(slab_bytes: 4_096_usize);
+    \\    var ed_arena = Arena.new(slab_bytes=4_096_usize);
     \\    defer ed_arena.release();
-    \\    var doc_arena = Arena.new(slab_bytes: 4_096_usize);
+    \\    var doc_arena = Arena.new(slab_bytes=4_096_usize);
     \\    defer doc_arena.release();
     \\
     \\    var doc_i = 0_usize;
@@ -2014,7 +2014,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        src.write_fmt(f"pkg_name = \"dep_a\"\nstamp = {dt_lit}\nnotes = {ml_lit}\n");
     \\
     \\        // [1] Lossless CST parse & 100% byte-for-byte token stream reconstruction:
-    \\        let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, src.as_str(), spec: .V1_1)
+    \\        let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, src.as_str(), spec=.V1_1)
     \\            catch return 10;
     \\        if not is_cst_lossless_equal(&cst, src.as_str()) {
     \\            return 11;
@@ -2024,7 +2024,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            let orig_doc: FuzzTomlDoc = toml.from_str[FuzzTomlDoc](
     \\                &mut doc_arena,
     \\                src.as_str(),
-    \\                spec: .V1_1,
+    \\                spec=.V1_1,
     \\            ) catch return 12;
     \\            let emitted: String = toml.to_string(&orig_doc) catch return 13;
     \\            {
@@ -2111,7 +2111,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            let patched_cst: toml.TomlCstArena = toml.parse_cst(
     \\                &mut doc_arena,
     \\                patched,
-    \\                spec: .V1_1,
+    \\                spec=.V1_1,
     \\            ) catch return 25;
     \\            if not is_cst_lossless_equal(&patched_cst, patched) {
     \\                return 26;
@@ -2120,7 +2120,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        let patched_doc: FuzzTomlDoc = toml.from_str[FuzzTomlDoc](
     \\            &mut doc_arena,
     \\            patched,
-    \\            spec: .V1_1,
+    \\            spec=.V1_1,
     \\        ) catch return 27;
     \\
     \\        if patched_doc.package.version.as_str() != expected_ver {
@@ -2175,7 +2175,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\        "it = {\n  a = 1\n}\n",
     \\    ];
     \\
-    \\    var arena = Arena.new(slab_bytes: 8_192_usize);
+    \\    var arena = Arena.new(slab_bytes=8_192_usize);
     \\    defer arena.release();
     \\
     \\    var idx = 0_usize;
@@ -2234,7 +2234,7 @@ const FUZZ_TOML_PROBE_SRC =
     \\            3_usize => {
     \\                // TOML v1.1 constructs must fail closed under `TomlSpec.V1_0`:
     \\                let v11_src: str = v11_only[idx % v11_only.len()];
-    \\                if toml.parse_cst(&mut arena, v11_src, spec: .V1_0) is .Ok(_) {
+    \\                if toml.parse_cst(&mut arena, v11_src, spec=.V1_0) is .Ok(_) {
     \\                    return 43;
     \\                }
     \\                fold_hash(digest, 0x10_u64);
@@ -2541,7 +2541,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\
     \\/| Exercises `252` `cx.serde.bin` round-trips and `252` corrupted/length-bomb wire streams.
     \\fn fuzz_binary_wire_codec(rng: &mut u64, digest: &mut u64, /): i32 {
-    \\    var arena = Arena.new(slab_bytes: 8_192_usize);
+    \\    var arena = Arena.new(slab_bytes=8_192_usize);
     \\    defer arena.release();
     \\    var fixed_buf: [u8; 512] = [0_u8; 512];
     \\    var tiny_buf: [u8; 2] = [0_u8; 2];
@@ -2670,7 +2670,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\                if bin.from_slice[FuzzBinAction](&mut arena, bad_wire.as_slice()) is .Ok(_) {
     \\                    return 18;
     \\                }
-    \\                if bin.from_slice[FuzzBinPacket](&mut arena, wire_slice, max_bytes: 2_usize) is .Ok(
+    \\                if bin.from_slice[FuzzBinPacket](&mut arena, wire_slice, max_bytes=2_usize) is .Ok(
     \\                    _,
     \\                ) {
     \\                    return 19;
@@ -2846,7 +2846,7 @@ const FUZZ_BIN_PROBE_SRC =
     \\            |cand: &[u8]|: bool {
     \\                is_shrink_pred_hit(pred_kind, cand)
     \\            },
-    \\            budget_ms: 250_u64,
+    \\            budget_ms=250_u64,
     \\        );
     \\        let sh_s: &[u8] = shrunk.as_slice();
     \\        if not is_shrink_pred_hit(pred_kind, sh_s)

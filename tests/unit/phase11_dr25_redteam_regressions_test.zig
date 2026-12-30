@@ -135,9 +135,9 @@ test "test_redteam_bug01_w0210_eval_order_soundness_and_attribute_preservation" 
             \\pub fn keep_attrs(in_a: i32, in_b: i32): i32 {
             \\    var lhs = in_a;
             \\    var rhs = in_b;
-            \\    @expect(manual-assign-or-swap, reason: "tested assign")
+            \\    @expect(manual-assign-or-swap, reason="tested assign")
             \\    lhs = lhs + 1;
-            \\    @allow(manual-assign-or-swap, reason: "tested swap")
+            \\    @allow(manual-assign-or-swap, reason="tested swap")
             \\    let tmp = lhs;
             \\    lhs = rhs;
             \\    rhs = tmp;
@@ -174,7 +174,7 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
     const allocator = std.testing.allocator;
 
     const other_src =
-        \\@allow(non-canonical-case, reason: "external fixture")
+        \\@allow(non-canonical-case, reason="external fixture")
         \\pub fn badHelper(): i32 {
         \\    return 10;
         \\}
@@ -196,7 +196,7 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
     const main_src =
         \\use ./other.badHelper;
         \\use ./api;
-        \\@allow(non-canonical-case, reason: "distinct local nominal type")
+        \\@allow(non-canonical-case, reason="distinct local nominal type")
         \\struct Bad_Type {
         \\    val: i32,
         \\}
@@ -205,7 +205,7 @@ test "test_redteam_bug02_w0201_use_and_impl_symbol_identity_and_private_fastpath
         \\        return self.val;
         \\    }
         \\}
-        \\@allow(non-canonical-case, reason: "distinct local private fn")
+        \\@allow(non-canonical-case, reason="distinct local private fn")
         \\fn badLocalOnly(): i32 {
         \\    return 5;
         \\}
@@ -566,14 +566,14 @@ test "test_redteam_bug06_bug07_bug08_bug09_bug10_autofix_soundness" {
         const fid = FileId.fromInt(9013);
         const src =
             \\pub fn check_attr_guards(cond_a: bool, cond_b: bool, num: i32): i32 {
-            \\    @allow(collapsible-if, reason: "preserve outer attr")
+            \\    @allow(collapsible-if, reason="preserve outer attr")
             \\    if cond_a {
             \\        if cond_b {
-            \\            @allow(needless-trailing-return, reason: "preserve return attr")
+            \\            @allow(needless-trailing-return, reason="preserve return attr")
             \\            return num + 1;
             \\        }
             \\    }
-            \\    @allow(single-use-temp, reason: "preserve let attr")
+            \\    @allow(single-use-temp, reason="preserve let attr")
             \\    let out_val = num + 2;
             \\    return out_val;
             \\}

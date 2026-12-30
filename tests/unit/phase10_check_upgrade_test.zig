@@ -198,7 +198,7 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
         "    let _keep_seed = seed;\n" ++
         "    return;\n" ++
         "}\n\n" ++
-        "@allow(W0202, W0407, reason: \"intentional idiom fixture\")\n" ++
+        "@allow(W0202, W0407, reason=\"intentional idiom fixture\")\n" ++
         "pub fn is_scoped_suppressed(cond: bool, kept_opt: Option[i32]): bool {\n" ++
         "    let _keep = kept_opt;\n" ++
         "    if cond == true {\n" ++
@@ -262,9 +262,9 @@ test "test_cli_check_w0202_lints_scoped_allow_fix_and_deny_warnings" {
     );
     try std.testing.expect(std.mem.indexOf(u8, fixed_disk_bytes, "if cond == true") != null);
 
-    // Dedicated `@expect(W0202, reason: …)` file emits zero warnings and stays byte-for-byte untouched on disk:
+    // Dedicated `@expect(W0202, reason=…)` file emits zero warnings and stays byte-for-byte untouched on disk:
     const sup_only_src =
-        "@expect(W0202, reason: \"intentional idiom fixture\")\n" ++
+        "@expect(W0202, reason=\"intentional idiom fixture\")\n" ++
         "pub fn is_untouched_suppressed(kept_opt: Option[i32]): bool {\n" ++
         "    let _keep = kept_opt;\n" ++
         "    return true;\n" ++
@@ -320,14 +320,14 @@ test "test_cli_check_deprecated_w0403_caps_table_and_explain_caps" {
         "pub fn new_api(val: i32): i32 {\n" ++
         "    return val +% 10;\n" ++
         "}\n\n" ++
-        "@deprecated(since: \"0.1.0\", reason: \"use new_api\", upgrade: \"new_api($0)\")\n" ++
+        "@deprecated(since=\"0.1.0\", reason=\"use new_api\", upgrade=\"new_api($0)\")\n" ++
         "pub fn old_api(val: i32): i32 {\n" ++
         "    return new_api(val);\n" ++
         "}\n\n" ++
         "pub fn new_pair(lhs: i32, rhs: i32): i32 {\n" ++
         "    return lhs +% rhs;\n" ++
         "}\n\n" ++
-        "@deprecated(since: \"0.1.0\", reason: \"use new_pair\", upgrade: \"new_pair($0, $0)\")\n" ++
+        "@deprecated(since=\"0.1.0\", reason=\"use new_pair\", upgrade=\"new_pair($0, $0)\")\n" ++
         "pub fn old_dup(val: i32): i32 {\n" ++
         "    return new_pair(val, val);\n" ++
         "}\n\n" ++
@@ -988,7 +988,7 @@ test "test_phase10_w0202_precedence_ur2204_array_multifile_upgrade_and_accept_ca
         "pub fn modern(val: i32): i32 {\n" ++
             "    return val +% 5;\n" ++
             "}\n\n" ++
-            "@deprecated(since: \"0.2.0\", reason: \"use modern\", upgrade: \"modern($0)\")\n" ++
+            "@deprecated(since=\"0.2.0\", reason=\"use modern\", upgrade=\"modern($0)\")\n" ++
             "pub fn old_api(val: i32): i32 {\n" ++
             "    return modern(val);\n" ++
             "}\n",
@@ -1493,10 +1493,10 @@ test "test_phase111b_dr24_upgrade_rules_ur2400_through_ur2406_and_w0202_hierarch
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "/| Cache-aligned zero-padded struct") != null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "\t") == null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "/*") == null);
-    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "@repr(C, align: .CacheLine, zero_pad: true)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "@repr(C, packed: 2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "@repr(C, align=.CacheLine, zero_pad=true)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dr24_after, "@repr(C, packed=2)") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, dr24_after, "@link(name: \"__cx_ring_entry\", section: \".text.hot\")") != null,
+        std.mem.indexOf(u8, dr24_after, "@link(name=\"__cx_ring_entry\", section=\".text.hot\")") != null,
     );
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "\nfn private_bump(cur: u16): u16") != null);
     try std.testing.expect(std.mem.indexOf(u8, dr24_after, "let zero_hole_braces = \"{}\";") != null);
@@ -1962,7 +1962,7 @@ test "test_cli_dr25_disable_only_unsafe_fixes_manifest_lint_fmt_and_stray_dotfil
         io,
         ws_dir,
         "stale_expect.cx",
-        "@expect(unused-binding, reason: \"was unused before cleanup\")\npub fn clean_fn(seed: i32): i32 {\n    return seed + 1;\n}\n",
+        "@expect(unused-binding, reason=\"was unused before cleanup\")\npub fn clean_fn(seed: i32): i32 {\n    return seed + 1;\n}\n",
     );
     defer allocator.free(stale_path);
 
@@ -2459,7 +2459,7 @@ test "test_phase114c_dr33_use_fixes_and_dr27_doc_check_fmt_convergence" {
     defer allocator.free(doc_after);
     try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| Validates a [PacketHeader] payload length.\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| : hdr: Input [PacketHeader] descriptor.\n/| : bias: Additive byte offset.\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| => Validated payload length.\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| = Validated payload length.\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, doc_after, "/| ! Empty: Payload length was zero.\n/| ! Overflow: Total exceeded MTU.\n") != null);
 
     var doc_fmt_chk = try runCliCaptured(

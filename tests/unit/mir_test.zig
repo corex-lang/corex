@@ -1297,8 +1297,8 @@ test "test_phase75_mir_cond_scope_se01_se02_orelse_se03_dollar_slice_se04_se05_a
         \\    let word_mid: str = "corex"[1..$ - 1];
         \\    let piped_val: i64 = weighted_add(
         \\        nested_sub[$ - 1] + incl_sub[$ - 1] + (word_mid.len() as% i64),
-        \\        bias: 7,
-        \\        scale: 3,
+        \\        bias=7,
+        \\        scale=3,
         \\    );
         \\    return piped_val + classify_slice(nested_sub, .Some(6));
         \\}

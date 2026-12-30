@@ -650,7 +650,7 @@ test "test_hir_desugar_while_for_inclusive_u8_continue_and_soa_zip" {
     const zip_src =
         "pub fn zip_soa_columns(left: [i32], right: [i32]): i32 {\n" ++
         "    var dot_acc: i32 = 0;\n" ++
-        "    for pair in soa_zip(px: left, py: right) {\n" ++
+        "    for pair in soa_zip(px=left, py=right) {\n" ++
         "        dot_acc += pair.px + pair.1;\n" ++
         "    }\n" ++
         "    return dot_acc;\n" ++
@@ -798,13 +798,13 @@ test "test_hir_bit_field_literal_initialization_without_error_hole" {
 
 test "test_hir_desugar_overload_operator_autoref_two_phase_derive_and_attr_schema" {
     const trait_src =
-        "@attribute_schema(targets: [.StructField])\n" ++
+        "@attribute_schema(targets=[.StructField])\n" ++
         "pub struct WireTag {\n" ++
         "    pub tag_num: i32 = 0,\n" ++
         "}\n" ++
         "@derive(Equatable, Hash, Debug, Clone)\n" ++
         "pub struct Point2D {\n" ++
-        "    @WireTag(tag_num: 9)\n" ++
+        "    @WireTag(tag_num=9)\n" ++
         "    pub px: i32,\n" ++
         "    pub py: i32,\n" ++
         "}\n" ++
@@ -1168,8 +1168,8 @@ test "test_regression_hir_dependent_default_params_and_const_patterns" {
         "}\n" ++
         "pub fn run_dependent_defaults(): i32 {\n" ++
         "    let pos_all_def = make_window(10);\n" ++
-        "    let named_mid = make_window(4, mid: 7);\n" ++
-        "    let out_of_order = make_window(mid: 9, lo: 3);\n" ++
+        "    let named_mid = make_window(4, mid=7);\n" ++
+        "    let out_of_order = make_window(mid=9, lo=3);\n" ++
         "    let const_pat = classify_retry(4) + classify_retry(2);\n" ++
         "    return pos_all_def + named_mid + out_of_order + const_pat;\n" ++
         "}\n";

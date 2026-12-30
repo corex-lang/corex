@@ -1342,7 +1342,7 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Route metadata schema attached to functions.
-        \\@attribute_schema(targets: [.Fn])
+        \\@attribute_schema(targets=[.Fn])
         \\pub struct RouteMetaAttr {
         \\    /| HTTP verb name.
         \\    pub verb: str = "GET",
@@ -1351,7 +1351,7 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\}
         \\
         \\/| Field tag schema attached to struct fields.
-        \\@attribute_schema(targets: [.Field])
+        \\@attribute_schema(targets=[.Field])
         \\pub struct FieldTag {
         \\    /| Wire slot index.
         \\    pub slot: u32 = 0_u32,
@@ -1404,7 +1404,7 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\/| Annotated payload exercising selective `use` of `@field_tag`.
         \\struct TaggedRecord {
         \\    /| Primary counter carrying `@field_tag`.
-        \\    @field_tag(slot: 7_u32)
+        \\    @field_tag(slot=7_u32)
         \\    counter: u32,
         \\}
         \\
@@ -1559,7 +1559,7 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\}
         \\
         \\/| Exercises implicit `&mut T` and `&mut [T]` parameter reborrowing in loops/branches + two-phase calls.
-        \\@route_meta(verb: "POST", code: 201_u16)
+        \\@route_meta(verb="POST", code=201_u16)
         \\fn run_reborrow_and_two_phase(acc: &mut ByteAcc, words: &mut [u32], /): u32 {
         \\    var idx = 0_usize;
         \\    while idx < words.len() {
@@ -1720,11 +1720,11 @@ test "test_phase114g_core_wishlist_reborrow_match_and_regressions_four_tier_pari
         \\        check(prev_add == 55_u32, "atom_rmw_add");
         \\    }
         \\    let atom_cell = AtomicU32.new(0_u32);
-        \\    atom_cell.store(unsafe { @atomic_load(ptr.cast_const(), load_ord) }, order: store_ord);
-        \\    check(atom_cell.swap(58_u32, order: rmw_ord) == 60_u32, "atom_cell_swap");
-        \\    check(atom_cell.compare_exchange(58_u32, 59_u32, success: rmw_ord, failure: fail_ord) == .Ok(58_u32), "atom_cell_cas");
-        \\    check(atom_cell.fetch_add(1_u32, order: rmw_ord) == 59_u32, "atom_cell_fadd");
-        \\    return atom_cell.load(order: load_ord);
+        \\    atom_cell.store(unsafe { @atomic_load(ptr.cast_const(), load_ord) }, order=store_ord);
+        \\    check(atom_cell.swap(58_u32, order=rmw_ord) == 60_u32, "atom_cell_swap");
+        \\    check(atom_cell.compare_exchange(58_u32, 59_u32, success=rmw_ord, failure=fail_ord) == .Ok(58_u32), "atom_cell_cas");
+        \\    check(atom_cell.fetch_add(1_u32, order=rmw_ord) == 59_u32, "atom_cell_fadd");
+        \\    return atom_cell.load(order=load_ord);
         \\}
         \\
         \\impl TrackedElem {
@@ -2878,7 +2878,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\use core/atomic.AtomicU32;
                 \\pub fn bad_atomic_load_release(): u32 {
                 \\    let atom = AtomicU32.new(1_u32);
-                \\    return atom.load(order: .Release);
+                \\    return atom.load(order=.Release);
                 \\}
                 ++ "\n",
             },
@@ -2889,7 +2889,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\use core/atomic.AtomicU32;
                 \\pub fn bad_atomic_store_acquire() {
                 \\    let atom = AtomicU32.new(0_u32);
-                \\    atom.store(1_u32, order: .Acquire);
+                \\    atom.store(1_u32, order=.Acquire);
                 \\}
                 ++ "\n",
             },
@@ -2927,7 +2927,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\    }
                 \\
                 \\    /| Callable from enclosing file (`internal.run`) without entering `.cxi`.
-                \\    @expect(unused-pkg-visibility, reason: "verifies pub fn inside private inline mod triggers W0406 without E0410")
+                \\    @expect(unused-pkg-visibility, reason="verifies pub fn inside private inline mod triggers W0406 without E0410")
                 \\    pub fn run(helper: Helper, /): u32 => helper.weight;
                 \\
                 \\    /| Exercises `Helper` + `run` internally so `0` unused-item lints fire.
@@ -2995,7 +2995,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\
                 \\// ---------------------------------------- TYPES ----------------------------------------
                 \\/| Function annotation schema.
-                \\@attribute_schema(targets: [.Fn])
+                \\@attribute_schema(targets=[.Fn])
                 \\pub struct MyAttr {
                 \\    /| Tag code.
                 \\    pub code: u32 = 1_u32,
@@ -3018,7 +3018,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
                 \\// ------------------------------------- PUBLIC API --------------------------------------
                 \\/| Pruned on every native x86_64/aarch64 host while still referencing `@my_attr`.
                 \\@cfg(target.arch == "wasm32")
-                \\@my_attr(code: 9_u32)
+                \\@my_attr(code=9_u32)
                 \\pub fn dormant_fn(): u32 => 9_u32;
                 \\
                 \\/| Active sibling item.
@@ -3362,7 +3362,7 @@ test "test_phase114g_compile_fail_w0401_sw028_and_negative_safety_matrix" {
             \\    assert_ne(42_u32, 43_u32);
             \\    assert_str_eq("corex-sw043", "corex-sw043");
             \\    assert_bytes_eq(b"ABCD", b"ABCD");
-            \\    assert_approx_eq(3.1415926535_f64, 3.1415926536_f64, abs_tol: 1.0e-6);
+            \\    assert_approx_eq(3.1415926535_f64, 3.1415926536_f64, abs_tol=1.0e-6);
             \\}
         ++ "\n";
 

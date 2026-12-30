@@ -10105,7 +10105,7 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
         "    let _val: i32 = 1;\n" ++
         "    return;\n" ++
         "}\n\n" ++
-        "@allow(W0202, reason: \"intentional idiomatic test fixture\")\n" ++
+        "@allow(W0202, reason=\"intentional idiomatic test fixture\")\n" ++
         "pub fn suppressed_fn(flag: bool): i32? {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++
@@ -10131,7 +10131,7 @@ test "test_check_audit_w0202_all_six_idioms_and_transactional_fix" {
 
     // Dedicated `@expect(W0202, W0407, …)` file must emit zero warnings and remain 100% unedited:
     const sup_only_src =
-        "@expect(W0202, W0407, reason: \"intentional idiomatic test fixture\")\n" ++
+        "@expect(W0202, W0407, reason=\"intentional idiomatic test fixture\")\n" ++
         "pub fn untouched_suppressed(flag: bool): i32? {\n" ++
         "    if (flag == true) {\n" ++
         "        return .Some(1);\n" ++

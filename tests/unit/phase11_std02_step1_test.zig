@@ -209,7 +209,7 @@ test "test_std02_step1_ioerror_fserror_8b_niche_swifterror_and_bit_or_narrow_no_
         "    Write,\n" ++
         "    Open,\n" ++
         "}\n" ++
-        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
+        "@repr(C, align=8) @derive(Copy, Equatable)\n" ++
         "pub struct IoError {\n" ++
         "    tag_domain: u8,\n" ++
         "    kind_code: u8,\n" ++
@@ -217,7 +217,7 @@ test "test_std02_step1_ioerror_fserror_8b_niche_swifterror_and_bit_or_narrow_no_
         "    diag_idx: u8,\n" ++
         "    raw_code: u32,\n" ++
         "}\n" ++
-        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
+        "@repr(C, align=8) @derive(Copy, Equatable)\n" ++
         "pub struct FsError {\n" ++
         "    inner: IoError,\n" ++
         "}\n" ++
@@ -308,7 +308,7 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
     const pathbuf_src =
         "pub trait Drop { fn drop(&mut self); }\n" ++
         "pub trait AutoDrop: Drop {}\n" ++
-        "@repr(C, align: 8)\n" ++
+        "@repr(C, align=8)\n" ++
         "pub struct PathBuf {\n" ++
         "    raw_bytes: [u8; 24],\n" ++
         "}\n" ++
@@ -321,7 +321,7 @@ test "test_std02_step1_pathbuf_24b_sso_niche_and_real_cx_io_fs_module_resolution
         "    None,\n" ++
         "    Open,\n" ++
         "}\n" ++
-        "@repr(C, align: 8) @derive(Copy, Equatable)\n" ++
+        "@repr(C, align=8) @derive(Copy, Equatable)\n" ++
         "pub struct FsError {\n" ++
         "    tag_domain: u8,\n" ++
         "    kind_code: u8,\n" ++
@@ -439,7 +439,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
         "    init_len: usize,\n" ++
         "}\n" ++
         "impl OutBuf {\n" ++
-        "    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic\n" ++
+        "    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic\n" ++
         "    pub fn over_uninit[const N: usize](buf: &out [u8; N]): OutBuf {\n" ++
         "        return OutBuf {\n" ++
         "            base_ptr: (&raw mut buf.*).cast[u8](),\n" ++
@@ -447,7 +447,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
         "            init_len: 0,\n" ++
         "        };\n" ++
         "    }\n" ++
-        "    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic\n" ++
+        "    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic\n" ++
         "    pub fn append_bytes(&mut self, src: &[u8]): usize {\n" ++
         "        let avail: usize = self.cap_bytes -| self.init_len;\n" ++
         "        let copy_n: usize = if src.len() < avail { src.len() } else { avail };\n" ++
@@ -459,7 +459,7 @@ test "test_std02_step1_outbuf_over_uninit_4tier_parity_and_e0305_e0306_e0303_sou
         "        self.init_len = self.init_len +% copy_n;\n" ++
         "        return copy_n;\n" ++
         "    }\n" ++
-        "    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic\n" ++
+        "    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic\n" ++
         "    pub fn initialized(&self): &[u8] {\n" ++
         "        return unsafe { @slice_from_raw_parts(self.base_ptr as *u8, self.init_len) };\n" ++
         "    }\n" ++

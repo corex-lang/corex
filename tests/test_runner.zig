@@ -7,7 +7,7 @@
 //! Phase 11.2b (`STD-03`), Phase 11.3 (`STD-04`), Phase 11.4a (`DR-26`, `DR-29`–`DR-32`),
 //! Phase 11.4b (`DR-26`, `DR-31`), Phase 11.4c (`DR-27`, `DR-29` `ADR-29C`, `DR-33`),
 //! Phase 11.4d (`DR-28` `ADR-28A`–`ADR-28D`), Phase 11.4e (`STD-08`, `SW-034`, `SW-005`),
-//! Phase 11.4f (`STD-09`), and Phase 11.4g (`SW-028`–`SW-050`) isolated unit tests
+//! Phase 11.4f (`STD-09`), Phase 11.4g (`SW-028`–`SW-050`), and Phase 11.4h (`DR-34`) isolated unit tests
 //! (`tests/unit/`), negative lint/safety tests (`tests/compile_fail/`), golden snapshot tests
 //! (`tests/snapshots/`), deterministic PRNG fuzzers (`tests/fuzz/`), and drift guards (`tests/drift/`).
 //!
@@ -111,6 +111,8 @@ pub const phase114f_std09_test = @import("unit/phase114f_std09_test.zig");
 pub const phase114g_lang_stdlib_test = @import("unit/phase114g_lang_stdlib_test.zig");
 /// Comprehensive Phase 11.4g `corex lsp` custom operator tokens, `@attr(key:)` IntelliSense, `W0401` fading, & `didChange` suite.
 pub const phase114g_lsp_ide_test = @import("unit/phase114g_lsp_ide_test.zig");
+/// Comprehensive Phase 11.4h (`DR-34` `ADR-34A` & `ADR-34B`) `key=val`/`key=`, `[T; _]`, 4-tier, LSP, & 11 Red-Team regressions suite.
+pub const phase114h_dr34_test = @import("unit/phase114h_dr34_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -209,6 +211,7 @@ test "test_runner_references_all_phase0_to_phase11_verification_suites" {
     _ = phase114f_std09_test;
     _ = phase114g_lang_stdlib_test;
     _ = phase114g_lsp_ide_test;
+    _ = phase114h_dr34_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

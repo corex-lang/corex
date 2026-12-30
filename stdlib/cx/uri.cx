@@ -668,7 +668,7 @@ fn decode_file_uri_into_vec_with_flavor(
 }
 
 /| Decodes an `RFC 8089` / LSP 3.17 `file://` URI into `arena` under explicit `flavor` (`.Posix` or `.Windows`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn from_file_uri_in_with_flavor(
     arena: &mut Arena,
     uri_text: str,
@@ -710,7 +710,7 @@ fn validate_file_uri_host(host: str, /): unit!UriError {
 }
 
 /| Streams Windows path `tail` (`\` or `/` separated) as `/`-prefixed percent-encoded `RFC 8089` URI path bytes.
-@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
 fn write_win_path_tail_encoded(out: &mut Writer, tail: &[u8], /): unit!IoError {
     var cursor = 0_usize;
     var wrote_any = false;
@@ -730,7 +730,7 @@ fn write_win_path_tail_encoded(out: &mut Writer, tail: &[u8], /): unit!IoError {
             write_percent_encoded(
                 out,
                 slice_u8(tail, cursor, seg_end),
-                encode_set: .PathPreservingSlashes,
+                encode_set=.PathPreservingSlashes,
             )?;
             wrote_any = true;
         }
@@ -775,13 +775,13 @@ fn validate_win_unc_uri_body(unc_body: &[u8], host: str, /): (&[u8], &[u8], usiz
 }
 
 /| Streams Windows UNC `server\share[\rest]` after `"file://"` with zero heap allocations.
-@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
 fn write_win_unc_uri_body(out: &mut Writer, unc_body: &[u8], host: str, /): unit!UriError {
     let (srv_bytes, sh_bytes, sh_end) = validate_win_unc_uri_body(unc_body, host)?;
     out.write_all(b"file://")?;
-    write_percent_encoded(out, srv_bytes, encode_set: .Component)?;
+    write_percent_encoded(out, srv_bytes, encode_set=.Component)?;
     out.write_byte(b'/')?;
-    write_percent_encoded(out, sh_bytes, encode_set: .Component)?;
+    write_percent_encoded(out, sh_bytes, encode_set=.Component)?;
     if sh_end < unc_body.len() {
         let rest: &[u8] = slice_u8(unc_body, sh_end, unc_body.len());
         var cursor = 0_usize;
@@ -801,7 +801,7 @@ fn write_win_unc_uri_body(out: &mut Writer, unc_body: &[u8], host: str, /): unit
                 write_percent_encoded(
                     out,
                     slice_u8(rest, cursor, seg_end),
-                    encode_set: .PathPreservingSlashes,
+                    encode_set=.PathPreservingSlashes,
                 )?;
             }
             cursor = seg_end;
@@ -897,7 +897,7 @@ pub(pkg) fn validate_file_uri_target(path: Path, host: str, /): unit!UriError =>
     validate_file_uri_target_with_flavor(path, host, ACTIVE_FLAVOR);
 
 /| Streams `path` as a canonical `RFC 8089` `file://` URI under explicit `flavor` with `0` heap allocations.
-@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
 fn write_file_uri_with_flavor(
     path: Path,
     out: &mut Writer,
@@ -914,7 +914,7 @@ fn write_file_uri_with_flavor(
         if not host.is_empty() {
             out.write_all(host.as_bytes())?;
         }
-        write_percent_encoded(out, raw, encode_set: .PathPreservingSlashes)?;
+        write_percent_encoded(out, raw, encode_set=.PathPreservingSlashes)?;
         return .Ok(());
     }
 
@@ -991,7 +991,7 @@ impl Uri {
     /| Parses and validates an `RFC 3986` URI or relative reference in zero heap allocations.
     /|
     /| : raw: Borrowed UTF-8 URI or relative-reference text (`1..=65535` bytes).
-    /| => Validated zero-copy [Uri] view borrowing directly from `raw`.
+    /| = Validated zero-copy [Uri] view borrowing directly from `raw`.
     /| ! InvalidControlOrLength: `raw` is empty, exceeds `65,535` bytes, or contains bytes `<= 0x20` or `0x7F`.
     /| ! InvalidScheme: Leading `:` is empty or contains non-scheme characters before `/`, `?`, or `#`.
     /| ! InvalidAuthority: Malformed `[IPv6]`/`[IPvFuture]` literal, illegal authority delimiter or `%XX`, or port `> 65535`.
@@ -1283,12 +1283,11 @@ impl Uri {
 
 // ---------------------- Percent-Encoding ----------------------
 /| Streams `RFC 3986` percent-encoded `input` directly to `out` with zero heap allocations.
-@std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+@std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
 pub fn write_percent_encoded(
     out: &mut Writer,
     input: &[u8],
-    /,
-    *,
+    /, *,
     encode_set: PercentEncodeSet = .Component,
     space_as_plus: bool = false,
 ): unit!IoError {
@@ -1327,8 +1326,7 @@ pub fn write_percent_encoded(
 pub fn percent_decode_in(
     arena: &mut Arena,
     encoded: str,
-    /,
-    *,
+    /, *,
     plus_as_space: bool = false,
     reject_nul: bool = true,
 ): (&[u8])!UriError {
@@ -1372,7 +1370,7 @@ pub fn percent_decode_in(
 
     // [2] Single exact-sized bump allocation in `arena`:
     let out_len: usize = raw.len() -% (2_usize *% pct_count);
-    let dst: &mut [u8] = arena.alloc_slice[u8](out_len, zeroed: false);
+    let dst: &mut [u8] = arena.alloc_slice[u8](out_len, zeroed=false);
     var r_i = 0_usize;
     var w_i = 0_usize;
     while r_i < raw.len() {
@@ -1405,7 +1403,7 @@ impl Path {
 
 impl Path | PathBuf {
     /| Streams `self` as a canonical `RFC 8089` `file://` URI into `out` (`0` heap allocs; used by `OSC 7` / `OSC 8`).
-    @std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+    @std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
     pub fn write_file_uri(&self, out: &mut Writer, /, *, host: str = ""): unit!UriError =>
         write_file_uri_with_flavor(self.as_path(), out, host, ACTIVE_FLAVOR);
 
@@ -1501,7 +1499,7 @@ test "percent_decode_in zero-alloc borrow fast path, write_percent_encoded sets,
     let borrowed = percent_decode_in(&mut arena, clean_str) catch b"";
     assert(borrowed.as_ptr() == clean_str.as_ptr());
 
-    let decoded_q = percent_decode_in(&mut arena, "hello+world%21", plus_as_space: true) catch b"";
+    let decoded_q = percent_decode_in(&mut arena, "hello+world%21", plus_as_space=true) catch b"";
     assert(decoded_q == b"hello world!");
     assert(percent_decode_in(&mut arena, "bad%00nul") == .Err(.InvalidPercentEscape));
     assert(percent_decode_in(&mut arena, "trunc%2") == .Err(.InvalidPercentEscape));
@@ -1518,11 +1516,11 @@ test "percent_decode_in zero-alloc borrow fast path, write_percent_encoded sets,
     write_percent_encoded(
         &mut plus_writer,
         b"a+b c/d",
-        encode_set: .PathPreservingSlashes,
-        space_as_plus: true,
+        encode_set=.PathPreservingSlashes,
+        space_as_plus=true,
     ) catch unreachable;
     assert(plus_sw.written() == b"a%2Bb+c/d");
-    assert((percent_decode_in(&mut arena, "a%2Bb+c/d", plus_as_space: true) catch b"") == b"a+b c/d");
+    assert((percent_decode_in(&mut arena, "a%2Bb+c/d", plus_as_space=true) catch b"") == b"a+b c/d");
 
     // [2] Cross-OS Windows `file://` decoding & encoding (executed on EVERY host OS!):
     let win_vscode = from_file_uri_with_flavor("file:///c%3A/Users/foo%20bar/main.cx", .Windows)

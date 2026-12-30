@@ -28,11 +28,11 @@ pub const STDERR_FD: i32 = 2;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Returns the hosted `main` `argc` count captured at startup (`0` when unreferenced or freestanding).
-@link(name: "_cx_rt_get_argc")
+@link(name="_cx_rt_get_argc")
 pub extern "C" fn rt_get_argc(): i32;
 
 /| Returns the hosted `main` `argv` pointer array captured at startup (`null` when unavailable).
-@link(name: "_cx_rt_get_argv")
+@link(name="_cx_rt_get_argv")
 pub extern "C" fn rt_get_argv(): *mut *mut u8;
 
 /| Writes raw UTF-8 `text` to standard output (`fd = 1`) and returns the byte count written.

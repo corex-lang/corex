@@ -472,8 +472,8 @@ test "test_step2_stdlib_cx_four_tier_differential_parity" {
         "    let e0: f64 = math.expm1(0.0_f64);\n" ++
         "    let pyth: f64 = math.hypot(3.0_f64, 4.0_f64);\n" ++
         "    let trig: f64 = math.sin(0.5_f64) * math.sin(0.5_f64) + math.cos(0.5_f64) * math.cos(0.5_f64);\n" ++
-        "    if e0 != 0.0_f64 or not math.approx_eq_ulp(pyth, 5.0_f64, max_ulps: 2_u64) or\n" ++
-        "        not math.approx_eq_ulp(trig, 1.0_f64, max_ulps: 4_u64) { return 16; }\n" ++
+        "    if e0 != 0.0_f64 or not math.approx_eq_ulp(pyth, 5.0_f64, max_ulps=2_u64) or\n" ++
+        "        not math.approx_eq_ulp(trig, 1.0_f64, max_ulps=4_u64) { return 16; }\n" ++
         "    if math.div_ceil(10_u32, 3_u32) != 4_u32 or math.ilog2(64_u32) != 6_u32 { return 17; }\n" ++
         "    return 0;\n" ++
         "}\n";

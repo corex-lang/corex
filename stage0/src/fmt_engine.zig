@@ -2,7 +2,7 @@
 //!
 //! Implements the deterministic, comment-preserving source formatter (`corex fmt`) and autofix pass
 //! (`corex fmt --fix`) specified in `DR-03` Section 7, `DR-14` Section 1, `DR-22` Section 3.4,
-//! `DR-23` Section 2.3, `DR-24` Section 4.1, `DR-27` (`ADR-27C`), `DR-29` (`ADR-29C`), and `DR-33`.
+//! `DR-23` Section 2.3, `DR-24` Section 4.1, `DR-27` (`ADR-27C`), `DR-29` (`ADR-29C`), `DR-33`, and `DR-34`.
 //! Lowers the lossless Concrete Syntax Tree (`LosslessCstArena`) and `TokenBuffer` into a flat array
 //! of 8-byte `DocInst` document algebra instructions with $O(1)$ open-group `flat_width` backpatching.
 //!
@@ -13,15 +13,16 @@
 //!   leading `//`, `/|`, and `/#` comments and same-line trailing comments (`line_suffix`), handles
 //!   dangling comments in empty `{}` / `()` / `[]` containers, and flushes all unconsumed comments
 //!   up through `.eof`.
-//! - **Steerable, `DR-24`, `ADR-27C` & `DR-33` Canonical Formatting:** Respects user trailing commas
-//!   (`force_break` vs `auto_fit`), formats literal arrays with `> 8` elements in `columnar_grid`,
-//!   rewrites `Option[T]` to `T?` and `Result[T, E]` to `T!E`, strips redundant `: unit`, normalizes
-//!   `/|` item docstrings via `DocAst` (`Summary` -> `Details` -> `: T:` -> `: param:` -> `=>` -> `!`
-//!   -> `?` -> `unsafe:`, `<= 150`-col `+4`-space hanging indents), merges `DR-33` `& .` imports,
-//!   sorts `@attribute` runs into 4 canonical tiers with `<= 100`-column horizontal packing,
-//!   normalizes `42_u64` suffixes and `extern "C"`, dedents/re-indents `"<newline> … "` multiline
-//!   strings, formats `{Expr[=][:Spec]}` holes in `f"…"`, formats `if cond => a else b`, and honors
-//!   `// corex fmt: off`.
+//! - **Steerable, `DR-24`, `ADR-27C`, `DR-33` & `DR-34` Canonical Formatting:** Respects user trailing
+//!   commas (`force_break` vs `auto_fit`), formats literal arrays with `> 8` elements in Unicode
+//!   display-width `columnar_grid`, rewrites `Option[T]` to `T?` and `Result[T, E]` to `T!E`, strips
+//!   redundant `: unit`, normalizes `/|` item docstrings via `DocAst` (`Summary` -> `Details` -> `: T:`
+//!   -> `: param:` -> `=` -> `!` -> `?` -> `unsafe:`, `<= 150`-col `+2`-space hanging indents), merges
+//!   `DR-33` `& .` imports, formats compact `key=val` / `key=` on calls and `@attribute`s, coalesces
+//!   `/, *,` zone barriers, sorts `@attribute` runs into 4 canonical tiers with `<= 100`-column
+//!   horizontal packing, normalizes `42_u64` suffixes and `extern "C"`, dedents/re-indents
+//!   `"<newline> … "` multiline strings, formats `{Expr[=][:Spec]}` holes in `f"…"`, formats
+//!   `if cond => a else b`, and honors `// corex fmt: off`.
 
 const std = @import("std");
 const mem_foundation = @import("mem_foundation.zig");
@@ -232,15 +233,17 @@ pub const DocArena = struct {
         var offset: usize = 0;
         while (offset < text.len) {
             const chunk_len: u16 = @intCast(@min(text.len - offset, MAX_TEXT_CHUNK_LEN));
+            const chunk_slice = text[offset .. offset + chunk_len];
             const byte_start: u32 = @intCast(self.string_bytes.items.len);
-            try self.string_bytes.appendSlice(self.allocator, text[offset .. offset + chunk_len]);
+            try self.string_bytes.appendSlice(self.allocator, chunk_slice);
+            // Store UTF-8 byte length in `.text` `flat_width` for `getTextSlice`, while advancing `running_width` by display columns:
             try self.instructions.append(self.allocator, .{
                 .op = .text,
                 .mode_or_delta = 0,
                 .flat_width = chunk_len,
                 .payload = byte_start,
             });
-            self.running_width +|= chunk_len;
+            self.running_width +|= @intCast(@min(measureSourceColumns(chunk_slice), INF_WIDTH));
             offset += chunk_len;
         }
     }
@@ -414,14 +417,14 @@ pub const DocArena = struct {
             .break_text = owned_break,
             .flat_text = owned_flat,
         });
-        const flat_len: u16 = @intCast(@min(flat_text.len, MAX_TEXT_CHUNK_LEN));
+        const flat_cols: u16 = @intCast(@min(measureSourceColumns(flat_text), MAX_TEXT_CHUNK_LEN));
         try self.instructions.append(self.allocator, .{
             .op = .if_break,
             .mode_or_delta = 0,
-            .flat_width = flat_len,
+            .flat_width = flat_cols,
             .payload = pair_idx,
         });
-        self.running_width +|= flat_len;
+        self.running_width +|= flat_cols;
     }
 
     /// Queues a trailing comment (`line_suffix`) and poisons all enclosing open groups.
@@ -581,7 +584,7 @@ pub const DocRenderer = struct {
             self.consecutive_newlines = 0;
         }
         try self.out.appendSlice(self.allocator, slice);
-        self.current_col += @intCast(slice.len);
+        self.current_col +|= @intCast(measureSourceColumns(slice));
     }
 
     /// Appends `slice` to `self.out` while stripping any `\r` carriage returns (`\r\n` -> `\n`).
@@ -700,7 +703,7 @@ pub const DocRenderer = struct {
             try self.out.appendNTimes(self.allocator, ' ', new_close_spaces);
             try self.out.appendSlice(self.allocator, parsed.close_delim);
             self.current_line_indent = @intCast(new_close_spaces);
-            self.current_col = @intCast(new_close_spaces + parsed.close_delim.len);
+            self.current_col = @intCast(new_close_spaces + measureSourceColumns(parsed.close_delim));
             self.is_at_line_start = false;
             self.consecutive_newlines = 0;
             return;
@@ -716,7 +719,7 @@ pub const DocRenderer = struct {
         try self.out.appendNTimes(self.allocator, ' ', new_close_spaces);
         try self.out.appendSlice(self.allocator, parsed.close_delim);
         self.current_line_indent = @intCast(new_close_spaces);
-        self.current_col = @intCast(new_close_spaces + parsed.close_delim.len);
+        self.current_col = @intCast(new_close_spaces + measureSourceColumns(parsed.close_delim));
         self.is_at_line_start = false;
         self.consecutive_newlines = 0;
     }
@@ -745,7 +748,7 @@ pub const DocRenderer = struct {
                     self.current_col += 2;
                 }
                 try self.out.appendSlice(self.allocator, suffix);
-                self.current_col += @intCast(suffix.len);
+                self.current_col +|= @intCast(measureSourceColumns(suffix));
             }
             self.line_suffix_queue.clearRetainingCapacity();
         }
@@ -831,20 +834,40 @@ pub const DocRenderer = struct {
                     }
                     self.is_at_line_start = false;
                     self.consecutive_newlines = 0;
-                    for (raw_slice) |byte_val| {
-                        if (byte_val == '\r') continue;
-                        try self.out.append(self.allocator, byte_val);
+                    var seg_start: usize = 0;
+                    var raw_i: usize = 0;
+                    while (raw_i < raw_slice.len) : (raw_i += 1) {
+                        const byte_val = raw_slice[raw_i];
+                        if (byte_val == '\r') {
+                            if (raw_i > seg_start) {
+                                const seg_slice = raw_slice[seg_start..raw_i];
+                                try self.out.appendSlice(self.allocator, seg_slice);
+                                self.current_col +|= @intCast(measureSourceColumns(seg_slice));
+                                self.is_at_line_start = false;
+                                self.consecutive_newlines = 0;
+                            }
+                            seg_start = raw_i + 1;
+                            continue;
+                        }
                         if (byte_val == '\n') {
+                            if (raw_i > seg_start) {
+                                try self.out.appendSlice(self.allocator, raw_slice[seg_start..raw_i]);
+                            }
+                            try self.out.append(self.allocator, '\n');
                             self.current_col = 0;
                             self.current_line_indent = 0;
                             self.is_at_line_start = true;
                             self.pending_indent_spaces = self.indent_spaces;
                             if (self.consecutive_newlines < 3) self.consecutive_newlines += 1;
-                        } else {
-                            self.current_col += 1;
-                            self.is_at_line_start = false;
-                            self.consecutive_newlines = 0;
+                            seg_start = raw_i + 1;
                         }
+                    }
+                    if (raw_i > seg_start) {
+                        const tail_seg = raw_slice[seg_start..raw_i];
+                        try self.out.appendSlice(self.allocator, tail_seg);
+                        self.current_col +|= @intCast(measureSourceColumns(tail_seg));
+                        self.is_at_line_start = false;
+                        self.consecutive_newlines = 0;
                     }
                 },
                 .multiline_string => {
@@ -1430,7 +1453,451 @@ const CANONICAL_ATTR_TIER_MAP = std.StaticStringMap(AttrSortRank).initComptime(.
     .{ "wasm_import", AttrSortRank{ .tier = 2, .sub_rank = 5 } },
 });
 
+// --------------- wcwidth 3-Stage Trie (3,202 B) ---------------
+
+/// Stage-1 index (`512 B`) mapping `256`-scalar BMP/SMP blocks (`(cp >> 2) >> 6`) to `WCWIDTH_S2` blocks.
+const WCWIDTH_S1 = [512]u8{
+    0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+    0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
+    0x0E, 0x0F, 0x00, 0x10, 0x00, 0x00, 0x00, 0x11,
+    0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x00, 0x00,
+    0x18, 0x00, 0x00, 0x19, 0x00, 0x1A, 0x1B, 0x1C,
+    0x00, 0x00, 0x00, 0x1D, 0x1E, 0x1F, 0x20, 0x21,
+    0x22, 0x23, 0x24, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x26, 0x00, 0x27, 0x00,
+    0x28, 0x29, 0x2A, 0x2B, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x2C,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x25, 0x25, 0x2D, 0x00, 0x00, 0x2E, 0x2F,
+    0x00, 0x30, 0x31, 0x32, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x33, 0x00, 0x00, 0x34, 0x35, 0x36,
+    0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E,
+    0x3F, 0x40, 0x41, 0x00, 0x42, 0x43, 0x44, 0x45,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x46, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x48, 0x49, 0x00, 0x00, 0x00, 0x4A,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25,
+    0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x25, 0x4B,
+    0x25, 0x25, 0x25, 0x25, 0x4C, 0x4D, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4E,
+    0x25, 0x4F, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x51, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x52,
+    0x00, 0x53, 0x54, 0x55, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x57, 0x49, 0x58, 0x00, 0x59, 0x5A, 0x00, 0x00,
+    0x5B, 0x5C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63, 0x64,
+    0x00, 0x65, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+
+/// Stage-2 index (`1,648 B`, `103` unique 8-way blocks) mapping `(s2_blk << 3) | ((byte_idx >> 3) & 7)` to `WCWIDTH_POOL`.
+const WCWIDTH_S2 = [824]u16{
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x001C, 0x001C, 0x001C, 0x0392, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0207, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x01DA, 0x001D, 0x0300, 0x00D2,
+    0x016A, 0x00D2, 0x01FE, 0x0185, 0x00D2, 0x00D2, 0x0085, 0x0406,
+    0x0099, 0x003D, 0x00C2, 0x00D2, 0x00D2, 0x01EA, 0x00D2, 0x002E,
+    0x011F, 0x01D6, 0x00E7, 0x00D2, 0x0298, 0x00D2, 0x0019, 0x001C,
+    0x00C4, 0x015F, 0x0178, 0x012D, 0x00A6, 0x0182, 0x0111, 0x015E,
+    0x0248, 0x0182, 0x0154, 0x01F8, 0x0248, 0x0182, 0x039E, 0x0084,
+    0x00A6, 0x03C1, 0x0243, 0x012D, 0x03C0, 0x00D2, 0x0257, 0x00D2,
+    0x031F, 0x012E, 0x03A8, 0x012D, 0x00A6, 0x03C1, 0x02D8, 0x012D,
+    0x0181, 0x0302, 0x0111, 0x012D, 0x00A6, 0x00D2, 0x03B5, 0x00D2,
+    0x00D2, 0x034B, 0x0211, 0x00D2, 0x00D2, 0x0318, 0x0070, 0x00D2,
+    0x0215, 0x024B, 0x00D2, 0x040A, 0x0172, 0x0041, 0x03BF, 0x00D2,
+    0x00D2, 0x02F9, 0x000A, 0x01EE, 0x00B2, 0x00D2, 0x00D2, 0x00D2,
+    0x0280, 0x0280, 0x02C9, 0x001C, 0x001C, 0x001C, 0x001C, 0x001C,
+    0x00D2, 0x00D2, 0x00E6, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0004, 0x0080, 0x0080, 0x0080, 0x00D2, 0x0109, 0x023B, 0x00D2,
+    0x01F4, 0x00D2, 0x00D2, 0x00D2, 0x0247, 0x00A4, 0x00D2, 0x00D2,
+    0x00D2, 0x03E1, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0329, 0x00D2, 0x01C9, 0x0400, 0x00D2, 0x003D, 0x00C1, 0x00D2,
+    0x0039, 0x0130, 0x03C0, 0x0366, 0x0181, 0x0000, 0x00D2, 0x0352,
+    0x00D2, 0x0159, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00BC, 0x02D1,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x001C, 0x001C,
+    0x01F4, 0x0070, 0x00D2, 0x0392, 0x00D2, 0x00D2, 0x003D, 0x0044,
+    0x02DC, 0x0326, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x007B,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0321,
+    0x01B4, 0x02AC, 0x038A, 0x00C5, 0x037F, 0x014C, 0x0330, 0x0145,
+    0x01B1, 0x01C4, 0x0384, 0x00D2, 0x028E, 0x018E, 0x00D2, 0x00D2,
+    0x00C6, 0x00D2, 0x004E, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0230,
+    0x00D2, 0x00D2, 0x00D2, 0x00A7, 0x00D2, 0x00D2, 0x00D2, 0x001C,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x033B, 0x0280, 0x0280, 0x013E,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x03D5, 0x0370,
+    0x0280, 0x0226, 0x03D2, 0x0280, 0x0197, 0x0280, 0x0280, 0x0280,
+    0x03D1, 0x02A2, 0x0280, 0x01A7, 0x0276, 0x0280, 0x0280, 0x026E,
+    0x0272, 0x0280, 0x02B0, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0220, 0x0280, 0x019E, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x0357, 0x00FD, 0x00D2, 0x00D2, 0x0217,
+    0x00FA, 0x00D9, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x02DA, 0x0029,
+    0x00D2, 0x00EE, 0x02E3, 0x0281, 0x00C4, 0x00F2, 0x00D2, 0x00A5,
+    0x00D2, 0x0093, 0x0262, 0x0182, 0x00D2, 0x03A2, 0x00A6, 0x009E,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00B8,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x038E, 0x001C, 0x001C,
+    0x01C7, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0061, 0x029E, 0x0275, 0x028B, 0x00D2, 0x00D2, 0x00D2, 0x00A7,
+    0x03D2, 0x0280, 0x0280, 0x00D1, 0x00D2, 0x0320, 0x00D2, 0x0378,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0315,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0320,
+    0x00D2, 0x00D2, 0x00D2, 0x020A, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0036, 0x03DB, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0247,
+    0x00D2, 0x0038, 0x00D2, 0x0294, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0306, 0x00D2, 0x003A,
+    0x00D2, 0x00D2, 0x01EA, 0x00D2, 0x0180, 0x00D2, 0x00D2, 0x00D2,
+    0x00A6, 0x003B, 0x00C3, 0x03C4, 0x0181, 0x00DD, 0x00A3, 0x00D2,
+    0x00C4, 0x02EF, 0x00D2, 0x0049, 0x0181, 0x00FF, 0x01BA, 0x00D2,
+    0x00D2, 0x0235, 0x00A6, 0x00D2, 0x00D2, 0x00D2, 0x00A7, 0x0212,
+    0x0181, 0x0302, 0x0320, 0x0252, 0x00D2, 0x00A8, 0x02F4, 0x0248,
+    0x00D2, 0x003B, 0x03B9, 0x00D2, 0x00D2, 0x025B, 0x00E5, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0115, 0x0009, 0x00D2,
+    0x00D2, 0x0266, 0x0320, 0x00D2, 0x00D2, 0x03F3, 0x00D2, 0x00D2,
+    0x0249, 0x0124, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x02E8, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x03F9, 0x00FC, 0x00D2, 0x00D2, 0x00D2, 0x0127, 0x0320,
+    0x0312, 0x00AA, 0x03CA, 0x00D2, 0x03AE, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x0396, 0x00D2, 0x00D2, 0x0017, 0x008D, 0x00D2, 0x00D2,
+    0x00D2, 0x01E2, 0x03F7, 0x00D2, 0x01BE, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0304,
+    0x0181, 0x020A, 0x03BA, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x003D, 0x0166, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00FD, 0x035C, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0360,
+    0x00D2, 0x006E, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x004A, 0x00D2, 0x036B, 0x00D2, 0x00D2, 0x0342,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x013D,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x03D5, 0x00C5,
+    0x00CF, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x030A,
+    0x0280, 0x0012, 0x0075, 0x02BD, 0x0280, 0x0280, 0x0280, 0x0280,
+    0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280, 0x013C,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D3, 0x0039, 0x00D2, 0x00D2,
+    0x001C, 0x0025, 0x00C3, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x03E8, 0x0106, 0x017E, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x0008, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0280, 0x0280, 0x0374, 0x0374, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x001C, 0x0201, 0x001C, 0x03ED, 0x0264, 0x01DE, 0x00D2, 0x00D2,
+    0x01CF, 0x011C, 0x00D2, 0x00D2, 0x004A, 0x00D2, 0x00D2, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x03BD, 0x00D2, 0x0347,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0347,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0081,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x006E, 0x00D2,
+    0x00D2, 0x00D2, 0x0071, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x01C5, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x018A, 0x00D2,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x0054, 0x00D2, 0x00D2, 0x00D2,
+    0x0138, 0x013C, 0x0069, 0x03D9, 0x00D2, 0x00D2, 0x00D2, 0x00D2,
+    0x0280, 0x0335, 0x0280, 0x02C1, 0x013E, 0x0280, 0x022B, 0x0284,
+    0x0280, 0x0272, 0x02C8, 0x0280, 0x0280, 0x0280, 0x0280, 0x01A9,
+    0x0280, 0x03D3, 0x0193, 0x0141, 0x0323, 0x01C5, 0x00D2, 0x01A0,
+    0x0280, 0x0280, 0x013F, 0x00D2, 0x0280, 0x0280, 0x02B7, 0x00CA,
+    0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x00D2, 0x02A7,
+    0x0139, 0x0273, 0x0339, 0x0280, 0x0280, 0x0280, 0x0280, 0x0280,
+    0x00D2, 0x00D2, 0x00D2, 0x021C, 0x027C, 0x0280, 0x0059, 0x0065,
+};
+
+/// Stage-3 shortest-superstring overlapped 2-bit width leaf pool (`1,042 B`, 4 scalars per byte).
+const WCWIDTH_POOL = [1042]u8{
+    0x05, 0x50, 0x10, 0x50, 0x55, 0x55, 0x55, 0x55,
+    0x05, 0x54, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x50, 0x05, 0x6A, 0x55, 0x55, 0x55, 0x65, 0x55,
+    0x55, 0x55, 0x55, 0x05, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
+    0x50, 0x00, 0x00, 0x00, 0x00, 0x50, 0x55, 0x55,
+    0x15, 0x00, 0x00, 0x55, 0x55, 0x51, 0x01, 0x41,
+    0x55, 0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x54, 0x55, 0x55, 0x55, 0x55, 0x15, 0x55, 0x55,
+    0x55, 0x55, 0x56, 0x59, 0x55, 0x55, 0x55, 0x65,
+    0xA9, 0xAA, 0x6A, 0x55, 0xA5, 0xAA, 0xAA, 0xAA,
+    0x96, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xAA, 0x5A,
+    0x55, 0xAA, 0xAA, 0x56, 0x55, 0x5A, 0x55, 0x55,
+    0x55, 0x55, 0x00, 0x40, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x6A, 0x59, 0x55, 0x55, 0xA9, 0x56, 0x96,
+    0x55, 0x55, 0x55, 0x55, 0x05, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x05, 0x00, 0x10, 0x00, 0x00, 0x05,
+    0x00, 0x04, 0x41, 0x55, 0x55, 0x01, 0x40, 0x41,
+    0x41, 0x55, 0x55, 0x55, 0x15, 0x51, 0x55, 0x55,
+    0x55, 0x50, 0x55, 0x45, 0x55, 0x55, 0x51, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x15, 0x00,
+    0x14, 0x40, 0x45, 0x41, 0x55, 0x51, 0x55, 0x55,
+    0x55, 0x51, 0x54, 0x51, 0x55, 0x55, 0x55, 0x55,
+    0x40, 0x00, 0x00, 0x00, 0x40, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x95, 0x56, 0x55, 0xAA,
+    0xAA, 0x56, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x41, 0x55, 0x54, 0x55, 0x55, 0x55,
+    0x55, 0x15, 0x40, 0x41, 0x51, 0x04, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x01, 0x55, 0x05,
+    0x00, 0x50, 0x55, 0x55, 0x55, 0x55, 0x15, 0x05,
+    0x50, 0x50, 0x45, 0x45, 0x15, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x05, 0x00, 0x40, 0x01,
+    0x00, 0x55, 0x55, 0x55, 0x55, 0x55, 0x10, 0x00,
+    0x50, 0x01, 0x54, 0x55, 0x51, 0x55, 0x55, 0x55,
+    0x55, 0x05, 0x50, 0x55, 0x10, 0x04, 0x40, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x05, 0x10, 0x00, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x00, 0x05, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x04, 0x40, 0x54,
+    0x6A, 0x55, 0x55, 0x55, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xAA, 0xAA, 0xAA, 0x55, 0x55, 0x55, 0x55, 0x65,
+    0x55, 0xA5, 0x59, 0x65, 0x59, 0x55, 0xA5, 0x55,
+    0x55, 0x55, 0x55, 0x69, 0x41, 0x15, 0x14, 0x50,
+    0x51, 0x55, 0x55, 0x55, 0x00, 0x00, 0x05, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x45, 0x54, 0x15,
+    0x00, 0x00, 0x00, 0x50, 0x55, 0x55, 0x00, 0x00,
+    0x40, 0x54, 0x00, 0x04, 0x55, 0x01, 0x00, 0x00,
+    0x01, 0x00, 0x54, 0x51, 0x01, 0x00, 0x55, 0x55,
+    0x05, 0x50, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x54, 0x55, 0x55, 0x55, 0x95, 0x55, 0x55,
+    0x55, 0x55, 0x56, 0x55, 0x55, 0x95, 0x6A, 0xAA,
+    0xAA, 0xAA, 0xAA, 0xAA, 0x6A, 0x81, 0xAA, 0x6A,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x95, 0xAA,
+    0xA8, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0x96, 0x55, 0x59, 0xA5, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x5A, 0x55, 0x55, 0x01, 0x14, 0x55, 0x55,
+    0x55, 0x55, 0x50, 0x11, 0x55, 0x55, 0x56, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x45, 0x00,
+    0x40, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01,
+    0x01, 0x50, 0x55, 0x55, 0x55, 0x55, 0x01, 0x00,
+    0x00, 0x00, 0x55, 0x55, 0x55, 0x55, 0x01, 0x40,
+    0x45, 0x10, 0x55, 0x05, 0x00, 0x00, 0x54, 0x55,
+    0x55, 0x55, 0x01, 0x54, 0x55, 0x55, 0x15, 0x00,
+    0x55, 0x55, 0x55, 0x55, 0x50, 0x51, 0x55, 0x55,
+    0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x15,
+    0x00, 0x50, 0x55, 0x55, 0x55, 0x55, 0x55, 0x05,
+    0x40, 0x55, 0x15, 0x00, 0x40, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x50, 0x55, 0x55, 0x55, 0x55,
+    0xAA, 0xAA, 0xAA, 0x56, 0xAA, 0xAA, 0xAA, 0xAA,
+    0x0A, 0xA0, 0xAA, 0xAA, 0xAA, 0x6A, 0x95, 0xAA,
+    0x55, 0x55, 0x55, 0x15, 0x50, 0x55, 0x55, 0x55,
+    0x15, 0x50, 0x04, 0x55, 0x45, 0x01, 0x00, 0x00,
+    0x55, 0x55, 0x51, 0x01, 0x54, 0x55, 0x51, 0x55,
+    0x41, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x11, 0x51, 0x55, 0x05, 0x00, 0x54, 0x00, 0x54,
+    0x55, 0x55, 0x51, 0x55, 0x55, 0x55, 0x55, 0x15,
+    0x00, 0x44, 0x15, 0x55, 0x55, 0x54, 0x55, 0x55,
+    0x55, 0x55, 0x15, 0x00, 0x40, 0x11, 0xAA, 0x5A,
+    0x55, 0x95, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xAA, 0x6A, 0xAA, 0xAA, 0xAA, 0xAA, 0x5A, 0x95,
+    0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0x56, 0x56, 0xAA, 0xAA, 0x6A, 0xAA, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0xA9, 0x55, 0x55, 0x01, 0x50,
+    0x55, 0x55, 0x55, 0x55, 0x50, 0x15, 0x00, 0x00,
+    0x00, 0x00, 0xAA, 0xAA, 0xAA, 0xAA, 0xA9, 0xAA,
+    0xAA, 0xAA, 0x55, 0x56, 0x55, 0x55, 0x55, 0x55,
+    0xAA, 0xAA, 0x55, 0x55, 0xAA, 0xAA, 0xAA, 0xAA,
+    0x5A, 0x55, 0x56, 0x6A, 0xA9, 0x55, 0xAA, 0x55,
+    0x55, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xA6, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0x2A, 0x04, 0x00, 0x54, 0x51, 0x55, 0x54, 0x50,
+    0x55, 0x45, 0x55, 0x50, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0xA5, 0x55, 0x15, 0x00, 0x00, 0x50,
+    0x55, 0x55, 0x55, 0x15, 0x00, 0x00, 0x41, 0x55,
+    0x15, 0x00, 0x01, 0x00, 0x54, 0x55, 0x55, 0x45,
+    0x44, 0x55, 0x55, 0x55, 0x01, 0x04, 0x00, 0x41,
+    0x41, 0x10, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x15, 0x54, 0x55, 0x55, 0x55, 0x55, 0xAA, 0xA9,
+    0xAA, 0x69, 0x01, 0x00, 0x40, 0x55, 0x55, 0x55,
+    0x55, 0x55, 0x55, 0x55, 0x51, 0x00, 0x00, 0x54,
+    0x54, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x69, 0x55, 0x55, 0x55, 0x55, 0x55, 0x15, 0x14,
+    0x55, 0x5A, 0x55, 0x65, 0x55, 0x56, 0x55, 0x55,
+    0xA9, 0xAA, 0x9A, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xAA, 0x9A, 0xAA, 0x54, 0x55, 0x55, 0x5A, 0x55,
+    0x55, 0x55, 0x00, 0x55, 0x55, 0x55, 0x55, 0x51,
+    0x00, 0x40, 0x55, 0x45, 0x50, 0x11, 0x50, 0x55,
+    0x55, 0x55, 0x15, 0x40, 0x00, 0x00, 0x50, 0x01,
+    0x55, 0x55, 0x55, 0x55, 0x00, 0x54, 0x55, 0x55,
+    0x15, 0x00, 0x00, 0x55, 0x55, 0x55, 0x15, 0x40,
+    0x55, 0x55, 0x55, 0x55, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xAA, 0x6A, 0x55, 0x55, 0x00, 0x00, 0x00, 0x55,
+    0x55, 0xA5, 0xAA, 0x95, 0x55, 0x55, 0x55, 0x66,
+    0x95, 0x9A, 0x55, 0x55, 0xAA, 0xAA, 0xAA, 0x55,
+    0x55, 0x55, 0x00, 0x00, 0x00, 0x00, 0x55, 0x55,
+    0x55, 0x55, 0x00, 0x40, 0x00, 0x10, 0x01, 0x10,
+    0x54, 0x51, 0x55, 0x55, 0x55, 0x55, 0x04, 0x14,
+    0x54, 0x05, 0x04, 0x50, 0x55, 0x41, 0x55, 0x55,
+    0x05, 0x00, 0x00, 0x40, 0x50, 0x55, 0x55, 0x45,
+    0x55, 0x05, 0x44, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x45, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x14, 0x54, 0x55, 0x15, 0x55, 0x55, 0x01, 0x40,
+    0x01, 0x55, 0xA9, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+    0xAA, 0xAA, 0x5A, 0x55, 0x55, 0x55, 0x55, 0x55,
+    0x55, 0x40, 0x15, 0x54, 0x55, 0x45, 0x55, 0x01,
+    0x55, 0x15, 0x50, 0x55, 0x15, 0x00, 0x00, 0x00,
+    0x54, 0x55, 0x51, 0x55, 0x55, 0x15, 0x51, 0x00,
+    0x10, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x15,
+    0x44, 0x01, 0x00, 0x54, 0x15, 0x00, 0x00, 0x14,
+    0x04, 0x50, 0x55, 0x55, 0x55, 0x55, 0x01, 0x00,
+    0x00, 0x40,
+};
+
 // -------------------------------------- INTERNALS --------------------------------------
+
+// ------------- Unicode 16.0 Display-Column Width --------------
+
+/// Returns the Markus Kuhn / Unicode 16.0 terminal column width of `codepoint` (`-1` for C0/C1 controls, `0`, `1`, or `2`).
+fn unicodeCharWidth(codepoint: u32) i8 {
+    if (codepoint < 0xA0) {
+        if (codepoint == 0) return 0;
+        return if (codepoint < 0x20 or codepoint >= 0x7F) -1 else 1;
+    }
+    if ((codepoint >= 0x3400 and codepoint <= 0x4DBF) or
+        (codepoint >= 0x4E00 and codepoint <= 0x9FFF) or
+        (codepoint >= 0xAC00 and codepoint <= 0xD7A3))
+    {
+        return 2;
+    }
+    if (codepoint >= 0x20000) {
+        if (codepoint <= 0x3FFFD) {
+            return 2;
+        } else if (codepoint >= 0xE0000 and codepoint <= 0xE0FFF) {
+            return 0;
+        }
+        return 1;
+    }
+    const byte_idx: usize = @intCast((codepoint >> 2) & 0x7FFF);
+    const s2_blk: usize = WCWIDTH_S1[(byte_idx >> 6) & 0x1FF];
+    const raw_s2_idx: usize = (s2_blk << 3) | ((byte_idx >> 3) & 0x7);
+    if (raw_s2_idx >= WCWIDTH_S2.len) return 1;
+    const pool_off: usize = WCWIDTH_S2[raw_s2_idx];
+    const raw_pool_idx: usize = pool_off + (byte_idx & 0x7);
+    if (raw_pool_idx >= WCWIDTH_POOL.len) return 1;
+    const packed_byte: u8 = WCWIDTH_POOL[raw_pool_idx];
+    const crumb_shift: u3 = @intCast((codepoint & 3) << 1);
+    return @intCast((packed_byte >> crumb_shift) & 0x3);
+}
+
+/// Measures the Unicode 16.0 terminal display-column width of raw source bytes `utf8_bytes` without unescaping.
+fn unicodeSourceDisplayWidth(utf8_bytes: []const u8) usize {
+    var total_cols: usize = 0;
+    var prev_was_zwj = false;
+    var has_odd_regional_indicator = false;
+    var prev_base_cols: usize = 0;
+    var cursor: usize = 0;
+
+    while (cursor < utf8_bytes.len) {
+        const first_byte = utf8_bytes[cursor];
+        if (first_byte >= 0x20 and first_byte < 0x7F) {
+            var ascii_end = cursor + 1;
+            while (ascii_end < utf8_bytes.len and
+                utf8_bytes[ascii_end] >= 0x20 and
+                utf8_bytes[ascii_end] < 0x7F) : (ascii_end += 1)
+            {}
+            const ascii_run_len = ascii_end - cursor;
+            if (prev_was_zwj) {
+                total_cols += ascii_run_len - 1;
+                prev_was_zwj = false;
+                if (ascii_run_len > 1) prev_base_cols = 1;
+            } else {
+                total_cols += ascii_run_len;
+                prev_base_cols = 1;
+            }
+            has_odd_regional_indicator = false;
+            cursor = ascii_end;
+            continue;
+        }
+        if (first_byte < 0x80) {
+            has_odd_regional_indicator = false;
+            prev_was_zwj = false;
+            cursor += 1;
+            continue;
+        }
+
+        const seq_len: usize = std.unicode.utf8ByteSequenceLength(first_byte) catch 0;
+        var codepoint: u32 = 0xFFFD;
+        var step_bytes: usize = 1;
+        if (seq_len >= 2 and cursor + seq_len <= utf8_bytes.len) {
+            if (std.unicode.utf8Decode(utf8_bytes[cursor .. cursor + seq_len])) |decoded_cp| {
+                codepoint = decoded_cp;
+                step_bytes = seq_len;
+            } else |_| {}
+        }
+        cursor += step_bytes;
+
+        if (codepoint == 0x200D) {
+            prev_was_zwj = true;
+            has_odd_regional_indicator = false;
+        } else if (codepoint == 0xFE0F) {
+            if (prev_base_cols == 1) {
+                total_cols += 1;
+                prev_base_cols = 2;
+            }
+            prev_was_zwj = false;
+        } else if (codepoint == 0xFE0E) {
+            if (prev_base_cols == 2) {
+                total_cols -|= 1;
+                prev_base_cols = 1;
+            }
+            prev_was_zwj = false;
+        } else if (codepoint >= 0x1F3FB and codepoint <= 0x1F3FF) {
+            if (prev_base_cols == 0) {
+                total_cols += 2;
+                prev_base_cols = 2;
+            }
+            prev_was_zwj = false;
+            has_odd_regional_indicator = false;
+        } else if (codepoint >= 0x1F1E6 and codepoint <= 0x1F1FF) {
+            if (has_odd_regional_indicator) {
+                has_odd_regional_indicator = false;
+            } else {
+                total_cols += 2;
+                has_odd_regional_indicator = true;
+                prev_base_cols = 2;
+            }
+            prev_was_zwj = false;
+        } else {
+            has_odd_regional_indicator = false;
+            const raw_width = unicodeCharWidth(codepoint);
+            const cols: usize = if (raw_width > 0) @intCast(raw_width) else 0;
+            if (prev_was_zwj) {
+                prev_was_zwj = false;
+            } else if (cols > 0) {
+                total_cols += cols;
+                prev_base_cols = cols;
+            }
+        }
+    }
+    return total_cols;
+}
+
+/// Measures effective editor/terminal columns of `slice` (`@max(display_width, utf8_codepoints)`).
+inline fn measureSourceColumns(slice: []const u8) usize {
+    return @max(unicodeSourceDisplayWidth(slice), doc_ast_mod.countUtf8CodepointsLossy(slice));
+}
 
 // ---------------- Multiline String Indentation ----------------
 
@@ -4576,7 +5043,7 @@ const CstFormatter = struct {
                     },
                     .text => {
                         const text_slice = self.doc_arena.getTextSlice(cur_inst);
-                        suffix_width +|= cur_inst.flat_width;
+                        suffix_width +|= @intCast(measureSourceColumns(text_slice));
                         if (std.mem.eql(u8, text_slice, "{") or
                             std.mem.eql(u8, text_slice, ";") or
                             std.mem.eql(u8, text_slice, "=>") or
@@ -5555,16 +6022,16 @@ const CstFormatter = struct {
         if (entry.vis_text.len > 0) {
             try self.doc_arena.emitText(entry.vis_text);
             try self.doc_arena.emitText(" ");
-            head_cols += doc_ast_mod.countUtf8CodepointsLossy(entry.vis_text) + 1;
+            head_cols += measureSourceColumns(entry.vis_text) + 1;
         }
         try self.doc_arena.emitText("use ");
         try self.doc_arena.emitText(entry.mod_path);
-        head_cols += 4 + doc_ast_mod.countUtf8CodepointsLossy(entry.mod_path);
+        head_cols += 4 + measureSourceColumns(entry.mod_path);
         if (bind_mod) {
             if (mod_alias) |mod_al| {
                 try self.doc_arena.emitText(" as ");
                 try self.doc_arena.emitText(mod_al);
-                head_cols += 4 + doc_ast_mod.countUtf8CodepointsLossy(mod_al);
+                head_cols += 4 + measureSourceColumns(mod_al);
             }
         }
 
@@ -5581,7 +6048,7 @@ const CstFormatter = struct {
                 // `>= 2` enum variants (`use cx/http.StatusCode.{…};`): break before `& .` at `+4` spaces first
                 // when `head + " & ." + TypeName + ".{"` exceeds `max_line_width`:
                 if (bind_mod and
-                    head_cols + 6 + doc_ast_mod.countUtf8CodepointsLossy(sym0.name) > @as(usize, self.max_line_width))
+                    head_cols + 6 + measureSourceColumns(sym0.name) > @as(usize, self.max_line_width))
                 {
                     try self.doc_arena.beginIndent(INDENT_SPACES);
                     try self.doc_arena.emitHardLine();
@@ -6234,6 +6701,7 @@ const CstFormatter = struct {
         defer comma_tokens.deinit(self.allocator);
 
         const inner_children = children[3 .. children.len - 1];
+        var has_trailing_comma = false;
         var seg_start: usize = 0;
         var idx: usize = 0;
         while (idx <= inner_children.len) : (idx += 1) {
@@ -6243,7 +6711,11 @@ const CstFormatter = struct {
                     self.token_buffer.getToken(child.token).kind == .comma)
                 {
                     try comma_tokens.append(self.allocator, child.token);
+                    has_trailing_comma = true;
                     break :blk true;
+                }
+                if (!self.isZeroLengthCommentCarrierLeaf(child)) {
+                    has_trailing_comma = false;
                 }
                 break :blk false;
             } else true;
@@ -6307,33 +6779,43 @@ const CstFormatter = struct {
 
         try self.emitTokenWithTrivia(at_node.token, "@", false);
         try self.emitTokenWithTrivia(name_node.token, null, false);
-        try self.emitTokenWithTrivia(open_node.token, "(", false);
+        try self.emitTokenLeadingAndGlyph(open_node.token, "(", false);
+        const group_mode: GroupMode = if (has_trailing_comma) .force_break else .auto_fit;
+        _ = try self.doc_arena.beginGroup(group_mode);
+        try self.emitTrailingTrivia(open_node.token);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.beginIndent(INDENT_SPACES);
+
         for (comma_tokens.items) |comma_tok| {
             self.token_meta[comma_tok.asInt()].is_token_emitted = true;
         }
         for (args.items, 0..) |arg, arg_i| {
-            if (arg_i > 0) {
-                try self.doc_arena.emitText(", ");
-            }
             if (!arg.key_tok.isNone() and !arg.sep_tok.isNone()) {
                 try self.emitTokenWithTrivia(arg.key_tok, null, false);
-                const sep_kind = self.token_buffer.getToken(arg.sep_tok).kind;
-                if (sep_kind == .eq) {
-                    try self.doc_arena.emitText(" ");
+                if (self.token_buffer.getToken(arg.sep_tok).kind == .eq) {
                     try self.emitTokenWithTrivia(arg.sep_tok, "=", false);
-                    try self.doc_arena.emitText(" ");
                 } else {
                     try self.emitTokenWithTrivia(arg.sep_tok, ":", false);
                     try self.doc_arena.emitText(" ");
                 }
             }
             try self.formatNode(arg.val_cst);
+            if (arg_i + 1 < args.items.len) {
+                try self.doc_arena.emitText(",");
+                try self.doc_arena.emitLine();
+            } else {
+                try self.doc_arena.emitIfBreak(",", "");
+            }
         }
+
+        try self.doc_arena.endIndent(INDENT_SPACES);
+        try self.doc_arena.emitSoftLine();
+        try self.doc_arena.endGroup();
         try self.emitTokenWithTrivia(close_node.token, ")", false);
         return true;
     }
 
-    /// Formats an `@attribute` CST node (`@attr` or `@attr(args)`).
+    /// Formats an `@attribute` CST node (`@attr` or `@attr(args)` with compact `key=val` and steerable wrapping, `ADR-34A`).
     fn formatAttribute(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
@@ -6343,6 +6825,151 @@ const CstFormatter = struct {
             return;
         }
 
+        if (!self.cst_arena.getNode(node_idx).flags.has_error) {
+            var lparen_pos: ?usize = null;
+            var rparen_pos: ?usize = null;
+            for (children.items, 0..) |child_id, idx| {
+                const child = self.cst_arena.getNode(child_id);
+                if (child.subtree_size == 1 and !child.token.isNone()) {
+                    const tok_kind = self.token_buffer.getToken(child.token).kind;
+                    if (tok_kind == .lparen and lparen_pos == null) lparen_pos = idx;
+                    if (tok_kind == .rparen) rparen_pos = idx;
+                }
+            }
+
+            if (lparen_pos != null and rparen_pos != null and
+                rparen_pos.? > lparen_pos.? and rparen_pos.? + 1 == children.items.len)
+            {
+                const open_idx = lparen_pos.?;
+                const close_idx = rparen_pos.?;
+                for (children.items[0..open_idx]) |prefix_id| {
+                    try self.formatNode(prefix_id);
+                }
+
+                const open_tok = self.cst_arena.getNode(children.items[open_idx]).token;
+                const close_tok = self.cst_arena.getNode(children.items[close_idx]).token;
+
+                // Comma-delimited argument slice inside `@attr(…)`:
+                const AttrArgSegment = struct {
+                    /// Inclusive start index in `children.items`.
+                    start_idx: usize,
+                    /// Exclusive end index in `children.items`.
+                    end_idx: usize,
+                    /// Optional trailing `.comma` separator token.
+                    comma_tok: TokenIndex = .none,
+                };
+                var segments: std.ArrayList(AttrArgSegment) = .empty;
+                defer segments.deinit(self.allocator);
+
+                var has_trailing_comma = false;
+                var current_start: ?usize = null;
+                var scan_i: usize = open_idx + 1;
+                while (scan_i < close_idx) : (scan_i += 1) {
+                    const child = self.cst_arena.getNode(children.items[scan_i]);
+                    if (self.isZeroLengthCommentCarrierLeaf(child)) continue;
+                    if (child.subtree_size == 1 and !child.token.isNone() and
+                        self.token_buffer.getToken(child.token).kind == .comma)
+                    {
+                        if (current_start) |start_pos| {
+                            try segments.append(self.allocator, .{
+                                .start_idx = start_pos,
+                                .end_idx = scan_i,
+                                .comma_tok = child.token,
+                            });
+                            current_start = null;
+                        } else if (segments.items.len > 0) {
+                            segments.items[segments.items.len - 1].comma_tok = child.token;
+                        }
+                        has_trailing_comma = true;
+                        continue;
+                    }
+                    has_trailing_comma = false;
+                    if (current_start == null) {
+                        current_start = scan_i;
+                    }
+                }
+                if (current_start) |start_pos| {
+                    try segments.append(self.allocator, .{
+                        .start_idx = start_pos,
+                        .end_idx = close_idx,
+                    });
+                }
+
+                if (segments.items.len == 0) {
+                    try self.formatEmptyContainer(open_tok, close_tok, "(", ")");
+                    return;
+                }
+
+                try self.emitTokenLeadingAndGlyph(open_tok, "(", false);
+                const group_mode: GroupMode = if (has_trailing_comma) .force_break else .auto_fit;
+                _ = try self.doc_arena.beginGroup(group_mode);
+                try self.emitTrailingTrivia(open_tok);
+                try self.doc_arena.emitSoftLine();
+                try self.doc_arena.beginIndent(INDENT_SPACES);
+
+                for (segments.items, 0..) |seg, seg_i| {
+                    var prev_seg_tok: ?TokenKind = null;
+                    for (children.items[seg.start_idx..seg.end_idx]) |sub_id| {
+                        const sub = self.cst_arena.getNode(sub_id);
+                        if (self.isZeroLengthCommentCarrierLeaf(sub)) {
+                            if (!sub.token.isNone()) {
+                                try self.flushUnconsumedCommentsInRange(sub.token.asInt(), sub.token.asInt() + 1, false);
+                            }
+                            continue;
+                        }
+                        if (sub.subtree_size == 1 and !sub.token.isNone()) {
+                            const tok_kind = self.token_buffer.getToken(sub.token).kind;
+                            if (prev_seg_tok == .colon) {
+                                try self.doc_arena.emitText(" ");
+                            }
+                            if (tok_kind == .eq) {
+                                try self.emitTokenWithTrivia(sub.token, "=", false);
+                            } else if (tok_kind == .colon) {
+                                try self.emitTokenWithTrivia(sub.token, ":", false);
+                            } else {
+                                try self.emitTokenWithTrivia(sub.token, null, false);
+                            }
+                            prev_seg_tok = tok_kind;
+                        } else {
+                            if (prev_seg_tok == .colon) {
+                                try self.doc_arena.emitText(" ");
+                            }
+                            try self.formatNode(sub_id);
+                            prev_seg_tok = .ident;
+                        }
+                    }
+
+                    if (!seg.comma_tok.isNone()) {
+                        try self.emitLeadingTrivia(seg.comma_tok, false);
+                        self.token_meta[seg.comma_tok.asInt()].is_token_emitted = true;
+                    }
+                    if (seg_i + 1 < segments.items.len) {
+                        try self.doc_arena.emitText(",");
+                        if (!seg.comma_tok.isNone()) {
+                            try self.emitTrailingTrivia(seg.comma_tok);
+                        }
+                        try self.doc_arena.emitLine();
+                    } else {
+                        try self.doc_arena.emitIfBreak(",", "");
+                        if (!seg.comma_tok.isNone()) {
+                            try self.emitTrailingTrivia(seg.comma_tok);
+                        }
+                    }
+                }
+
+                if (!close_tok.isNone() and self.hasUnconsumedLeadingComments(close_tok)) {
+                    try self.doc_arena.emitHardLine();
+                    try self.emitLeadingTrivia(close_tok, true);
+                }
+                try self.doc_arena.endIndent(INDENT_SPACES);
+                try self.doc_arena.emitSoftLine();
+                try self.doc_arena.endGroup();
+                try self.emitTokenWithTrivia(close_tok, ")", false);
+                return;
+            }
+        }
+
+        // Lossless recovery fallback (`has_error` CSTs preserve `: ` and compact `=`):
         var prev_tok_kind: ?TokenKind = null;
         for (children.items) |child_id| {
             const child = self.cst_arena.getNode(child_id);
@@ -6350,8 +6977,6 @@ const CstFormatter = struct {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
                 if (prev_tok_kind) |prev_k| {
                     if (prev_k == .comma and tok_kind != .rparen) {
-                        try self.doc_arena.emitText(" ");
-                    } else if (tok_kind == .eq or prev_k == .eq) {
                         try self.doc_arena.emitText(" ");
                     } else if (prev_k == .colon) {
                         try self.doc_arena.emitText(" ");
@@ -6361,7 +6986,7 @@ const CstFormatter = struct {
                 prev_tok_kind = tok_kind;
             } else {
                 if (prev_tok_kind) |prev_k| {
-                    if (prev_k == .comma or prev_k == .eq or prev_k == .colon) {
+                    if (prev_k == .comma or prev_k == .colon) {
                         try self.doc_arena.emitText(" ");
                     }
                 }
@@ -6416,7 +7041,7 @@ const CstFormatter = struct {
                 const tok_rec = self.token_buffer.getToken(leaf.token);
                 if (tok_rec.flags.is_synthesized) continue;
                 const text = self.resolveIdentifierFixText(leaf.token, tok_rec.kind);
-                total_cols += doc_ast_mod.countUtf8CodepointsLossy(text);
+                total_cols += measureSourceColumns(text);
             }
         }
         return total_cols;
@@ -7022,7 +7647,7 @@ const CstFormatter = struct {
                     if (prev_tok_kind) |prev_k| {
                         if (prev_k == .comma and tok_kind != .rparen) {
                             try self.doc_arena.emitText(" ");
-                        } else if (tok_kind == .eq or prev_k == .eq or prev_k == .colon) {
+                        } else if (prev_k == .colon) {
                             try self.doc_arena.emitText(" ");
                         }
                     }
@@ -7031,7 +7656,7 @@ const CstFormatter = struct {
                 prev_tok_kind = tok_kind;
             } else {
                 if (prev_tok_kind) |prev_k| {
-                    if (prev_k == .comma or prev_k == .eq or prev_k == .colon) {
+                    if (prev_k == .comma or prev_k == .colon) {
                         try self.doc_arena.emitText(" ");
                     }
                 }
@@ -9002,6 +9627,35 @@ const CstFormatter = struct {
         try self.formatSteerableDelimitedList(node_idx, null, .lbracket, .rbracket, "[", "]", false);
     }
 
+    /// Extracts the underlying token when `elem_id` is a bare `/` or `*` parameter zone barrier.
+    fn extractZoneBarrierToken(
+        self: *const CstFormatter,
+        elem_id: CstNodeIndex,
+        expected_kind: TokenKind,
+    ) ?TokenIndex {
+        const elem_node = self.cst_arena.getNode(elem_id);
+        if (elem_node.subtree_size == 1) {
+            if (self.shouldSkipLeaf(elem_node)) return null;
+            return if (self.token_buffer.getToken(elem_node.token).kind == expected_kind)
+                elem_node.token
+            else
+                null;
+        }
+        if (elem_node.kind != .param_zone_sep) return null;
+        const end_idx: usize = elem_id.asInt() + elem_node.subtree_size;
+        var found_tok: TokenIndex = .none;
+        var idx: usize = elem_id.asInt() + 1;
+        while (idx < end_idx) : (idx += 1) {
+            const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(idx)));
+            if (sub.subtree_size == 1 and !self.shouldSkipLeaf(sub)) {
+                if (!found_tok.isNone()) return null;
+                found_tok = sub.token;
+            }
+        }
+        if (found_tok.isNone()) return null;
+        return if (self.token_buffer.getToken(found_tok).kind == expected_kind) found_tok else null;
+    }
+
     /// Formats a steerable comma-separated list (`()`, `[]`, `{}`) with `if_break(",", "")`.
     fn formatSteerableDelimitedList(
         self: *CstFormatter,
@@ -9079,8 +9733,11 @@ const CstFormatter = struct {
             return;
         }
 
-        const is_call_node = node_idx.asInt() < self.cst_arena.countNodes() and
-            self.cst_arena.getNode(node_idx).kind == .call_expr;
+        const node_kind_opt: ?CstNodeKind = if (node_idx.asInt() < self.cst_arena.countNodes())
+            self.cst_arena.getNode(node_idx).kind
+        else
+            null;
+        const is_call_node = (node_kind_opt == .call_expr);
         if (is_call_node and elements.items.len == 1 and
             self.isHuggedSingleClosureCallArg(
                 elements.items[0].elem_id,
@@ -9109,8 +9766,7 @@ const CstFormatter = struct {
         }
         try self.doc_arena.beginIndent(INDENT_SPACES);
 
-        const is_index_brackets = node_idx.asInt() < self.cst_arena.countNodes() and
-            self.cst_arena.getNode(node_idx).kind == .index_expr;
+        const is_index_brackets = (node_kind_opt == .index_expr);
         if (is_index_brackets) {
             self.index_bracket_depth += 1;
         }
@@ -9118,7 +9774,29 @@ const CstFormatter = struct {
             self.index_bracket_depth -= 1;
         };
 
-        for (elements.items, 0..) |entry, elem_i| {
+        const is_param_list = (node_kind_opt == .param_list);
+        var elem_i: usize = 0;
+        while (elem_i < elements.items.len) : (elem_i += 1) {
+            const entry = elements.items[elem_i];
+
+            // Coalesce adjacent `/, *,` parameter zone barriers onto one line when comment-free:
+            if (is_param_list and elem_i + 1 < elements.items.len) {
+                if (self.extractZoneBarrierToken(entry.elem_id, .slash)) |slash_tok| {
+                    if (self.extractZoneBarrierToken(elements.items[elem_i + 1].elem_id, .star)) |star_tok| {
+                        if (!self.hasUnconsumedCommentsInTokenRange(slash_tok.asInt(), star_tok.asInt(), true, true)) {
+                            try self.formatNode(entry.elem_id);
+                            if (!entry.comma_tok.isNone()) {
+                                self.token_meta[entry.comma_tok.asInt()].is_token_emitted = true;
+                                self.token_meta[entry.comma_tok.asInt()].is_leading_consumed = true;
+                                self.token_meta[entry.comma_tok.asInt()].is_trailing_consumed = true;
+                            }
+                            try self.doc_arena.emitText(", ");
+                            continue;
+                        }
+                    }
+                }
+            }
+
             try self.formatNode(entry.elem_id);
             if (!entry.comma_tok.isNone()) {
                 try self.emitLeadingTrivia(entry.comma_tok, false);
@@ -9131,10 +9809,6 @@ const CstFormatter = struct {
                 }
                 try self.doc_arena.emitLine();
             } else {
-                const node_kind_opt: ?CstNodeKind = if (node_idx.asInt() < self.cst_arena.countNodes())
-                    self.cst_arena.getNode(node_idx).kind
-                else
-                    null;
                 const elem_node = self.cst_arena.getNode(entry.elem_id);
                 const is_variadic_or_slice_rest = elem_node.kind == .variadic_param or
                     (node_kind_opt == .slice_pat and
@@ -9585,7 +10259,8 @@ const CstFormatter = struct {
             const inst = insts[idx];
             switch (inst.op) {
                 .hard_line, .blank_line, .verbatim_text, .multiline_string => break,
-                .text, .line, .if_break => line_text_width +|= inst.flat_width,
+                .text => line_text_width +|= @intCast(measureSourceColumns(self.doc_arena.getTextSlice(inst))),
+                .line, .if_break => line_text_width +|= inst.flat_width,
                 else => {},
             }
         }
@@ -10890,7 +11565,7 @@ const CstFormatter = struct {
         try self.formatOrPat(or_pat_id);
     }
 
-    /// Formats a `.call_expr` (`callee[T](arg1, name: arg2)`).
+    /// Formats a `.call_expr` (`callee[T](arg1, name=arg2, loc=)`).
     fn formatCallExpr(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         try self.formatSteerableDelimitedList(
             node_idx,
@@ -10903,17 +11578,24 @@ const CstFormatter = struct {
         );
     }
 
-    /// Formats a `.call_arg` (`[label:] expr`).
+    /// Formats a `.call_arg` (`expr`, `label=expr`, or punned `label=`, preserving `k=k` tokens on save per `ADR-34A`).
     fn formatCallArg(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        for (children.items) |child_id| {
+        for (children.items, 0..) |child_id, child_idx| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone()) {
                 const tok_kind = self.token_buffer.getToken(child.token).kind;
-                if (tok_kind == .colon) {
+                if (tok_kind == .eq) {
+                    try self.emitTokenWithTrivia(child.token, "=", false);
+                    if (child_idx + 1 < children.items.len and
+                        self.token_meta[child.token.asInt()].has_trailing_comments)
+                    {
+                        try self.doc_arena.emitHardLine();
+                    }
+                } else if (tok_kind == .colon) {
                     try self.emitTokenWithTrivia(child.token, ":", false);
                     try self.doc_arena.emitText(" ");
                 } else {
@@ -11086,63 +11768,119 @@ const CstFormatter = struct {
         }
     }
 
-    /// Returns whether `node_idx` is a scalar literal or unary-negated scalar literal expression.
-    fn isScalarLiteralElement(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+    /// Decomposed single-line scalar literal element (`[+|-] lit_tok`) eligible for `GroupMode.columnar_grid`.
+    const ScalarGridElement = struct {
+        /// Number of leading unary `+` or `-` operator columns (`0` or `1`).
+        sign_cols: usize = 0,
+        /// Underlying scalar literal token index.
+        lit_tok: TokenIndex,
+    };
+
+    /// Extracts a `ScalarGridElement` when `node_idx` is a single-line scalar literal (or unary `+/-` numeric literal).
+    fn extractScalarGridElement(self: *const CstFormatter, node_idx: CstNodeIndex) ?ScalarGridElement {
         const node = self.cst_arena.getNode(node_idx);
-        if (node.kind == .literal_expr) return true;
-        if (node.kind == .prefix_expr) {
+        if (node.flags.has_error) return null;
+
+        var sign_cols: usize = 0;
+        var lit_tok: TokenIndex = .none;
+
+        if (node.kind == .literal_expr) {
+            if (node.subtree_size == 1) {
+                if (self.shouldSkipLeaf(node)) return null;
+                lit_tok = node.token;
+            } else {
+                const end_idx: usize = node_idx.asInt() + node.subtree_size;
+                var idx: usize = node_idx.asInt() + 1;
+                while (idx < end_idx) : (idx += 1) {
+                    const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(idx)));
+                    if (sub.subtree_size == 1 and !self.shouldSkipLeaf(sub)) {
+                        if (!lit_tok.isNone()) return null;
+                        lit_tok = sub.token;
+                    }
+                }
+            }
+        } else if (node.kind == .prefix_expr) {
             const end_idx: usize = node_idx.asInt() + node.subtree_size;
+            var has_sign = false;
             var idx: usize = node_idx.asInt() + 1;
             while (idx < end_idx) : (idx += 1) {
                 const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(idx)));
-                if (sub.kind == .literal_expr) return true;
+                if (sub.subtree_size == 1 and !self.shouldSkipLeaf(sub)) {
+                    const sub_kind = self.token_buffer.getToken(sub.token).kind;
+                    if (!has_sign and (sub_kind == .minus or sub_kind == .plus)) {
+                        has_sign = true;
+                        sign_cols = 1;
+                    } else if (has_sign and lit_tok.isNone()) {
+                        if (sub_kind != .int_lit and sub_kind != .float_lit) return null;
+                        lit_tok = sub.token;
+                    } else {
+                        return null;
+                    }
+                }
             }
+            if (!has_sign) return null;
+        } else {
+            return null;
         }
-        return false;
+
+        if (lit_tok.isNone()) return null;
+        const tok_rec = self.token_buffer.getToken(lit_tok);
+        if (tok_rec.flags.is_synthesized or tok_rec.flags.has_lexer_error) return null;
+        const raw_lex = self.getTokenLexeme(lit_tok);
+        if (std.mem.indexOfAny(u8, raw_lex, "\r\n") != null) return null;
+        if (tok_rec.kind == .fmt_string_lit and std.mem.indexOfScalar(u8, raw_lex, '{') != null) {
+            return null;
+        }
+        return .{
+            .sign_cols = sign_cols,
+            .lit_tok = lit_tok,
+        };
     }
 
-    /// Returns the formatted byte length of `tok_id` (accounting for `42u64` -> `42_u64` suffix normalization).
-    fn measureTokenFormattedByteLen(self: *const CstFormatter, tok_id: TokenIndex) usize {
+    /// Returns whether `node_idx` is a single-line scalar literal or unary-signed numeric literal expression.
+    fn isScalarLiteralElement(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+        return self.extractScalarGridElement(node_idx) != null;
+    }
+
+    /// Returns whether `node_idx` is an integer or float scalar literal (with optional unary `+` or `-`).
+    fn isNumericScalarElement(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
+        const extracted = self.extractScalarGridElement(node_idx) orelse return false;
+        const tok_kind = self.token_buffer.getToken(extracted.lit_tok).kind;
+        return tok_kind == .int_lit or tok_kind == .float_lit;
+    }
+
+    /// Returns the formatted display-column width of `tok_id` (accounting for `42u64` -> `42_u64` suffix normalization).
+    fn measureTokenFormattedDisplayCols(self: *const CstFormatter, tok_id: TokenIndex) usize {
         if (tok_id.isNone()) return 0;
         const tok_rec = self.token_buffer.getToken(tok_id);
         if (tok_rec.flags.is_synthesized) return 0;
-        var byte_len: usize = tok_rec.byte_len;
+        const raw_lex = self.getTokenLexeme(tok_id);
+        var cols: usize = unicodeSourceDisplayWidth(raw_lex);
         if (!tok_rec.flags.has_lexer_error and (tok_rec.kind == .int_lit or tok_rec.kind == .float_lit)) {
-            if (lexer.extractNumericSuffix(self.getTokenLexeme(tok_id))) |parsed| {
+            if (lexer.extractNumericSuffix(raw_lex)) |parsed| {
                 if (parsed.suffix_type != null and !parsed.has_underscore_sep) {
-                    byte_len += 1;
+                    cols += 1;
                 }
             } else |_| {}
         }
-        return byte_len;
+        return cols;
     }
 
-    /// Measures the exact formatted column width of scalar literal element `elem_id`.
+    /// Measures the exact formatted display-column width of scalar literal element `elem_id`.
     fn measureScalarLiteralWidth(self: *const CstFormatter, elem_id: CstNodeIndex) usize {
-        const root = self.cst_arena.getNode(elem_id);
-        if (root.subtree_size == 1) {
-            if (self.shouldSkipLeaf(root)) return 0;
-            return self.measureTokenFormattedByteLen(root.token);
+        if (self.extractScalarGridElement(elem_id)) |extracted| {
+            return extracted.sign_cols + self.measureTokenFormattedDisplayCols(extracted.lit_tok);
         }
-        var total_bytes: usize = 0;
-        const end_idx: usize = elem_id.asInt() + root.subtree_size;
-        var idx: usize = elem_id.asInt() + 1;
-        while (idx < end_idx) : (idx += 1) {
-            const sub = self.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(idx)));
-            if (sub.subtree_size == 1 and !self.shouldSkipLeaf(sub)) {
-                total_bytes += self.measureTokenFormattedByteLen(sub.token);
-            }
-        }
-        return total_bytes;
+        return 0;
     }
 
-    /// Formats an `.array_expr` (`[a, b, c]`, `[val; count]`, or `GroupMode.columnar_grid`).
+    /// Formats an `.array_expr` (`[a, b, c]`, `[val; count]`, `[val; _]`, or `GroupMode.columnar_grid`).
     fn formatArrayExpr(self: *CstFormatter, node_idx: CstNodeIndex) anyerror!void {
         var children: std.ArrayList(CstNodeIndex) = .empty;
         defer children.deinit(self.allocator);
         try self.collectDirectChildren(node_idx, &children);
 
-        // [1] Check for repeat array syntax `[val; count]`:
+        // [1] Check for repeat array syntax `[val; count]` or `[val; _]`:
         for (children.items) |child_id| {
             const child = self.cst_arena.getNode(child_id);
             if (child.subtree_size == 1 and !child.token.isNone() and
@@ -11202,10 +11940,14 @@ const CstFormatter = struct {
             false;
 
         if (is_all_scalars and elements.items.len >= COLUMNAR_GRID_MIN_ELEMENTS and !has_inner_comments) {
-            // Measure max element width for deterministic `GroupMode.columnar_grid` packing:
+            // Measure max display-column width and classify numeric-only right alignment vs left alignment:
             var max_elem_len: usize = 1;
+            var is_all_numeric = true;
             for (elements.items) |elem_id| {
                 max_elem_len = @max(max_elem_len, self.measureScalarLiteralWidth(elem_id));
+                if (!self.isNumericScalarElement(elem_id)) {
+                    is_all_numeric = false;
+                }
             }
 
             for (children.items) |child_id| {
@@ -11237,8 +11979,8 @@ const CstFormatter = struct {
                 const is_row_end = ((elem_i + 1) % cols_per_row == 0) or
                     (elem_i + 1 == elements.items.len);
 
-                // Left-pad numeric literals within the column cell only when the grid group breaks:
-                if (elem_len < max_elem_len) {
+                // Right-align numeric arrays via leading spaces; left-align non-numeric arrays without EOL spaces:
+                if (is_all_numeric and elem_len < max_elem_len) {
                     const pad_len = @min(max_elem_len - elem_len, grid_padding_spaces.len);
                     try self.doc_arena.emitIfBreak(grid_padding_spaces[0..pad_len], "");
                 }
@@ -11248,6 +11990,10 @@ const CstFormatter = struct {
                     try self.doc_arena.emitText(",");
                     if (!is_row_end) {
                         try self.doc_arena.emitText(" ");
+                        if (!is_all_numeric and elem_len < max_elem_len) {
+                            const pad_len = @min(max_elem_len - elem_len, grid_padding_spaces.len);
+                            try self.doc_arena.emitIfBreak(grid_padding_spaces[0..pad_len], "");
+                        }
                     } else {
                         try self.doc_arena.emitLine();
                     }
@@ -12197,9 +12943,15 @@ const CstFormatter = struct {
         try self.formatTypeNodeWithPrec(node_idx, .tier4_primary, false, true);
     }
 
-    /// Returns whether `node_idx` is a CST node representing a syntactic `Type` expression.
+    /// Returns whether `node_idx` is a CST node representing a syntactic `Type` expression (including `_` type holes).
     fn isTypeCstNode(self: *const CstFormatter, node_idx: CstNodeIndex) bool {
-        return switch (self.cst_arena.getNode(node_idx).kind) {
+        const node = self.cst_arena.getNode(node_idx);
+        if (node.subtree_size == 1 and !node.token.isNone() and
+            self.token_buffer.getToken(node.token).kind == .underscore)
+        {
+            return true;
+        }
+        return switch (node.kind) {
             .prim_type_node,
             .named_type,
             .ref_type,
@@ -12217,6 +12969,10 @@ const CstFormatter = struct {
             .intersect_bound_type,
             .union_bound_type,
             => true,
+            .wildcard_pat => blk: {
+                const first_tok = self.findFirstTokenInSubtree(node_idx);
+                break :blk !first_tok.isNone() and self.token_buffer.getToken(first_tok).kind == .underscore;
+            },
             else => false,
         };
     }
@@ -12731,6 +13487,38 @@ const CstFormatter = struct {
                 if (needs_parens) try self.endSteerableParenWrap();
                 return;
             },
+            .slice_or_array_type => {
+                var has_seen_semi = false;
+                for (children.items) |child_id| {
+                    const child = self.cst_arena.getNode(child_id);
+                    if (child.subtree_size == 1 and !child.token.isNone()) {
+                        const tok_kind = self.token_buffer.getToken(child.token).kind;
+                        if (tok_kind == .semi) {
+                            has_seen_semi = true;
+                            try self.emitTokenWithTrivia(child.token, ";", false);
+                            try self.doc_arena.emitText(" ");
+                        } else if (has_seen_semi and tok_kind != .rbracket) {
+                            const saved_type_ctx = self.in_type_context;
+                            self.in_type_context = 0;
+                            defer self.in_type_context = saved_type_ctx;
+                            try self.emitTokenWithTrivia(child.token, null, false);
+                        } else {
+                            try self.emitTokenWithTrivia(child.token, null, false);
+                        }
+                    } else if (has_seen_semi) {
+                        const saved_type_ctx = self.in_type_context;
+                        self.in_type_context = 0;
+                        defer self.in_type_context = saved_type_ctx;
+                        try self.formatNode(child_id);
+                    } else if (self.isTypeCstNode(child_id)) {
+                        try self.formatTypeNodeWithPrec(child_id, .tier0_open, false, false);
+                    } else {
+                        try self.formatNode(child_id);
+                    }
+                }
+                if (needs_parens) try self.endSteerableParenWrap();
+                return;
+            },
             .intersect_bound_type, .union_bound_type => {
                 for (children.items) |child_id| {
                     const child = self.cst_arena.getNode(child_id);
@@ -12968,7 +13756,31 @@ const CstFormatter = struct {
         try self.doc_arena.emitSoftLine();
         try self.doc_arena.beginIndent(INDENT_SPACES);
 
-        for (param_entries.items, 0..) |entry, entry_i| {
+        var entry_i: usize = 0;
+        while (entry_i < param_entries.items.len) : (entry_i += 1) {
+            const entry = param_entries.items[entry_i];
+
+            // Coalesce adjacent `/, *,` parameter zone barriers onto one line when comment-free:
+            if (entry_i + 1 < param_entries.items.len and
+                entry.end_idx == entry.start_idx + 1 and
+                param_entries.items[entry_i + 1].end_idx == param_entries.items[entry_i + 1].start_idx + 1)
+            {
+                if (self.extractZoneBarrierToken(children[entry.start_idx], .slash)) |slash_tok| {
+                    if (self.extractZoneBarrierToken(children[param_entries.items[entry_i + 1].start_idx], .star)) |star_tok| {
+                        if (!self.hasUnconsumedCommentsInTokenRange(slash_tok.asInt(), star_tok.asInt(), true, true)) {
+                            try self.formatNode(children[entry.start_idx]);
+                            if (!entry.comma_tok.isNone()) {
+                                self.token_meta[entry.comma_tok.asInt()].is_token_emitted = true;
+                                self.token_meta[entry.comma_tok.asInt()].is_leading_consumed = true;
+                                self.token_meta[entry.comma_tok.asInt()].is_trailing_consumed = true;
+                            }
+                            try self.doc_arena.emitText(", ");
+                            continue;
+                        }
+                    }
+                }
+            }
+
             var sub_i: usize = entry.start_idx;
             while (sub_i < entry.end_idx) : (sub_i += 1) {
                 const sub_id = children[sub_i];
@@ -13213,6 +14025,39 @@ const CstFormatter = struct {
                 return;
             },
             .slice_pat => {
+                if (self.hasDirectTokenKind(node_idx, .semi)) {
+                    var pat_children: std.ArrayList(CstNodeIndex) = .empty;
+                    defer pat_children.deinit(self.allocator);
+                    try self.collectDirectChildren(node_idx, &pat_children);
+
+                    var has_seen_semi = false;
+                    for (pat_children.items) |sub_id| {
+                        const sub = self.cst_arena.getNode(sub_id);
+                        if (sub.subtree_size == 1 and !sub.token.isNone()) {
+                            const tok_kind = self.token_buffer.getToken(sub.token).kind;
+                            if (tok_kind == .semi) {
+                                has_seen_semi = true;
+                                try self.emitTokenWithTrivia(sub.token, ";", false);
+                                try self.doc_arena.emitText(" ");
+                            } else if (has_seen_semi and tok_kind != .rbracket) {
+                                const saved_type_ctx = self.in_type_context;
+                                self.in_type_context = 0;
+                                defer self.in_type_context = saved_type_ctx;
+                                try self.emitTokenWithTrivia(sub.token, null, false);
+                            } else {
+                                try self.emitTokenWithTrivia(sub.token, null, false);
+                            }
+                        } else if (has_seen_semi) {
+                            const saved_type_ctx = self.in_type_context;
+                            self.in_type_context = 0;
+                            defer self.in_type_context = saved_type_ctx;
+                            try self.formatNode(sub_id);
+                        } else {
+                            try self.formatNode(sub_id);
+                        }
+                    }
+                    return;
+                }
                 try self.formatSteerableDelimitedList(node_idx, null, .lbracket, .rbracket, "[", "]", false);
                 return;
             },
@@ -13813,7 +14658,7 @@ fn measureCanonicalSingleLineExprWidth(
 
     _ = try parser.parseSource(wrapped_src, FileId.fromInt(0), &tok_buf, &cst_arena, &ast_arena, &sink, null);
     if (sink.error_count > 0 or hasAnyErrorOrSynthesizedTokens(&tok_buf) or cst_arena.countNodes() == 0) {
-        return expr_slice.len;
+        return measureSourceColumns(expr_slice);
     }
 
     var doc_arena = DocArena.init(allocator);
@@ -13838,7 +14683,7 @@ fn measureCanonicalSingleLineExprWidth(
     if (inner_end < inner_start) return null;
     const formatted_expr = rendered[inner_start..inner_end];
     if (std.mem.indexOfAny(u8, formatted_expr, "\r\n") != null) return null;
-    return formatted_expr.len;
+    return measureSourceColumns(formatted_expr);
 }
 
 // ------------------------------------- PUBLIC API --------------------------------------
@@ -14336,9 +15181,27 @@ pub fn fitsInlineFatArrowIfLineBudget(
         0;
 
     var if_start_col: usize = 0;
-    for (source[line_bol..clamped_start]) |byte_val| {
-        if (byte_val == '\r') continue;
-        if_start_col += if (byte_val == '\t') INDENT_SPACES else 1;
+    const line_prefix_slice = source[line_bol..clamped_start];
+    if (std.mem.indexOfAny(u8, line_prefix_slice, "\r\t") == null) {
+        if_start_col = measureSourceColumns(line_prefix_slice);
+    } else {
+        var seg_start: usize = 0;
+        var seg_i: usize = 0;
+        while (seg_i < line_prefix_slice.len) : (seg_i += 1) {
+            const byte_val = line_prefix_slice[seg_i];
+            if (byte_val == '\r' or byte_val == '\t') {
+                if (seg_i > seg_start) {
+                    if_start_col += measureSourceColumns(line_prefix_slice[seg_start..seg_i]);
+                }
+                if (byte_val == '\t') {
+                    if_start_col += INDENT_SPACES;
+                }
+                seg_start = seg_i + 1;
+            }
+        }
+        if (seg_i > seg_start) {
+            if_start_col += measureSourceColumns(line_prefix_slice[seg_start..seg_i]);
+        }
     }
 
     var line_base_indent: usize = 0;
@@ -14986,7 +15849,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     const src =
         "pub(pkg) extern \"c\" fn printf(fmt: *u8, ...): i32;\n\n" ++
         "@no_panic\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
         "@inline\n" ++
         "@no_alloc\n" ++
         "pub(super) fn compute[T: Clone & Hash | Default](\n" ++
@@ -15023,7 +15886,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
         "    }\n" ++
         "}\n\n" ++
         "fn render(body: @builder |&mut UiScope|): unit {\n" ++
-        "    Card(title: \"Demo\") {\n" ++
+        "    Card(title=\"Demo\") {\n" ++
         "        body(&mut scope);\n" ++
         "    }\n" ++
         "}\n\n" ++
@@ -15039,7 +15902,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\") @inline @no_alloc @no_panic\npub(super) fn compute[T: Clone & Hash | Default](",
+        "@cfg(target_os=\"linux\") @inline @no_alloc @no_panic\npub(super) fn compute[T: Clone & Hash | Default](",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "ptr: *mut (u8?),") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "opt_ptr: *mut u8?,") != null);
@@ -15048,7 +15911,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "cb_opt: (fn())?,") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "nested_res: (u32!E1)!E2,") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "ref_res: &(u32!IoError),") != null);
-    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "out_slot: &out u64,\n) {\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    /, *,\n    out_slot: &out u64,\n) {\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    @state var paused: bool = false;\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    let count = 42_u64;\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    let ratio = 0.5_f32;\n") != null);
@@ -15068,6 +15931,7 @@ test "test_format_dr22_canonical_rules_multiline_strings_and_idempotency" {
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    ^fsm match state {\n        0 => continue ^fsm 1,\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "fn render(body: @builder |&mut UiScope|) {\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "    Card(title=\"Demo\") {\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, "test \"unit return stripped\" (fx: &Fixture) {\n") != null);
 
     var pass2 = try formatSource(std.testing.allocator, pass1.formatted_text, FileId.fromInt(0));
@@ -15120,7 +15984,7 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
         "    // Dangling comment before close\n" ++
         "}\n\n" ++
         "extern {}\n\n" ++
-        "@link(name: \"_errno\")\n" ++
+        "@link(name = \"_errno\")\n" ++
         "pub extern \"c\" var __errno_ptr: *mut i32;\n";
 
     var pass1 = try formatSource(std.testing.allocator, raw_src, FileId.fromInt(0));
@@ -15138,7 +16002,7 @@ test "test_format_extern_blocks_extern_static_and_comments_idempotency" {
         "    // Dangling comment before close\n" ++
         "}\n\n" ++
         "extern {}\n\n" ++
-        "@link(name: \"_errno\")\n" ++
+        "@link(name=\"_errno\")\n" ++
         "pub extern \"C\" var __errno_ptr: *mut i32;\n";
     try std.testing.expectEqualStrings(expected, pass1.formatted_text);
 
@@ -15468,8 +16332,8 @@ test "test_dr24_attributes_inline_if_fmt_strings_and_showcases" {
     const raw_src =
         "/# DR-24 canonical formatter showcase.\n" ++
         "@derive(Copy, Debug)\n" ++
-        "@repr(zero_pad: true, align: .CacheLine, C)\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@repr(zero_pad = true, align = .CacheLine, C)\n" ++
+        "@cfg(target_os = \"linux\")\n" ++
         "pub struct SlabHeader {\n" ++
         "    /| Address payload.\n" ++
         "    pub addr: u64,\n" ++
@@ -15477,8 +16341,8 @@ test "test_dr24_attributes_inline_if_fmt_strings_and_showcases" {
         "@must_use\n" ++
         "@no_panic\n" ++
         "@no_alloc\n" ++
-        "@link(section: \".text.hot\", name: \"classify_tier\")\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@link(section = \".text.hot\", name = \"classify_tier\")\n" ++
+        "@cfg(target_os = \"linux\")\n" ++
         "@allow(W0202)\n" ++
         "pub fn classify(byte_len: u32, flags: u16, healthy: bool): u16 =>\n" ++
         "    if byte_len == 0_u32 => 0_u16 else if (flags & 1_u16) != 0_u16 => 2_u16 else 1_u16;\n\n" ++
@@ -15494,20 +16358,20 @@ test "test_dr24_attributes_inline_if_fmt_strings_and_showcases" {
     try std.testing.expect(!pass1.has_syntax_errors);
     try std.testing.expect(pass1.is_changed);
 
-    // `<= 100`-col attribute sequence (`87` cols) packs onto 1 single line with canonical `@repr` key order:
+    // `<= 100`-col attribute sequence packs onto 1 single line with canonical `@repr` key order and compact `=`:
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\") @repr(C, align: .CacheLine, zero_pad: true) @derive(Copy, Debug)\n" ++
+        "@cfg(target_os=\"linux\") @repr(C, align=.CacheLine, zero_pad=true) @derive(Copy, Debug)\n" ++
             "pub struct SlabHeader",
     ) != null);
     // Let's check exact `> 100`-col stacking + `@link` key order + trailing Tier-4 marker packing:
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\")\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
             "@allow(W0202)\n" ++
-            "@link(name: \"classify_tier\", section: \".text.hot\")\n" ++
+            "@link(name=\"classify_tier\", section=\".text.hot\")\n" ++
             "@no_alloc @no_panic @must_use\n" ++
             "pub fn classify(",
     ) != null);
@@ -15580,19 +16444,19 @@ test "test_fmt_dr25_expect_tier_sorting_file_off_and_attributed_constructs" {
 
     // [2] `@expect` Tier-1 sorting (`@cfg` < `@allow` < `@expect` < `@deprecated`), `off -- reason`, & `// corex check:`:
     const lint_src =
-        "// corex check: file-expect(single-char-ident, reason: \"math kernel\")\n\n" ++
+        "// corex check: file-expect(single-char-ident, reason=\"math kernel\")\n\n" ++
         "@deprecated(\"use v2\")\n" ++
-        "@expect(single-char-ident, collapsible-if, reason: \"matrix loop\")\n" ++
-        "@allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
-        "@cfg(target_os: \"linux\")\n" ++
+        "@expect(single-char-ident, collapsible-if, reason = \"matrix loop\")\n" ++
+        "@allow(non-canonical-case, reason = \"C FFI binding\")\n" ++
+        "@cfg(target_os = \"linux\")\n" ++
         "pub fn KernelStep(n: i32): i32 {\n" ++
         "    // corex fmt: off -- preserve aligned matrix weights\n" ++
         "    let base = 1   +   2;\n" ++
         "    // corex fmt: on\n" ++
-        "    @expect(non-idiomatic-syntax, reason: \"stmt attr\")\n" ++
-        "    let blk_val = @expect(non-idiomatic-syntax, reason: \"block attr\") { base + n };\n" ++
+        "    @expect(non-idiomatic-syntax, reason = \"stmt attr\")\n" ++
+        "    let blk_val = @expect(non-idiomatic-syntax, reason = \"block attr\") { base + n };\n" ++
         "    return match blk_val {\n" ++
-        "        @expect(unreachable-pattern, reason: \"exhaustiveness probe\")\n" ++
+        "        @expect(unreachable-pattern, reason = \"exhaustiveness probe\")\n" ++
         "        0 => 0,\n" ++
         "        other => other,\n" ++
         "    };\n" ++
@@ -15603,14 +16467,14 @@ test "test_fmt_dr25_expect_tier_sorting_file_off_and_attributed_constructs" {
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "// corex check: file-expect(single-char-ident, reason: \"math kernel\")\n",
+        "// corex check: file-expect(single-char-ident, reason=\"math kernel\")\n",
     ) != null);
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "@cfg(target_os: \"linux\")\n" ++
-            "@allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
-            "@expect(single-char-ident, collapsible-if, reason: \"matrix loop\")\n" ++
+        "@cfg(target_os=\"linux\")\n" ++
+            "@allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
+            "@expect(single-char-ident, collapsible-if, reason=\"matrix loop\")\n" ++
             "@deprecated(\"use v2\")\n" ++
             "pub fn KernelStep(",
     ) != null);
@@ -15776,9 +16640,8 @@ test "test_fmt_dr33_five_step_use_merge_alias_preservation_unwrap_and_wrapping" 
 test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
     const allocator = std.testing.allocator;
 
-    // [1] Full `ADR-27C` + `ADR-29C` 5-step normalization: `/#` module doc cleanup, section ordering,
-    // `O(P)` CST generic & value parameter sorting, `/| ->` -> `/| =>`, `<= 150`-col `+4`-space wrapping,
-    // CommonMark prose bullet & fence preservation, trailing `// corex check:` firewall, and `fmt: off` immunity:
+    // [1] Full `ADR-27C` + `Phase 11.4h` 5-step normalization; `/#` module doc cleanup, section ordering, `O(P)` CST param
+    // sorting, `/| ->` / `/| =>` -> `/| =`, `<= 150`-col `+2`-space wrapping, CommonMark preservation, and `fmt: off` immunity:
     const raw_src =
         "/#Structured Docstring Showcase   \n" ++
         "/#   \n" ++
@@ -15801,7 +16664,7 @@ test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
         "/| Fast-path notes:\n" ++
         "/| - fast_path: uses SIMD loads when `ALIGN >= 16`.\n" ++
         "/| ```cx\n" ++
-        "/| let copied = copy_aligned(dst, src, count: 4);\n" ++
+        "/| let copied = copy_aligned(dst, src, count=4);\n" ++
         "/| ```\n" ++
         "@no_panic\n" ++
         "@no_alloc\n" ++
@@ -15816,7 +16679,7 @@ test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
         "    return .Ok(.Some(0_usize));\n" ++
         "}\n\n" ++
         "impl CopyGuard {\n" ++
-        "    /| -> Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
+        "    /| => Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
         "    /| : extra: Extra elements added to capacity that trigger 150-column wrapping inside an indented " ++
         "`impl` block while keeping [`CopyGuard.capacity`] atomic.\n" ++
         "    /| : base: Base element count.\n" ++
@@ -15846,14 +16709,14 @@ test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
             "/# ~~~\n\n",
     ));
 
-    // Verify canonical section ordering, CST `[T, ALIGN]` + `(dst, src, count)` sorting, `->` -> `=>`, and `+4` wrap:
+    // Verify canonical section ordering, CST `[T, ALIGN]` + `(dst, src, count)` sorting, `->` -> `=`, and `+2` wrap:
     const expected_fn_doc =
         "/| Copies `count` elements from `src` into `dst`.\n" ++
         "/|\n" ++
         "/| Fast-path notes:\n" ++
         "/| - fast_path: uses SIMD loads when `ALIGN >= 16`.\n" ++
         "/| ```cx\n" ++
-        "/| let copied = copy_aligned(dst, src, count: 4);\n" ++
+        "/| let copied = copy_aligned(dst, src, count=4);\n" ++
         "/| ```\n" ++
         "/|\n" ++
         "/| : T: Copyable element type.\n" ++
@@ -15861,25 +16724,30 @@ test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
         "/| : dst: Destination pointer written from offset `0`.\n" ++
         "/| : src: Source pointer read from offset `0`.\n" ++
         "/| : count: Element count to copy.\n" ++
-        "/| => Number of copied elements when non-empty.\n" ++
+        "/| = Number of copied elements when non-empty.\n" ++
         "/| ! Misaligned: Either pointer failed `ALIGN` alignment check.\n" ++
         "/| ? `count` equals `0` and caller requested non-empty transfer.\n" ++
         "/| unsafe: `dst` and `src` must both be non-null, aligned to at least `ALIGN` bytes, valid for " ++
         "`count * @size_of[T]()` bytes, and strictly\n" ++
-        "/|     non-overlapping across the entire copied memory window.\n" ++
+        "/|   non-overlapping across the entire copied memory window.\n" ++
         "@no_alloc @no_panic\n" ++
-        "pub unsafe fn copy_aligned[T: Copy, const ALIGN: usize](";
+        "pub unsafe fn copy_aligned[T: Copy, const ALIGN: usize](\n" ++
+        "    dst: *mut T,\n" ++
+        "    src: *T,\n" ++
+        "    /, *,\n" ++
+        "    count: usize,\n" ++
+        "): usize?!CopyError {";
     try std.testing.expect(std.mem.indexOf(u8, pass1.formatted_text, expected_fn_doc) != null);
 
-    // Verify trailing `// corex check:` firewall & nested `impl` (`4`-space indent -> `<= 150` total cols) wrapping:
+    // Verify trailing `// corex check:` firewall & nested `impl` (`4`-space indent -> `<= 150` total cols) `+2` wrapping:
     try std.testing.expect(std.mem.indexOf(
         u8,
         pass1.formatted_text,
-        "    /| => Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
+        "    /| = Guard capacity in elements. // corex check: allow(W0215) -- keep directive\n" ++
             "    /| : base: Base element count.\n" ++
             "    /| : extra: Extra elements added to capacity that trigger 150-column wrapping inside an indented " ++
             "`impl` block while keeping [`CopyGuard.capacity`]\n" ++
-            "    /|     atomic.\n" ++
+            "    /|   atomic.\n" ++
             "    /| Computes total capacity.\n",
     ) != null);
 
@@ -15905,4 +16773,144 @@ test "test_fmt_adr27c_doc_ast_section_order_param_sort_wrap_and_directives" {
     try std.testing.expect(!pass2.has_syntax_errors);
     try std.testing.expect(!pass2.is_changed);
     try std.testing.expectEqualStrings(pass1.formatted_text, pass2.formatted_text);
+}
+
+test "test_fmt_phase114h_dr34_kw_args_arrays_zone_coalescing_and_unicode_grid" {
+    const allocator = std.testing.allocator;
+
+    const raw_src =
+        "const PROGRESS_BLOCKS_8: [str; _] = [\n" ++
+        "    \" \", \"▏\", \"▎\", \"▍\", \"▌\", \"▋\", \"▊\", \"▉\", \"█\",\n" ++
+        "];\n\n" ++
+        "const FRAMES_WINDMILL: [str; _] = [\n" ++
+        "    \"⠓⠆\", \"⠳⠄\", \"⠹⠄\", \"⠽ \", \"⠯ \", \"⠟ \", \"⠻ \", \"⢍ \", \"⢋ \",\n" ++
+        "];\n\n" ++
+        "const MIXED_LABELS: [str; _] = [\n" ++
+        "    \"a\", \"中\", \"wide\", \"b\", \"文\", \"x\", \"yz\", \"k\", \"end\",\n" ++
+        "];\n\n" ++
+        "const NUMERIC_WEIGHTS: [i32; _] = [\n" ++
+        "    1, -20, 300, 4, -5, 60, 7, 800, 9,\n" ++
+        "];\n\n" ++
+        "@repr(zero_pad = true, C, align = 8)\n" ++
+        "pub struct Packet {\n" ++
+        "    payload: u32,\n" ++
+        "}\n\n" ++
+        "pub trait CallbackHandler {\n" ++
+        "    fn on_callback_invocation(\n" ++
+        "        context_ptr: *mut u8,\n" ++
+        "        payload_slice: &[u8; 64],\n" ++
+        "        /,\n" ++
+        "        *,\n" ++
+        "        execution_flags: u32 = 0_u32,\n" ++
+        "    ): usize;\n" ++
+        "}\n\n" ++
+        "@opt(\n" ++
+        "    \"-o\",\n" ++
+        "    \"--output\",\n" ++
+        "    value_name = \"FILE\",\n" ++
+        "    env = \"COREX_OUT\",\n" ++
+        ")\n" ++
+        "pub fn emit_step(\n" ++
+        "    buf: &[u8; 64],\n" ++
+        "    /,\n" ++
+        "    *,\n" ++
+        "    fatal: bool = true,\n" ++
+        "    loc: SourceLoc = @caller_location(),\n" ++
+        "): usize {\n" ++
+        "    let scratch: [_; 64] = [0_u8; _];\n" ++
+        "    _ = scratch;\n" ++
+        "    panic_at(\"check\", fatal = fatal, loc = );\n" ++
+        "    return match buf.* {\n" ++
+        "        [0_u8 ; 64] => 0_usize,\n" ++
+        "        [0xFF_u8 ; _] => 64_usize,\n" ++
+        "        _ => 1_usize,\n" ++
+        "    };\n" ++
+        "}\n\n" ++
+        "pub fn flat_zones(lhs: i32, /, *, rhs: i32 = 1_i32): i32 => lhs +% rhs;\n\n" ++
+        "pub fn commented_zones(\n" ++
+        "    lhs: i32,\n" ++
+        "    /,\n" ++
+        "    // Keep `/` and `*` on separate lines when an interior comment intervenes:\n" ++
+        "    *,\n" ++
+        "    rhs: i32,\n" ++
+        "): i32 => lhs +% rhs;\n";
+
+    var pass1 = try formatSource(allocator, raw_src, FileId.fromInt(30));
+    defer pass1.deinit(allocator);
+    try std.testing.expect(!pass1.has_syntax_errors);
+    try std.testing.expect(pass1.is_changed);
+
+    const expected =
+        "const PROGRESS_BLOCKS_8: [str; _] = [\n" ++
+        "    \" \", \"▏\", \"▎\", \"▍\", \"▌\", \"▋\", \"▊\", \"▉\",\n" ++
+        "    \"█\",\n" ++
+        "];\n\n" ++
+        "const FRAMES_WINDMILL: [str; _] = [\n" ++
+        "    \"⠓⠆\", \"⠳⠄\", \"⠹⠄\", \"⠽ \", \"⠯ \", \"⠟ \", \"⠻ \", \"⢍ \",\n" ++
+        "    \"⢋ \",\n" ++
+        "];\n\n" ++
+        "const MIXED_LABELS: [str; _] = [\n" ++
+        "    \"a\",    \"中\",   \"wide\", \"b\",    \"文\",   \"x\",    \"yz\",   \"k\",\n" ++
+        "    \"end\",\n" ++
+        "];\n\n" ++
+        "const NUMERIC_WEIGHTS: [i32; _] = [\n" ++
+        "      1, -20, 300,   4,  -5,  60,   7, 800,\n" ++
+        "      9,\n" ++
+        "];\n\n" ++
+        "@repr(C, align=8, zero_pad=true)\n" ++
+        "pub struct Packet {\n" ++
+        "    payload: u32,\n" ++
+        "}\n\n" ++
+        "pub trait CallbackHandler {\n" ++
+        "    fn on_callback_invocation(\n" ++
+        "        context_ptr: *mut u8,\n" ++
+        "        payload_slice: &[u8; 64],\n" ++
+        "        /, *,\n" ++
+        "        execution_flags: u32 = 0_u32,\n" ++
+        "    ): usize;\n" ++
+        "}\n\n" ++
+        "@opt(\n" ++
+        "    \"-o\",\n" ++
+        "    \"--output\",\n" ++
+        "    value_name=\"FILE\",\n" ++
+        "    env=\"COREX_OUT\",\n" ++
+        ")\n" ++
+        "pub fn emit_step(\n" ++
+        "    buf: &[u8; 64],\n" ++
+        "    /, *,\n" ++
+        "    fatal: bool = true,\n" ++
+        "    loc: SourceLoc = @caller_location(),\n" ++
+        "): usize {\n" ++
+        "    let scratch: [_; 64] = [0_u8; _];\n" ++
+        "    _ = scratch;\n" ++
+        "    panic_at(\"check\", fatal=fatal, loc=);\n" ++
+        "    return match buf.* {\n" ++
+        "        [0_u8; 64] => 0_usize,\n" ++
+        "        [0xFF_u8; _] => 64_usize,\n" ++
+        "        _ => 1_usize,\n" ++
+        "    };\n" ++
+        "}\n\n" ++
+        "pub fn flat_zones(lhs: i32, /, *, rhs: i32 = 1_i32): i32 => lhs +% rhs;\n\n" ++
+        "pub fn commented_zones(\n" ++
+        "    lhs: i32,\n" ++
+        "    /,\n" ++
+        "    // Keep `/` and `*` on separate lines when an interior comment intervenes:\n" ++
+        "    *,\n" ++
+        "    rhs: i32,\n" ++
+        "): i32 => lhs +% rhs;\n";
+    try std.testing.expectEqualStrings(expected, pass1.formatted_text);
+
+    // Verify strict Pass-1 idempotency and zero EOL trailing spaces:
+    var line_it = std.mem.splitScalar(u8, pass1.formatted_text, '\n');
+    while (line_it.next()) |out_line| {
+        if (out_line.len > 0) {
+            try std.testing.expect(out_line[out_line.len - 1] != ' ');
+        }
+    }
+
+    var pass2 = try formatSource(allocator, pass1.formatted_text, FileId.fromInt(31));
+    defer pass2.deinit(allocator);
+    try std.testing.expect(!pass2.has_syntax_errors);
+    try std.testing.expect(!pass2.is_changed);
+    try std.testing.expectEqualStrings(expected, pass2.formatted_text);
 }

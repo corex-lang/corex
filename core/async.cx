@@ -45,7 +45,7 @@ pub struct CancelToken {
 }
 
 /| Owned cancellation flag source paired with `CancelToken` readers inside structured nurseries.
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct CancelSource {
     /| Backing interior-mutable 64-bit atomic cancellation flag (`0` = active, `1` = canceled).
     flag: UnsafeCell[u64],
@@ -305,7 +305,7 @@ impl Waker {
     }
 
     /| Invokes the underlying wakeup callback if present.
-    @std_cap_boundary(clears: [ffi, unsafe_op]) @inline
+    @std_cap_boundary(clears=[ffi, unsafe_op]) @inline
     pub fn wake(&self) {
         if self.wake_fn is .Some(wake_cb) {
             unsafe {
@@ -323,7 +323,7 @@ impl CancelToken {
     }
 
     /| Returns `true` if cooperative cancellation has been requested on the associated `CancelSource`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_canceled(&self): bool {
         if self.flag_ptr == .null {
             return false;
@@ -346,7 +346,7 @@ impl CancelSource {
     };
 
     /| Signals cooperative cancellation to all holders of tokens derived from `self`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn cancel(&self) {
         unsafe {
             @atomic_store(self.flag.get(), 1_u64, .Release);
@@ -354,7 +354,7 @@ impl CancelSource {
     }
 
     /| Returns `true` if `cancel()` has been invoked on `self`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_canceled(&self): bool => unsafe {
         @atomic_load(self.flag.get().cast_const(), .Acquire) != 0_u64
     };

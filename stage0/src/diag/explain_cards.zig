@@ -1,7 +1,7 @@
 //! Diagnostic Rule Contracts & Canonical `.cx` Rewrite Cards (`--explain`)
 //!
 //! Implements `< 2 ms` zero-daemon `--explain=<code_or_slug>` card lookup and rendering (`ADR-28A`,
-//! `DR-28` Section 2.1) across all 247 CoreX `DiagnosticCode` entries (`E0001`–`W0501`), supporting
+//! `DR-28` Section 2.1) across all 251 CoreX `DiagnosticCode` entries (`E0001`–`W0501`), supporting
 //! both monochrome/ANSI rounded Unicode terminal cards and machine-readable JSON objects.
 //!
 //! Every entry in `EXPLAIN_CARDS` is verified 1-to-1 at `comptime` against `DIAGNOSTIC_CATALOG` for
@@ -102,12 +102,12 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0007_codegen_backend_failure,
-        .bad_cx = "@link(section: \"invalid\\x00sec\")\npub fn entry() {}",
+        .bad_cx = "@link(section=\"invalid\\x00sec\")\npub fn entry() {}",
         .good_cx = "pub fn entry() {}",
     },
     .{
         .code = .e0008_linker_invocation_failed,
-        .bad_cx = "@link(lib: \"nonexistent_native_lib_xyz\")\nextern \"C\" { fn ext_call(); }",
+        .bad_cx = "@link(lib=\"nonexistent_native_lib_xyz\")\nextern \"C\" { fn ext_call(); }",
         .good_cx = "extern \"C\" { fn puts(msg: *u8): i32; }",
     },
     .{
@@ -253,7 +253,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "/| Resets parser state.\n// Line comment:\npub fn reset() {}",
     },
 
-    // E02xx; Syntax Parsing, Recovery & Casing (indices 36..85):
+    // E02xx; Syntax Parsing, Recovery & Casing (indices 36..88):
     .{
         .code = .e0201_unexpected_token,
         .bad_cx = "pub fn add(lhs: u32, rhs: u32, /): u32 => lhs + * rhs;",
@@ -310,9 +310,9 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub type NestedRes = (u32!IoError)!ParseError;",
     },
     .{
-        .code = .e0223_retired_attribute_eq,
-        .bad_cx = "@repr(C, align = 16)\npub struct AlignedBlock { pub word: u64 }",
-        .good_cx = "@repr(C, align: 16)\npub struct AlignedBlock { pub word: u64 }",
+        .code = .e0223_retired_attribute_colon,
+        .bad_cx = "@repr(C, align: 16)\npub struct AlignedBlock { pub word: u64 }",
+        .good_cx = "@repr(C, align=16)\npub struct AlignedBlock { pub word: u64 }",
     },
     .{
         .code = .e0224_retired_semicolon_member_sep,
@@ -394,12 +394,12 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0239_retired_layout_or_link_attribute,
         .bad_cx = "@[packed]\npub struct RawHdr { pub tag: u8, pub len: u16 }",
-        .good_cx = "@repr(C, packed: true)\npub struct RawHdr { pub tag: u8, pub len: u16 }",
+        .good_cx = "@repr(C, packed=true)\npub struct RawHdr { pub tag: u8, pub len: u16 }",
     },
     .{
         .code = .e0240_invalid_suppression_selector,
         .bad_cx = "@allow(style)\npub fn helper() {}",
-        .good_cx = "@expect(W0501, reason: \"hot dispatch table intentionally unrolled\")\npub fn helper() {}",
+        .good_cx = "@expect(W0501, reason=\"hot dispatch table intentionally unrolled\")\npub fn helper() {}",
     },
     .{
         .code = .e0241_retired_eq_fn_body,
@@ -524,8 +524,23 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .bad_cx = "pub fn norm(text: str, /): str => text |> trim_spaces();",
         .good_cx = "pub fn norm(text: str, /): str => trim_spaces(text);",
     },
+    .{
+        .code = .e0265_invalid_call_or_attr_kw_arg,
+        .bad_cx = "pub fn connect(host: str, *, port: u16 = 443) {}\npub fn run(port: u16, /) { connect(\"db\", port: port); }",
+        .good_cx = "pub fn connect(host: str, *, port: u16 = 443) {}\npub fn run(port: u16, /) { connect(\"db\", port=); }",
+    },
+    .{
+        .code = .e0266_eq_in_struct_literal_or_pattern,
+        .bad_cx = "pub struct Point { pub x: i32, pub y: i32 }\npub fn make(x: i32, /): Point => Point { x = x, y = 0 };",
+        .good_cx = "pub struct Point { pub x: i32, pub y: i32 }\npub fn make(x: i32, /): Point => Point { x, y: 0 };",
+    },
+    .{
+        .code = .e0267_multidim_array_comma_len,
+        .bad_cx = "pub type Mat2x3 = [f32; 2, 3];",
+        .good_cx = "pub type Mat2x3 = [[f32; 3]; 2];",
+    },
 
-    // E03xx; MIR SAST Memory, Ownership, Capabilities & Exclusivity (indices 86..110):
+    // E03xx; MIR SAST Memory, Ownership, Capabilities & Exclusivity (indices 89..113):
     .{
         .code = .e0301_use_after_free,
         .bad_cx = "pub fn bad_read(box_ptr: own OwnPtr[u32], /): u32 {\n    box_ptr.free();\n    return box_ptr.as_ref().*;\n}",
@@ -627,7 +642,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     .{
         .code = .e0315_wire_layout_contract_violation,
         .bad_cx = "@derive(Copy, IntoBytes)\n@repr(C)\npub struct PacketHdr { pub tag: u8, pub seq: u32 }",
-        .good_cx = "@derive(Copy, IntoBytes)\n@repr(C, zero_pad: true)\npub struct PacketHdr { pub tag: u8, pub seq: u32 }",
+        .good_cx = "@derive(Copy, IntoBytes)\n@repr(C, zero_pad=true)\npub struct PacketHdr { pub tag: u8, pub seq: u32 }",
     },
     .{
         .code = .e0316_max_stack_budget_exceeded,
@@ -703,7 +718,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0327_forbidden_sandbox_bypass_attribute,
-        .bad_cx = "@link(section: \".init_array\")\npub fn pre_main_hook() {}",
+        .bad_cx = "@link(section=\".init_array\")\npub fn pre_main_hook() {}",
         .good_cx = "pub fn explicit_init() {}",
     },
     .{
@@ -712,7 +727,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "// Alternate `context.scratch[0]` and `context.scratch[1]` across output vs. temporary scratch scopes.",
     },
 
-    // E04xx; Type System, Inference, Traits, Bounds & Error Semantics (indices 111..169):
+    // E04xx; Type System, Inference, Traits, Bounds & Error Semantics (indices 114..173):
     .{
         .code = .e0400_ambiguous_overload,
         .bad_cx = "// Calling an overloaded group where two candidates match the argument coercions equally.",
@@ -815,8 +830,8 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0419_invalid_call_arguments,
-        .bad_cx = "pub fn connect(host: str, *, timeout_ms: u32 = 100) {}\npub fn run() { connect(timeout_ms: 50, \"localhost\"); }",
-        .good_cx = "pub fn connect(host: str, *, timeout_ms: u32 = 100) {}\npub fn run() { connect(\"localhost\", timeout_ms: 50); }",
+        .bad_cx = "pub fn connect(host: str, *, timeout_ms: u32 = 100) {}\npub fn run() { connect(timeout_ms=50, \"localhost\"); }",
+        .good_cx = "pub fn connect(host: str, *, timeout_ms: u32 = 100) {}\npub fn run() { connect(\"localhost\", timeout_ms=50); }",
     },
     .{
         .code = .e0420_missing_call_site_own,
@@ -866,13 +881,13 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0428_named_arg_for_positional_only,
-        .bad_cx = "pub fn scale(factor: u32, /): u32 => factor * 2;\npub fn run(): u32 => scale(factor: 4);",
+        .bad_cx = "pub fn scale(factor: u32, /): u32 => factor * 2;\npub fn run(): u32 => scale(factor=4);",
         .good_cx = "pub fn scale(factor: u32, /): u32 => factor * 2;\npub fn run(): u32 => scale(4);",
     },
     .{
         .code = .e0429_positional_arg_for_keyword_only,
         .bad_cx = "pub fn open(path: str, /, *, sync: bool = false) {}\npub fn run() { open(\"a.log\", true); }",
-        .good_cx = "pub fn open(path: str, /, *, sync: bool = false) {}\npub fn run() { open(\"a.log\", sync: true); }",
+        .good_cx = "pub fn open(path: str, /, *, sync: bool = false) {}\npub fn run() { open(\"a.log\", sync=true); }",
     },
     .{
         .code = .e0430_non_default_after_default_param,
@@ -926,13 +941,13 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .e0440_invalid_repr_or_inline_attribute,
-        .bad_cx = "@repr(transparent, packed: true)\npub struct BadWrap(pub u32);",
+        .bad_cx = "@repr(transparent, packed=true)\npub struct BadWrap(pub u32);",
         .good_cx = "@repr(transparent)\npub struct GoodWrap(pub u32);",
     },
     .{
         .code = .e0441_unaligned_packed_field_borrow,
-        .bad_cx = "@repr(C, packed: true)\npub struct Wire { pub tag: u8, pub seq: u32 }\npub fn ref_seq(hdr: &Wire, /): &u32 => &hdr.seq;",
-        .good_cx = "@repr(C, packed: true)\npub struct Wire { pub tag: u8, pub seq: u32 }\npub fn copy_seq(hdr: &Wire, /): u32 => hdr.seq;",
+        .bad_cx = "@repr(C, packed=true)\npub struct Wire { pub tag: u8, pub seq: u32 }\npub fn ref_seq(hdr: &Wire, /): &u32 => &hdr.seq;",
+        .good_cx = "@repr(C, packed=true)\npub struct Wire { pub tag: u8, pub seq: u32 }\npub fn copy_seq(hdr: &Wire, /): u32 => hdr.seq;",
     },
     .{
         .code = .e0442_invalid_multi_target_impl,
@@ -945,9 +960,9 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "impl u16 | u32 { pub fn id(self): Self => self; }",
     },
     .{
-        .code = .e0444_reified_type_in_item_signature,
-        .bad_cx = "pub fn id(val: @Type(SOME_ID), /): u32 => 0;",
-        .good_cx = "pub fn size_of_first[T](): usize { type Inner = T; return @size_of[Inner](); }",
+        .code = .e0444_reified_or_hole_in_item_signature,
+        .bad_cx = "pub fn first_word(buf: &[u32; _], /): _ => buf[0];",
+        .good_cx = "pub const HEADER: [u8; _] = [0x7F, b'C', b'X'];\npub fn first_word[const N: usize](buf: &[u32; N], /): u32 => buf[0];",
     },
     .{
         .code = .e0445_runtime_fmt_string_to_str,
@@ -1026,17 +1041,22 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn first_opt(opt: u32?, /): u32 => opt orelse 0;",
     },
     .{
-        .code = .e0458_invalid_range_or_rest_pattern,
-        .bad_cx = "pub fn is_digit(ch: u8, /): bool => match ch { b'9'..=b'0' => true, _ => false };",
-        .good_cx = "pub fn is_digit(ch: u8, /): bool => match ch { b'0'..=b'9' => true, _ => false };",
+        .code = .e0458_invalid_range_rest_or_repeat_pattern,
+        .bad_cx = "pub fn is_zero_quad(quad: [u8; 4], /): bool => match quad { [val; 4] => val == 0, _ => false };",
+        .good_cx = "pub fn is_zero_quad(quad: [u8; 4], /): bool => match quad { [0; _] => true, _ => false };",
     },
     .{
         .code = .e0459_invalid_error_capture_or_for_own,
         .bad_cx = "pub fn drain(items: own Vec[String], /) { for own item in items { _ = item; } }",
         .good_cx = "pub fn drain(items: own Vec[String], /) { for item in own items { _ = item; } }",
     },
+    .{
+        .code = .e0460_unconstrained_inferred_array_or_type_hole,
+        .bad_cx = "pub fn zero_pair(): [u8; 2] {\n    let buf = [0_u8; _];\n    return buf;\n}",
+        .good_cx = "pub fn zero_pair(): [u8; 2] {\n    let buf: [u8; 2] = [0_u8; _];\n    return buf;\n}",
+    },
 
-    // E05xx; Comptime Virtual Machine & MIR Lowering (indices 170..180):
+    // E05xx; Comptime Virtual Machine & MIR Lowering (indices 174..184):
     .{
         .code = .e0501_comptime_step_limit_exceeded,
         .bad_cx = "pub const INF: u32 = comptime { var n = 0_u32; loop { n +%= 1; } };",
@@ -1093,7 +1113,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub enum Kind { A, B }\npub fn first_variant(): str => @variant_name[Kind](0);",
     },
 
-    // W00xx; Subsystem & Suppression Warnings (indices 181..184):
+    // W00xx; Subsystem & Suppression Warnings (indices 185..188):
     .{
         .code = .w0001_deprecated_cli_option,
         .bad_cx = "// CLI: passing a deprecated command-line flag alias.",
@@ -1101,21 +1121,21 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0002_unused_suppression,
-        .bad_cx = "@expect(W0405, reason: \"stale suppression\")\npub fn clean(): u32 => 1;",
+        .bad_cx = "@expect(W0405, reason=\"stale suppression\")\npub fn clean(): u32 => 1;",
         .good_cx = "pub fn clean(): u32 => 1;",
     },
     .{
         .code = .w0003_missing_suppression_reason,
         .bad_cx = "@expect(W0501)\npub fn large_hot_loop() {}",
-        .good_cx = "@expect(W0501, reason: \"branchless dispatch table intentionally unrolled\")\npub fn large_hot_loop() {}",
+        .good_cx = "@expect(W0501, reason=\"branchless dispatch table intentionally unrolled\")\npub fn large_hot_loop() {}",
     },
     .{
         .code = .w0004_prefer_expect_over_allow,
-        .bad_cx = "@allow(W0501, reason: \"hot dispatch table\")\npub fn dispatch() {}",
-        .good_cx = "@expect(W0501, reason: \"hot dispatch table\")\npub fn dispatch() {}",
+        .bad_cx = "@allow(W0501, reason=\"hot dispatch table\")\npub fn dispatch() {}",
+        .good_cx = "@expect(W0501, reason=\"hot dispatch table\")\npub fn dispatch() {}",
     },
 
-    // W01xx; Lexical & Unicode Security Warnings (indices 185..194):
+    // W01xx; Lexical & Unicode Security Warnings (indices 189..198):
     .{
         .code = .w0101_redundant_escape_sequence,
         .bad_cx = "pub const TAG: str = \"core\\x\";",
@@ -1167,7 +1187,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "// Run `corex fmt` to wrap code within 100 columns and docstrings within 150 columns.",
     },
 
-    // W02xx; Casing, Idioms, Docstring Order & Import Locality (indices 195..214):
+    // W02xx; Casing, Idioms, Docstring Order & Import Locality (indices 199..218):
     .{
         .code = .w0201_non_canonical_identifier_case,
         .bad_cx = "pub struct packet_header { pub MaxSize: u32 }",
@@ -1175,12 +1195,12 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0202_non_idiomatic_construct,
-        .bad_note = "redundant outer parens, explicit `: unit`, or 1-item `use` braces",
-        .good_note = "clean canonical CoreX v1.0 surface form",
-        .custom_contract = "`W0202` normalizes redundant parentheses, `Option[T]`/`Result[T, E]` spellings, " ++
-            "`: unit` annotations, and 1-item `use` braces.",
-        .bad_cx = "use cx/fs.{File};\npub fn check_flag(flag: bool, /): unit { if (flag) { _ = 1; } }",
-        .good_cx = "use cx/fs.File;\npub fn check_flag(flag: bool, /) { if flag { _ = 1; } }",
+        .bad_note = "redundant `k=k`, `{ f: f }`, outer parens, `: unit`, or 1-item `use` braces",
+        .good_note = "idiomatic `k=` and `{ f }` shorthands with clean CoreX surface form",
+        .custom_contract = "`W0202` normalizes redundant `k=k` call kwargs (`k=`), `{ f: f }` struct fields (`{ f }`), " ++
+            "outer parens, `: unit`, and 1-item `use` braces.",
+        .bad_cx = "pub fn dial(host: str, *, port: u16 = 80) {}\npub fn run(port: u16, /) { dial(\"db\", port=port); }",
+        .good_cx = "pub fn dial(host: str, *, port: u16 = 80) {}\npub fn run(port: u16, /) { dial(\"db\", port=); }",
     },
     .{
         .code = .w0203_single_char_ident,
@@ -1229,8 +1249,8 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0212_redundant_attr_some,
-        .bad_cx = "@deprecated(since: .Some(\"0.2.0\"))\npub fn old_api() {}",
-        .good_cx = "@deprecated(since: \"0.2.0\")\npub fn old_api() {}",
+        .bad_cx = "@deprecated(since=.Some(\"0.2.0\"))\npub fn old_api() {}",
+        .good_cx = "@deprecated(since=\"0.2.0\")\npub fn old_api() {}",
     },
     .{
         .code = .w0213_duplicate_doc_entry,
@@ -1248,10 +1268,10 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0215_non_canonical_doc_order,
-        .bad_note = "retired `/| ->` return marker or out-of-order `: param:` tags",
-        .good_note = "order `/|` tags as `: param:` -> `=>` -> `! Variant:` -> `?` -> `unsafe:`",
-        .bad_cx = "/| Parses `input`.\n/|\n/| -> Decoded integer.\n/| : input: Raw slice.\npub fn parse_u32(input: str, /): u32 => 0;",
-        .good_cx = "/| Parses `input`.\n/|\n/| : input: Raw slice.\n/| => Decoded integer.\npub fn parse_u32(input: str, /): u32 => 0;",
+        .bad_note = "retired `/| =>` or `/| ->` return marker or out-of-order `: param:` tags",
+        .good_note = "order `/|` tags as `: param:` -> `=` -> `! Variant:` -> `?` -> `unsafe:`",
+        .bad_cx = "/| Parses `input`.\n/|\n/| => Decoded integer.\n/| : input: Raw slice.\npub fn parse_u32(input: str, /): u32 => 0;",
+        .good_cx = "/| Parses `input`.\n/|\n/| : input: Raw slice.\n/| = Decoded integer.\npub fn parse_u32(input: str, /): u32 => 0;",
     },
     .{
         .code = .w0216_noncanonical_import_locality,
@@ -1279,7 +1299,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn is_matching_tag(tag: u8, ok: bool, /): bool => match tag {\n    (1\n    | 2) where ok => true,\n    _ => false,\n};",
     },
 
-    // W03xx; MIR Dataflow, Simulation & Performance Warnings (indices 215..223):
+    // W03xx; MIR Dataflow, Simulation & Performance Warnings (indices 219..227):
     .{
         .code = .w0308_unused_region_allocation,
         .bad_cx = "pub fn noop() { var arena = Arena.new(); arena.release(); }",
@@ -1326,7 +1346,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn always_ok(): u32!IoError => .Ok(0_u32);",
     },
 
-    // W04xx; Semantic Hygiene, Simplifications & Doc Contracts (indices 224..245):
+    // W04xx; Semantic Hygiene, Simplifications & Doc Contracts (indices 228..249):
     .{
         .code = .w0401_unreachable_pattern_arm,
         .bad_cx = "pub fn bucket(tag: u8, /): u8 => match tag { _ => 0, 1 => 1 };",
@@ -1339,7 +1359,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
     },
     .{
         .code = .w0403_deprecated_symbol,
-        .bad_cx = "// Calling a function marked `@deprecated(note: \"use write_atomic\")`.",
+        .bad_cx = "// Calling a function marked `@deprecated(note=\"use write_atomic\")`.",
         .good_cx = "// Migrate to the suggested replacement API or run `corex upgrade`.",
     },
     .{
@@ -1471,7 +1491,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub bit_field PacketWord: u16 { pub kind: u8, pub flags: u8 }",
     },
 
-    // W05xx; MIR Optimizer Cost Warnings (index 246):
+    // W05xx; MIR Optimizer Cost Warnings (index 250):
     .{
         .code = .w0501_inlining_budget_exceeded,
         .bad_cx = "@inline\npub fn huge_parser_table() {\n    // Body exceeds MIR inlining instruction budget.\n}",
@@ -1655,7 +1675,7 @@ pub fn lookupExplainCard(raw_selector: []const u8) ?ExplainCardView {
     return getExplainCard(resolveExplainSelector(raw_selector) orelse return null);
 }
 
-/// Computes the top Jaro–Winkler match (`>= 0.78`) across all 247 diagnostic codes and 64 lint slugs (`0` heap allocs).
+/// Computes the top Jaro–Winkler match (`>= 0.78`) across all 251 diagnostic codes and 64 lint slugs (`0` heap allocs).
 pub fn suggestClosestExplainSelector(raw_selector: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, raw_selector, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > 64) return null;
@@ -1895,8 +1915,8 @@ pub fn renderExplainCard(
 
 // ---------------------------------------- TESTS ----------------------------------------
 
-test "test_explain_cards_complete_247_coverage_tty_json_and_typo_hints" {
-    try std.testing.expectEqual(@as(usize, 247), EXPLAIN_CARDS.len);
+test "test_explain_cards_complete_251_coverage_tty_json_and_typo_hints" {
+    try std.testing.expectEqual(@as(usize, 251), EXPLAIN_CARDS.len);
 
     // [1] Verify selector lookup across code, slug, and combined `W0xxx/slug`:
     try std.testing.expectEqual(
@@ -1924,7 +1944,7 @@ test "test_explain_cards_complete_247_coverage_tty_json_and_typo_hints" {
         resolveExplainSelector("E0022").?,
     );
 
-    // [2] Verify every single one of the 247 cards renders cleanly in both TTY and valid JSON:
+    // [2] Verify every single one of the 251 cards renders cleanly in both TTY and valid JSON:
     for (diag.DIAGNOSTIC_CATALOG) |descriptor| {
         var tty_buf: [8192]u8 = undefined;
         var tty_writer = std.Io.Writer.fixed(&tty_buf);

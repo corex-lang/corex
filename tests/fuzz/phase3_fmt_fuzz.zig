@@ -69,9 +69,9 @@ const FMT_SEED_ITEMS = [_][]const u8{
         "    return seed_u32 as? u16;\n" ++
         "}\n",
     "@no_panic @must_use @no_alloc\npub fn scale_val(val: i32, /, *, factor: i32 = 2): i32 => val * factor;\n",
-    "@derive(Copy, Equatable, Debug)\n@repr(zero_pad: true, align: .CacheLine, packed: 4, C)\n@cfg(target.ptr_width == 64)\n" ++
+    "@derive(Copy, Equatable, Debug)\n@repr(zero_pad=true, align=.CacheLine, packed=4, C)\n@cfg(target.ptr_width == 64)\n" ++
         "pub struct DmaSlot { /| Physical address.\n pub dma_addr: u64, }\n",
-    "@link(section: \".text.hot\", name: \"cx_fast_hook\")\nextern \"C\" fn fast_hook(code: i32): i32;\n",
+    "@link(section=\".text.hot\", name=\"cx_fast_hook\")\nextern \"C\" fn fast_hook(code: i32): i32;\n",
     "pub fn normalize_sigs[Data: str | &[u8]](\n" ++
         "    opt_in: Option[Data], out_slot: &out i32, owned_pt: own Point[i32],\n" ++
         "): Result[i32, IoError] {\n" ++

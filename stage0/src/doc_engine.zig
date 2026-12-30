@@ -51,6 +51,7 @@ const CxdView = pkg_cxd_seam.CxdView;
 const CxdBuilder = pkg_cxd_seam.CxdBuilder;
 const CxdSymbolKind = pkg_cxd_seam.CxdSymbolKind;
 const CxdSymbolRecord = pkg_cxd_seam.CxdSymbolRecord;
+const CxdDocEntryKind = pkg_cxd_seam.CxdDocEntryKind;
 const CxdDocEntryInput = pkg_cxd_seam.CxdDocEntryInput;
 const CxdParamZone = pkg_cxd_seam.CxdParamZone;
 const CxdParamPassMode = pkg_cxd_seam.CxdParamPassMode;
@@ -273,7 +274,7 @@ const MAX_PRETTY_SIGNATURE_ROWS: usize = 128;
 const MAX_SEARCH_RESULTS: usize = 40;
 
 /// Schema domain tag mixed into the stdlib `.cxd` `BLAKE3` cache key.
-const STDLIB_CXD_CACHE_DOMAIN: []const u8 = "corex.stdlib.cxd.v7.2026";
+const STDLIB_CXD_CACHE_DOMAIN: []const u8 = "corex.stdlib.cxd.v8.2026";
 
 /// Canonical `corex doc` flag table sorted alphabetically by `long_flag`.
 pub const DOC_FLAGS = [_]DocFlagDescriptor{
@@ -884,8 +885,11 @@ fn shouldInsertSpaceBetweenCompactTokens(
     cur_lex: []const u8,
     is_adjacent_in_source: bool,
     in_dot_brace: bool,
+    is_compact_kw_eq: bool,
+    prev_was_compact_kw_eq: bool,
 ) bool {
     if (prev_lex.len == 0 or cur_lex.len == 0) return false;
+    if (is_compact_kw_eq or prev_was_compact_kw_eq) return false;
 
     // Modal cast sigils (`as%`, `as|`, `as?`):
     if (prev_kind == .kw_as and
@@ -1021,8 +1025,10 @@ fn formatTokenRangeCompactAlloc(
         is_tuple_or_group: bool,
         /// Count of top-level commas encountered inside this `(`…`)` frame.
         comma_count: u16 = 0,
-        /// Nesting depth of inner `[`…`]` / `{`…`}` brackets inside this `(`…`)` frame.
+        /// Nesting depth of inner `[`…`]` brackets inside this `(`…`)` frame.
         inner_bracket_depth: u16 = 0,
+        /// Nesting depth of inner `{`…`}` braces inside this `(`…`)` frame.
+        inner_brace_depth: u16 = 0,
     };
     var paren_stack: [32]ParenFrame = undefined;
     var paren_depth: usize = 0;
@@ -1034,6 +1040,7 @@ fn formatTokenRangeCompactAlloc(
     var prev_kind: TokenKind = .eof;
     var prev_lex: []const u8 = "";
     var prev_is_operand_end = false;
+    var prev_was_compact_kw_eq = false;
     var prev_end_byte: u32 = 0;
 
     var tok_u32 = first_tok.asInt();
@@ -1062,12 +1069,14 @@ fn formatTokenRangeCompactAlloc(
                     const top = paren_stack[paren_depth - 1];
                     break :blk_tup top.is_tuple_or_group and
                         top.inner_bracket_depth == 0 and
+                        top.inner_brace_depth == 0 and
                         top.comma_count == 0;
                 } else false;
                 if (!keep_one_tuple_comma) continue;
             }
             if (paren_depth > 0 and paren_depth <= paren_stack.len and
-                paren_stack[paren_depth - 1].inner_bracket_depth == 0)
+                paren_stack[paren_depth - 1].inner_bracket_depth == 0 and
+                paren_stack[paren_depth - 1].inner_brace_depth == 0)
             {
                 paren_stack[paren_depth - 1].comma_count +|= 1;
             }
@@ -1076,6 +1085,15 @@ fn formatTokenRangeCompactAlloc(
         const in_dot_brace = brace_depth > 0 and
             brace_depth <= brace_dot_stack.len and
             brace_dot_stack[brace_depth - 1];
+        const in_call_or_attr_parens = paren_depth > 0 and
+            paren_depth <= paren_stack.len and
+            !paren_stack[paren_depth - 1].is_tuple_or_group and
+            paren_stack[paren_depth - 1].inner_bracket_depth == 0 and
+            paren_stack[paren_depth - 1].inner_brace_depth == 0;
+        const is_compact_kw_eq = rec.kind == .eq and
+            in_call_or_attr_parens and
+            (prev_kind.isIdentifier() or prev_kind.isKeyword()) and
+            (prev_prev_kind == .lparen or prev_prev_kind == .comma);
         const is_adjacent = prev_lex.len > 0 and prev_end_byte == rec.byte_offset;
         if (prev_lex.len > 0 and shouldInsertSpaceBetweenCompactTokens(
             prev_prev_kind,
@@ -1087,6 +1105,8 @@ fn formatTokenRangeCompactAlloc(
             lex,
             is_adjacent,
             in_dot_brace,
+            is_compact_kw_eq,
+            prev_was_compact_kw_eq,
         )) {
             try builder.append(allocator, ' ');
         }
@@ -1118,11 +1138,17 @@ fn formatTokenRangeCompactAlloc(
                 paren_stack[paren_depth - 1].inner_bracket_depth -|= 1;
             }
         } else if (rec.kind == .lbrace) {
+            if (paren_depth > 0 and paren_depth <= paren_stack.len) {
+                paren_stack[paren_depth - 1].inner_brace_depth +|= 1;
+            }
             if (brace_depth < brace_dot_stack.len) {
                 brace_dot_stack[brace_depth] = (prev_kind == .dot);
             }
             brace_depth += 1;
         } else if (rec.kind == .rbrace) {
+            if (paren_depth > 0 and paren_depth <= paren_stack.len) {
+                paren_stack[paren_depth - 1].inner_brace_depth -|= 1;
+            }
             brace_depth -|= 1;
         }
 
@@ -1132,6 +1158,7 @@ fn formatTokenRangeCompactAlloc(
         prev_kind = rec.kind;
         prev_lex = lex;
         prev_is_operand_end = cur_is_operand_end;
+        prev_was_compact_kw_eq = is_compact_kw_eq;
         prev_end_byte = rec.byte_offset +| @as(u32, rec.byte_len);
     }
     return builder.toOwnedSlice(allocator);
@@ -2299,7 +2326,34 @@ fn emitCstItemToCxdBuilder(
                     .kind = .unsafe_contract,
                     .doc_str = ent_prose,
                 }),
-                .foreign_tag_recovery => {},
+                .foreign_tag_recovery => switch (ent.recovery) {
+                    .at_returns, .legacy_arrow_returns, .legacy_fat_arrow_returns => {
+                        if (returns_doc.len == 0) returns_doc = ent_prose;
+                    },
+                    .at_param => if (ent_name.len > 0) {
+                        if (ent.flags.is_generic_param or !item_kind.isCallable()) {
+                            try generic_entries.append(arena_alloc, .{
+                                .kind = .type_param,
+                                .name = ent_name,
+                                .doc_str = ent_prose,
+                            });
+                        } else {
+                            try param_doc_map.put(arena_alloc, ent_name, ent_prose);
+                        }
+                    },
+                    .at_throws => if (ent_name.len > 0) {
+                        try extra_entries.append(arena_alloc, .{
+                            .kind = .error_variant,
+                            .name = ent_name,
+                            .doc_str = ent_prose,
+                        });
+                    },
+                    .at_safety => try extra_entries.append(arena_alloc, .{
+                        .kind = .unsafe_contract,
+                        .doc_str = ent_prose,
+                    }),
+                    .none, .other_foreign_tag => {},
+                },
             }
         }
     }
@@ -7799,4 +7853,46 @@ test "test_sw047_inline_mod_sw029_cfg_type_alias_and_sw031_compile_assert_cxd" {
     try std.testing.expect(std_cls.is_std_core_pkg and !std_cls.is_core_kernel);
     const user_cls = classifyStdCoreTargetDiskPath("src/app.cx", "", true);
     try std.testing.expect(!user_cls.is_std_core_pkg and !user_cls.is_core_kernel);
+}
+
+test "test_phase114h_equals_return_doc_and_compact_kw_arg_default_formatting" {
+    const allocator = std.testing.allocator;
+    const sample_src =
+        "pub struct Opts {}\n" ++
+        "impl Opts {\n" ++
+        "    pub fn make(timeout: u32 = 30, *, retries: u32 = 3): Opts => Opts {};\n" ++
+        "}\n" ++
+        "/| Runs a request with `opts`.\n" ++
+        "/|\n" ++
+        "/| : opts: Request options.\n" ++
+        "/| = Response status code\n" ++
+        "/|   across retries.\n" ++
+        "pub fn run(opts: Opts = Opts.make(timeout = 10, retries =)): u32 => 200_u32;\n" ++
+        "\n" ++
+        "/| Legacy `@returns` extraction fallback.\n" ++
+        "/|\n" ++
+        "/| @returns Fallback status.\n" ++
+        "pub fn run_legacy(): u32 => 200_u32;\n";
+
+    var builder = CxdBuilder.init(allocator);
+    defer builder.deinit();
+    try indexModuleSourceIntoCxdBuilder(allocator, &builder, sample_src, "src/req.cx", "req", 0, false);
+    const cxd_bytes = try builder.finishAlloc(allocator, @splat(0));
+    defer allocator.free(cxd_bytes);
+    const view = try CxdView.parseAndValidate(cxd_bytes);
+
+    const run_idx = view.findSymbolIndex("req.run") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(
+        "pub fn run(opts: Opts = Opts.make(timeout=10, retries=)): u32",
+        view.symbolSignature(run_idx),
+    );
+    const run_entries = view.entriesForSymbol(run_idx);
+    try std.testing.expectEqualStrings("Opts.make(timeout=10, retries=)", view.entryDefault(run_entries[0]));
+    try std.testing.expectEqual(CxdDocEntryKind.returns, run_entries[1].kind);
+    try std.testing.expectEqualStrings("Response status code across retries.", view.entryDoc(run_entries[1]));
+
+    const leg_idx = view.findSymbolIndex("req.run_legacy") orelse return error.TestUnexpectedResult;
+    const leg_entries = view.entriesForSymbol(leg_idx);
+    try std.testing.expectEqual(CxdDocEntryKind.returns, leg_entries[0].kind);
+    try std.testing.expectEqualStrings("Fallback status.", view.entryDoc(leg_entries[0]));
 }

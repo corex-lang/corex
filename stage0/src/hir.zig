@@ -749,6 +749,13 @@ pub const HirPat = struct {
             /// `true` if the captured rest binding is a reference (`ref rest`).
             is_rest_ref: bool,
         },
+        /// Binding-free fixed-count repeat pattern (`[pat; N]` for `N >= 2`; `ADR-34B`).
+        repeat_pat: struct {
+            /// Nested element `HirPat` index in `HirStore.patterns`.
+            sub_pat: u32,
+            /// Concrete repeat count (`>= 2`).
+            count: u32,
+        },
     };
 };
 
@@ -11996,24 +12003,47 @@ const HirLowerer = struct {
         const unwrapped = self.unwrapRefType(seq_ty);
         const ty_node = self.pool.getNode(unwrapped);
         if (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty) {
-            if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0) {
-                const const_sym = SymbolId.fromInt(ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG);
-                switch (self.sym_table.lookupLexical(self.current_scope, const_sym, NamespaceMask.ALL)) {
-                    .found => |found_idx| {
-                        const sym = self.sym_table.getSymbol(found_idx).*;
-                        return self.emitNode(.{
-                            .tag = .hir_global_ref,
-                            .flags = .{ .category = .rvalue, .is_synthetic = true },
-                            .type_id = .usize_ty,
-                            .origin_token = tok,
-                            .data = .{ .lhs = sym.def_id.asInt(), .rhs = found_idx.asInt() },
-                        }, .none);
-                    },
-                    else => {},
+            const len_hir = blk_arr_len: {
+                if ((ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0) {
+                    const const_sym = SymbolId.fromInt(ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG);
+                    switch (self.sym_table.lookupLexical(self.current_scope, const_sym, NamespaceMask.ALL)) {
+                        .found => |found_idx| {
+                            const sym = self.sym_table.getSymbol(found_idx).*;
+                            break :blk_arr_len try self.emitNode(.{
+                                .tag = .hir_global_ref,
+                                .flags = .{ .category = .rvalue, .is_synthetic = true },
+                                .type_id = .usize_ty,
+                                .origin_token = tok,
+                                .data = .{ .lhs = sym.def_id.asInt(), .rhs = found_idx.asInt() },
+                            }, .none);
+                        },
+                        else => {},
+                    }
                 }
+                const fixed_len = ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
+                break :blk_arr_len try self.emitConstVal(
+                    .{ .int_val = @as(i128, fixed_len) },
+                    .usize_ty,
+                    tok,
+                    .none,
+                    true,
+                );
+            };
+            const seq_node = self.store.getNode(seq_hir);
+            if (seq_node.flags.category == .rvalue and
+                seq_node.tag != .hir_const_val and
+                seq_node.tag != .hir_global_ref)
+            {
+                const blk_extra = try self.store.appendLenPrefixedExtra(&[1]u32{seq_hir.asInt()});
+                return self.emitNode(.{
+                    .tag = .hir_block,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = .usize_ty,
+                    .origin_token = tok,
+                    .data = .{ .lhs = blk_extra, .rhs = len_hir.asInt() },
+                }, .none);
             }
-            const fixed_len = ty_node.rhs & ~type_system.SYMBOLIC_ARRAY_LEN_FLAG;
-            return self.emitConstVal(.{ .int_val = @as(i128, fixed_len) }, .usize_ty, tok, .none, true);
+            return len_hir;
         }
         if (ty_node.tag == .soa_vec_ty) {
             const deref_soa = try self.autoDerefPlace(seq_hir, tok);
@@ -12411,7 +12441,7 @@ const HirLowerer = struct {
         return coerced_hir;
     }
 
-    /// Unwraps `.named_arg` (`label = expr`) to its inner value `NodeIndex`, leaving positional args unchanged.
+    /// Unwraps `.named_arg` (`label=expr`) to its inner value `NodeIndex`, leaving positional args unchanged.
     fn unwrapCallArgAst(self: *const HirLowerer, arg_id: NodeIndex) NodeIndex {
         if (!arg_id.isNone() and arg_id.asInt() < self.ast_arena.countNodes()) {
             const arg_node = self.ast_arena.getNode(arg_id);
@@ -14270,12 +14300,68 @@ const HirLowerer = struct {
         }, expr_id);
     }
 
-    /// Lowers `[a, b, c]` and `[val; N]` into `hir_construct(.array_elements / .array_repeat)`.
+    /// Returns `true` when `raw_val_id` is a payloadless `.None` / `Option[T].None` repeat initializer (`ADR-26E`).
+    fn isOptionNoneRepeatAst(self: *const HirLowerer, raw_val_id: NodeIndex, elem_ty: TypeId) bool {
+        const unw_elem = self.pool.unwrapUnderlyingType(elem_ty);
+        if (unw_elem.isError() or self.pool.getTag(unw_elem) != .optional_ty) return false;
+        var cur = raw_val_id;
+        var guard: u32 = 0;
+        while (guard < 8 and !cur.isNone() and cur.asInt() < self.ast_arena.countNodes()) : (guard += 1) {
+            const cur_node = self.ast_arena.getNode(cur);
+            if (cur_node.tag == .tuple_lit) {
+                const elems = self.getAstExtraSlice(cur, false);
+                if (elems.len == 1 and !type_system.hasShallowCommaInTupleCst(
+                    self.cst_arena,
+                    self.tokens,
+                    self.ast_arena.getCstOrigin(cur),
+                )) {
+                    cur = NodeIndex.fromInt(elems[0]);
+                    continue;
+                }
+                return false;
+            }
+            if (cur_node.tag == .contextual_variant) {
+                const var_tok = if (cur_node.lhs.tag == .token)
+                    TokenIndex.fromInt(cur_node.lhs.payload)
+                else
+                    cur_node.main_token;
+                const var_name = symbol_resolver.extractTokenSlice(self.source, self.tokens, var_tok);
+                return std.mem.eql(u8, var_name, "None") and self.getAstExtraSlice(cur, true).len == 0;
+            }
+            if (cur_node.tag == .field_access and cur_node.rhs.tag == .token) {
+                const mem_name = symbol_resolver.extractTokenSlice(
+                    self.source,
+                    self.tokens,
+                    TokenIndex.fromInt(cur_node.rhs.payload),
+                );
+                return std.mem.eql(u8, mem_name, "None");
+            }
+            return false;
+        }
+        return false;
+    }
+
+    /// Lowers `[a, b, c]` and `[val; N]` / `[val; _]` into `hir_construct(.array_elements / .array_repeat)`.
     fn lowerArrayLit(self: *HirLowerer, expr_id: NodeIndex, target_ty: TypeId) !HirIndex {
         const ast_node = self.ast_arena.getNode(expr_id);
         const elem_nodes = self.getAstExtraSlice(expr_id, false);
-        const resolved_target_ty = self.concreteType(target_ty);
-        const ty_node = self.pool.getNode(resolved_target_ty);
+        const effective_target_ty = if (!target_ty.isError()) target_ty else self.nodeType(expr_id);
+        const resolved_target_ty = self.concreteType(effective_target_ty);
+        var arr_ty = self.pool.unwrapUnderlyingType(resolved_target_ty);
+        if (self.pool.getTag(arr_ty) == .ref_ty or self.pool.getTag(arr_ty) == .mut_ref_ty) {
+            arr_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(arr_ty).lhs));
+        }
+        if (elem_nodes.len == 2 and
+            self.pool.getTag(arr_ty) != .array_ty and
+            self.pool.getTag(arr_ty) != .soa_array_ty and
+            self.ast_arena.isArrayInferLenHole(NodeIndex.fromInt(elem_nodes[1])))
+        {
+            arr_ty = self.pool.unwrapUnderlyingType(
+                self.concreteType(self.nodeType(NodeIndex.fromInt(elem_nodes[1]))),
+            );
+        }
+        const ty_node = self.pool.getNode(arr_ty);
+        const out_arr_ty = if (!resolved_target_ty.isError()) resolved_target_ty else arr_ty;
         const elem_ty = if (ty_node.tag == .array_ty or ty_node.tag == .slice_ty or
             ty_node.tag == .soa_array_ty or ty_node.tag == .soa_slice_ty)
             TypeId.fromInt(ty_node.lhs)
@@ -14287,14 +14373,18 @@ const HirLowerer = struct {
             self.tokens,
             self.ast_arena.getCstOrigin(expr_id),
         )) {
+            const val_ast_id = NodeIndex.fromInt(elem_nodes[0]);
+            const len_ast_id = NodeIndex.fromInt(elem_nodes[1]);
+            const is_infer_len_hole = self.ast_arena.isArrayInferLenHole(len_ast_id);
             const is_symbolic_len = (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty) and
                 (ty_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) != 0;
-            const eval_cnt_opt = if (is_symbolic_len or
-                (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty))
-                try self.tryEvalAstComptime(NodeIndex.fromInt(elem_nodes[1]), .usize_ty)
+            const eval_cnt_opt = if (!is_infer_len_hole and
+                (is_symbolic_len or (ty_node.tag != .array_ty and ty_node.tag != .soa_array_ty)))
+                try self.tryEvalAstComptime(len_ast_id, .usize_ty)
             else
                 null;
-            const has_concrete_repeat = !is_symbolic_len or
+            const has_concrete_repeat = (!is_symbolic_len and
+                (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty)) or
                 (eval_cnt_opt != null and eval_cnt_opt.? == .int_val and eval_cnt_opt.?.int_val >= 0);
             const repeat_count: u32 = if (!is_symbolic_len and
                 (ty_node.tag == .array_ty or ty_node.tag == .soa_array_ty))
@@ -14308,30 +14398,58 @@ const HirLowerer = struct {
             if (is_symbolic_len and !has_concrete_repeat and is_non_copy_elem) {
                 self.active_fn_has_reflective_comptime = true;
             }
+            if (has_concrete_repeat and is_non_copy_elem and repeat_count == 0) {
+                const empty_extra = try self.store.appendLenPrefixedExtra(&.{});
+                if (self.isOptionNoneRepeatAst(val_ast_id, elem_ty)) {
+                    return self.emitNode(.{
+                        .tag = .hir_construct,
+                        .flags = .{ .category = .rvalue },
+                        .type_id = out_arr_ty,
+                        .origin_token = ast_node.main_token,
+                        .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = empty_extra },
+                    }, expr_id);
+                }
+                const val_hir = try self.lowerExpr(val_ast_id, elem_ty);
+                const empty_arr_hir = try self.emitNode(.{
+                    .tag = .hir_construct,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = out_arr_ty,
+                    .origin_token = ast_node.main_token,
+                    .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = empty_extra },
+                }, .none);
+                const blk_extra = try self.store.appendLenPrefixedExtra(&[1]u32{val_hir.asInt()});
+                return self.emitNode(.{
+                    .tag = .hir_block,
+                    .flags = .{ .category = .rvalue, .is_synthetic = true },
+                    .type_id = out_arr_ty,
+                    .origin_token = ast_node.main_token,
+                    .data = .{ .lhs = blk_extra, .rhs = empty_arr_hir.asInt() },
+                }, expr_id);
+            }
             if (has_concrete_repeat and is_non_copy_elem and repeat_count <= 256) {
                 var unrolled_elems: std.ArrayListUnmanaged(u32) = .empty;
                 defer unrolled_elems.deinit(self.allocator);
                 try unrolled_elems.ensureTotalCapacity(self.allocator, repeat_count);
                 var rep_idx: u32 = 0;
                 while (rep_idx < repeat_count) : (rep_idx += 1) {
-                    const elem_hir = try self.lowerExpr(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
+                    const elem_hir = try self.lowerExpr(val_ast_id, elem_ty);
                     unrolled_elems.appendAssumeCapacity(elem_hir.asInt());
                 }
                 const extra_idx = try self.store.appendLenPrefixedExtra(unrolled_elems.items);
                 return self.emitNode(.{
                     .tag = .hir_construct,
                     .flags = .{ .category = .rvalue },
-                    .type_id = self.concreteType(target_ty),
+                    .type_id = out_arr_ty,
                     .origin_token = ast_node.main_token,
                     .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = extra_idx },
                 }, expr_id);
             }
-            const val_hir = try self.lowerExpr(NodeIndex.fromInt(elem_nodes[0]), elem_ty);
+            const val_hir = try self.lowerExpr(val_ast_id, elem_ty);
             const extra_idx = try self.store.appendExtraSlice(&[2]u32{ repeat_count, val_hir.asInt() });
             return self.emitNode(.{
                 .tag = .hir_construct,
                 .flags = .{ .category = .rvalue },
-                .type_id = self.concreteType(target_ty),
+                .type_id = out_arr_ty,
                 .origin_token = ast_node.main_token,
                 .data = .{ .lhs = @backingInt(HirConstructKind.array_repeat), .rhs = extra_idx },
             }, expr_id);
@@ -14347,7 +14465,7 @@ const HirLowerer = struct {
         return self.emitNode(.{
             .tag = .hir_construct,
             .flags = .{ .category = .rvalue },
-            .type_id = self.concreteType(target_ty),
+            .type_id = out_arr_ty,
             .origin_token = ast_node.main_token,
             .data = .{ .lhs = @backingInt(HirConstructKind.array_elements), .rhs = extra_idx },
         }, expr_id);
@@ -22076,6 +22194,9 @@ const HirLowerer = struct {
                     out_locals.put(self.allocator, sl_info.rest_local_id, {}) catch {};
                 }
             },
+            .repeat_pat => |rep_info| {
+                self.collectPatBoundLocals(rep_info.sub_pat, out_locals);
+            },
             else => {},
         }
     }
@@ -24585,16 +24706,26 @@ const HirLowerer = struct {
             const is_seq_ty = recv_tag == .slice_ty or recv_tag == .array_ty or
                 recv_tag == .soa_slice_ty or recv_tag == .soa_array_ty or
                 unwrapped_recv == .str_ty or union_elem_opt != null;
+            const is_non_copy_array_recv = (recv_tag == .array_ty or recv_tag == .soa_array_ty) and
+                type_system.classifyOwnershipTier(
+                    self.pool,
+                    self.sym_table,
+                    TypeId.fromInt(self.pool.getNode(unwrapped_recv).lhs),
+                ) != .copy_tier;
             if (is_seq_ty and std.mem.eql(u8, member_name, "len")) {
-                if (try self.tryEvalAstComptime(expr_id, .usize_ty)) |folded_len| {
-                    return self.emitConstVal(folded_len, .usize_ty, tok, expr_id, true);
+                if (!is_non_copy_array_recv) {
+                    if (try self.tryEvalAstComptime(expr_id, .usize_ty)) |folded_len| {
+                        return self.emitConstVal(folded_len, .usize_ty, tok, expr_id, true);
+                    }
                 }
                 const recv_hir = try self.lowerExpr(recv_id, .err_ty);
                 return self.emitSequenceLen(recv_hir, self.store.getNode(recv_hir).type_id, tok);
             }
             if (is_seq_ty and std.mem.eql(u8, member_name, "is_empty")) {
-                if (try self.tryEvalAstComptime(expr_id, .bool_ty)) |folded_empty| {
-                    return self.emitConstVal(folded_empty, .bool_ty, tok, expr_id, true);
+                if (!is_non_copy_array_recv) {
+                    if (try self.tryEvalAstComptime(expr_id, .bool_ty)) |folded_empty| {
+                        return self.emitConstVal(folded_empty, .bool_ty, tok, expr_id, true);
+                    }
                 }
                 const recv_hir = try self.lowerExpr(recv_id, .err_ty);
                 const len_hir = try self.emitSequenceLen(recv_hir, self.store.getNode(recv_hir).type_id, tok);
@@ -33661,7 +33792,6 @@ const HirLowerer = struct {
                 });
             },
             .slice_pat => {
-                const sub_nodes = self.getAstExtraSlice(pat_id, false);
                 const unwrapped = self.unwrapRefType(concrete_scrut);
                 const scr_node = self.pool.getNode(unwrapped);
                 const elem_ty: TypeId = if (scr_node.tag == .slice_ty or scr_node.tag == .array_ty or
@@ -33669,6 +33799,89 @@ const HirLowerer = struct {
                     self.concreteType(TypeId.fromInt(scr_node.lhs))
                 else
                     .unit_ty;
+
+                if (self.ast_arena.isRepeatSlicePat(pat_id)) {
+                    const elem_pat_id = NodeIndex.fromInt(pat_node.lhs.payload);
+                    const len_spec_id = NodeIndex.fromInt(pat_node.rhs.payload);
+                    const has_fixed_scrut_len = (scr_node.tag == .array_ty or scr_node.tag == .soa_array_ty) and
+                        (scr_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0;
+                    const resolved_count_opt: ?u32 = if (self.ast_arena.isArrayInferLenHole(len_spec_id)) blk_hole_cnt: {
+                        if (has_fixed_scrut_len) break :blk_hole_cnt scr_node.rhs;
+                        const hole_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(len_spec_id)));
+                        const hole_node = self.pool.getNode(hole_ty);
+                        if ((hole_node.tag == .array_ty or hole_node.tag == .soa_array_ty) and
+                            (hole_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                        {
+                            break :blk_hole_cnt hole_node.rhs;
+                        }
+                        break :blk_hole_cnt null;
+                    } else blk_expr_cnt: {
+                        if (try self.tryEvalAstComptime(len_spec_id, .usize_ty)) |cnt_val| {
+                            if (cnt_val == .int_val and cnt_val.int_val >= 0 and
+                                cnt_val.int_val <= std.math.maxInt(u32))
+                            {
+                                break :blk_expr_cnt @intCast(cnt_val.int_val);
+                            }
+                        }
+                        if (has_fixed_scrut_len) break :blk_expr_cnt scr_node.rhs;
+                        break :blk_expr_cnt null;
+                    };
+                    const repeat_count = resolved_count_opt orelse {
+                        return self.store.appendPat(.{
+                            .type_id = concrete_scrut,
+                            .origin_token = tok,
+                            .kind = .wildcard,
+                        });
+                    };
+                    if (repeat_count == 0) {
+                        return self.store.appendPat(.{
+                            .type_id = concrete_scrut,
+                            .origin_token = tok,
+                            .kind = .{
+                                .slice_pat = .{
+                                    .prefix_start = 0,
+                                    .prefix_len = 0,
+                                    .suffix_len = 0,
+                                    .has_rest = false,
+                                    .rest_local_id = NONE_U32,
+                                    .is_rest_mut = false,
+                                    .is_rest_ref = false,
+                                },
+                            },
+                        });
+                    }
+                    const sub_pat_idx = try self.lowerPattern(elem_pat_id, elem_ty, is_decl_mut);
+                    if (repeat_count == 1) {
+                        const single_start = try self.store.appendExtraSlice(&[1]u32{sub_pat_idx});
+                        return self.store.appendPat(.{
+                            .type_id = concrete_scrut,
+                            .origin_token = tok,
+                            .kind = .{
+                                .slice_pat = .{
+                                    .prefix_start = single_start,
+                                    .prefix_len = 1,
+                                    .suffix_len = 0,
+                                    .has_rest = false,
+                                    .rest_local_id = NONE_U32,
+                                    .is_rest_mut = false,
+                                    .is_rest_ref = false,
+                                },
+                            },
+                        });
+                    }
+                    return self.store.appendPat(.{
+                        .type_id = concrete_scrut,
+                        .origin_token = tok,
+                        .kind = .{
+                            .repeat_pat = .{
+                                .sub_pat = sub_pat_idx,
+                                .count = repeat_count,
+                            },
+                        },
+                    });
+                }
+
+                const sub_nodes = self.getAstExtraSlice(pat_id, false);
 
                 var prefix_pats: std.ArrayListUnmanaged(u32) = .empty;
                 defer prefix_pats.deinit(self.allocator);
@@ -34377,7 +34590,71 @@ const HirLowerer = struct {
                 return true;
             },
             .slice_pat => {
-                if (scrut_val != .aggregate) return false;
+                if (scrut_val != .aggregate and scrut_val != .bytes_val) return false;
+                const agg_len: usize = if (scrut_val == .aggregate)
+                    scrut_val.aggregate.elem_len
+                else
+                    self.interner.get(scrut_val.bytes_val).len;
+
+                const unwrapped = self.unwrapRefType(scrut_ty);
+                const scr_node = self.pool.getNode(unwrapped);
+                const elem_ty: TypeId = if (scr_node.tag == .slice_ty or scr_node.tag == .array_ty or
+                    scr_node.tag == .soa_slice_ty or scr_node.tag == .soa_array_ty)
+                    TypeId.fromInt(scr_node.lhs)
+                else if (scrut_val == .bytes_val)
+                    .u8_ty
+                else
+                    .err_ty;
+
+                if (self.ast_arena.isRepeatSlicePat(pat_id)) {
+                    const elem_pat_id = NodeIndex.fromInt(pat_node.lhs.payload);
+                    const len_spec_id = NodeIndex.fromInt(pat_node.rhs.payload);
+                    const expected_len: usize = if (self.ast_arena.isArrayInferLenHole(len_spec_id)) blk_hole_len: {
+                        if ((scr_node.tag == .array_ty or scr_node.tag == .soa_array_ty) and
+                            (scr_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                        {
+                            break :blk_hole_len scr_node.rhs;
+                        }
+                        const hole_ty = self.pool.unwrapUnderlyingType(self.concreteType(self.nodeType(len_spec_id)));
+                        const hole_node = self.pool.getNode(hole_ty);
+                        if ((hole_node.tag == .array_ty or hole_node.tag == .soa_array_ty) and
+                            (hole_node.rhs & type_system.SYMBOLIC_ARRAY_LEN_FLAG) == 0)
+                        {
+                            break :blk_hole_len hole_node.rhs;
+                        }
+                        return false;
+                    } else blk_expr_len: {
+                        const cnt_opt = try self.tryEvalAstComptime(len_spec_id, .usize_ty);
+                        if (cnt_opt == null or cnt_opt.? != .int_val or cnt_opt.?.int_val < 0 or
+                            cnt_opt.?.int_val > std.math.maxInt(usize))
+                        {
+                            return false;
+                        }
+                        break :blk_expr_len @intCast(cnt_opt.?.int_val);
+                    };
+                    if (agg_len != expected_len) return false;
+                    if (expected_len == 0) return true;
+
+                    const checkpoint = self.comptime_shadow_log.items.len;
+                    const raw_bytes = if (scrut_val == .bytes_val)
+                        self.interner.get(scrut_val.bytes_val)
+                    else
+                        &.{};
+                    for (0..expected_len) |i| {
+                        const elem_val: ComptimeValue = if (scrut_val == .aggregate)
+                            self.store.const_pool.items[
+                                self.store.const_elements.items[scrut_val.aggregate.elem_start + @as(u32, @intCast(i))]
+                            ]
+                        else
+                            .{ .int_val = @as(i128, raw_bytes[i]) };
+                        if (!try self.matchComptimePattern(elem_pat_id, elem_val, elem_ty)) {
+                            self.popComptimeBindingsTo(checkpoint);
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+
                 const sub_nodes = self.getAstExtraSlice(pat_id, false);
                 var prefix_nodes: std.ArrayListUnmanaged(NodeIndex) = .empty;
                 defer prefix_nodes.deinit(self.allocator);
@@ -34402,22 +34679,19 @@ const HirLowerer = struct {
                     }
                 }
 
-                const agg_len: usize = scrut_val.aggregate.elem_len;
                 const fixed_len = prefix_nodes.items.len + suffix_nodes.items.len;
                 if ((!has_rest and agg_len != fixed_len) or (has_rest and agg_len < fixed_len)) return false;
 
-                const unwrapped = self.unwrapRefType(scrut_ty);
-                const scr_node = self.pool.getNode(unwrapped);
-                const elem_ty: TypeId = if (scr_node.tag == .slice_ty or scr_node.tag == .array_ty or
-                    scr_node.tag == .soa_slice_ty or scr_node.tag == .soa_array_ty)
-                    TypeId.fromInt(scr_node.lhs)
+                const raw_bytes = if (scrut_val == .bytes_val)
+                    self.interner.get(scrut_val.bytes_val)
                 else
-                    .err_ty;
-
+                    &.{};
                 const checkpoint = self.comptime_shadow_log.items.len;
                 for (prefix_nodes.items, 0..) |sub_id, i| {
-                    const elem_const_idx = self.store.const_elements.items[scrut_val.aggregate.elem_start + i];
-                    const elem_val = self.store.const_pool.items[elem_const_idx];
+                    const elem_val: ComptimeValue = if (scrut_val == .aggregate)
+                        self.store.const_pool.items[self.store.const_elements.items[scrut_val.aggregate.elem_start + i]]
+                    else
+                        .{ .int_val = @as(i128, raw_bytes[i]) };
                     if (!try self.matchComptimePattern(sub_id, elem_val, elem_ty)) {
                         self.popComptimeBindingsTo(checkpoint);
                         return false;
@@ -34432,27 +34706,39 @@ const HirLowerer = struct {
                             rest_node.main_token,
                         );
                         if (rest_lex.len > 0 and !std.mem.eql(u8, rest_lex, "_")) {
-                            const subslice_ty = if (elem_ty.isError())
-                                scrut_val.aggregate.type_id
-                            else
-                                try self.pool.internRef(try self.pool.internSlice(elem_ty, false), false);
-                            try self.pushComptimeBinding(try self.interner.intern(rest_lex), .{
-                                .aggregate = .{
-                                    .type_id = subslice_ty,
-                                    .elem_start = scrut_val.aggregate.elem_start +
-                                        @as(u32, @intCast(prefix_nodes.items.len)),
-                                    .elem_len = @intCast(agg_len - fixed_len),
-                                },
-                            });
+                            if (scrut_val == .bytes_val) {
+                                const rest_slice = raw_bytes[prefix_nodes.items.len .. agg_len - suffix_nodes.items.len];
+                                try self.pushComptimeBinding(
+                                    try self.interner.intern(rest_lex),
+                                    .{ .bytes_val = try self.interner.intern(rest_slice) },
+                                );
+                            } else {
+                                const subslice_ty = if (elem_ty.isError())
+                                    scrut_val.aggregate.type_id
+                                else
+                                    try self.pool.internRef(try self.pool.internSlice(elem_ty, false), false);
+                                try self.pushComptimeBinding(try self.interner.intern(rest_lex), .{
+                                    .aggregate = .{
+                                        .type_id = subslice_ty,
+                                        .elem_start = scrut_val.aggregate.elem_start +
+                                            @as(u32, @intCast(prefix_nodes.items.len)),
+                                        .elem_len = @intCast(agg_len - fixed_len),
+                                    },
+                                });
+                            }
                         }
                     }
                 }
                 const suffix_base = agg_len - suffix_nodes.items.len;
                 for (suffix_nodes.items, 0..) |sub_id, i| {
-                    const elem_const_idx = self.store.const_elements.items[
-                        scrut_val.aggregate.elem_start + @as(u32, @intCast(suffix_base + i))
-                    ];
-                    const elem_val = self.store.const_pool.items[elem_const_idx];
+                    const elem_val: ComptimeValue = if (scrut_val == .aggregate)
+                        self.store.const_pool.items[
+                            self.store.const_elements.items[
+                                scrut_val.aggregate.elem_start + @as(u32, @intCast(suffix_base + i))
+                            ]
+                        ]
+                    else
+                        .{ .int_val = @as(i128, raw_bytes[suffix_base + i]) };
                     if (!try self.matchComptimePattern(sub_id, elem_val, elem_ty)) {
                         self.popComptimeBindingsTo(checkpoint);
                         return false;
@@ -39442,7 +39728,7 @@ test "test_hir_for_loop_continue_safety_u8_inclusive_range_and_soa_zip" {
     const zip_src =
         \\pub fn integrate(xs: &[i32], ys: &[i32]): i32 {
         \\    var acc: i32 = 0;
-        \\    for pair in soa_zip(pos: xs, vel: ys) {
+        \\    for pair in soa_zip(pos=xs, vel=ys) {
         \\        acc = acc + pair.pos + pair.1;
         \\    }
         \\    return acc;
@@ -39520,12 +39806,12 @@ test "test_hir_two_phase_derive_synthesis_and_attribute_schema_folding" {
     try std.testing.expect(derived_fn_count >= 4);
 
     const attr_src =
-        \\@attribute_schema(targets: [.StructField])
+        \\@attribute_schema(targets=[.StructField])
         \\pub struct Column {
         \\    pub width: i32 = 8,
         \\}
         \\pub struct Row {
-        \\    @Column(width: 32)
+        \\    @Column(width=32)
         \\    pub id: i32,
         \\}
         \\pub fn first_col(): Column? {

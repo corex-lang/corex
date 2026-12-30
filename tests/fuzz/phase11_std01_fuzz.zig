@@ -351,14 +351,14 @@ test "test_phase11_std01_fuzz_utf8_simd_vs_scalar_string_sso_and_numeric_roundtr
         "    while int_i < 200_usize {\n" ++
         "        let raw_u64: u64 = next_rng(&mut rng);\n" ++
         "        let rad: u8 = 2_u8 + ((next_rng(&mut rng) % 35_u64) as% u8);\n" ++
-        "        let u_txt = str.format_int(&mut ibuf, raw_u64, radix: rad, upper: (int_i & 1_usize) == 0_usize)\n" ++
+        "        let u_txt = str.format_int(&mut ibuf, raw_u64, radix=rad, upper=(int_i & 1_usize) == 0_usize)\n" ++
         "            catch { return 4; };\n" ++
-        "        let u_back = str.parse_int[u64](u_txt, radix: rad) catch { return 5; };\n" ++
+        "        let u_back = str.parse_int[u64](u_txt, radix=rad) catch { return 5; };\n" ++
         "        if u_back != raw_u64 { return 6; }\n" ++
         "\n" ++
         "        let raw_i64: i64 = @bit_cast[i64](next_rng(&mut rng));\n" ++
-        "        let s_txt = str.format_int(&mut ibuf, raw_i64, radix: rad) catch { return 7; };\n" ++
-        "        let s_back = str.parse_int[i64](s_txt, radix: rad) catch { return 8; };\n" ++
+        "        let s_txt = str.format_int(&mut ibuf, raw_i64, radix=rad) catch { return 7; };\n" ++
+        "        let s_back = str.parse_int[i64](s_txt, radix=rad) catch { return 8; };\n" ++
         "        if s_back != raw_i64 { return 9; }\n" ++
         "        int_i += 1_usize;\n" ++
         "    }\n" ++

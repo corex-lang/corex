@@ -960,7 +960,7 @@ const PHASE114B_COMPILE_FAIL_CASES = [_]CompileFailCase{
         .case_name = "RT2_Residual2_E0441_generic_packed_enum_variant_field_misaligned_borrow",
         .expected_code = .e0441_unaligned_packed_field_borrow,
         .negative_src =
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub enum PackedOpt[T] {
         \\    Val(T),
         \\    None,
@@ -1110,12 +1110,12 @@ const PHASE114B_COMPILE_FAIL_CASES = [_]CompileFailCase{
         .negative_src =
         \\pub fn apply_kw[T](init: T, cb: |T|: T): T => cb(init);
         \\
-        \\pub fn bad_kw_forward_walrus(): i32 => apply_kw(cb: |val| val + future_kw, init: (future_kw := 5_i32));
+        \\pub fn bad_kw_forward_walrus(): i32 => apply_kw(cb=|val| val + future_kw, init=(future_kw := 5_i32));
         ++ "\n",
         .positive_src =
         \\pub fn apply_kw[T](cb: |T|: T, init: T): T => cb(init);
         \\
-        \\pub fn ok_kw_written_left_to_right_walrus(): i32 => apply_kw(init: (early_kw := 5_i32), cb: |val| val + early_kw);
+        \\pub fn ok_kw_written_left_to_right_walrus(): i32 => apply_kw(init=(early_kw := 5_i32), cb=|val| val + early_kw);
         ++ "\n",
     },
     .{

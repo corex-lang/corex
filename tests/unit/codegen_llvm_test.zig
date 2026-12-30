@@ -443,7 +443,7 @@ test "test_codegen_llvm_cross_target_object_verifier_linux_macos_wasm" {
 test "test_codegen_llvm_native_release_execution_and_fuzz_sancov_edge_hits" {
     const host_spec = TargetSpec.host();
     const exec_src =
-        \\@repr(C, zero_pad: true)
+        \\@repr(C, zero_pad=true)
         \\pub struct ZeroPadItem {
         \\    pub marker: u8,
         \\    pub wide: u64,
@@ -742,16 +742,16 @@ test "test_regression_codegen_llvm_wasi_import_module_extern_dedup_and_quoted_id
         \\    pub val: i32,
         \\}
         \\@extern("C")
-        \\@link(name: "fd_write")
+        \\@link(name="fd_write")
         \\pub fn wasi_fd_write_a(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize): u16;
         \\@extern("C")
-        \\@link(name: "fd_write")
+        \\@link(name="fd_write")
         \\pub fn wasi_fd_write_b(fd: i32, iovs: *u8, iovs_len: usize, nwritten: *usize): u16;
         \\@extern("C")
-        \\@link(name: "proc_exit")
+        \\@link(name="proc_exit")
         \\pub fn wasi_proc_exit_a(code: i32): never;
         \\@extern("C")
-        \\@link(name: "custom$sym-name")
+        \\@link(name="custom$sym-name")
         \\pub fn ext_dollar_hyphen(val: i32): i32;
         \\pub fn invoke_wasi_and_quoted(x_in: i32): i32 {
         \\    if x_in == -999 {
@@ -901,7 +901,7 @@ test "test_dr24_codegen_llvm_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub val: f64,
         \\    pub zst_tag: (),
         \\}
-        \\@repr(C, packed: 2, align: 16, zero_pad: true)
+        \\@repr(C, packed=2, align=16, zero_pad=true)
         \\pub struct PackedCap16 {
         \\    pub head: u8,
         \\    pub word: u32,

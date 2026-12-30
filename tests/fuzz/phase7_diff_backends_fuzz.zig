@@ -138,7 +138,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
                 "    Advance = 1,\n" ++
                 "    Finish = 2,\n" ++
                 "}}\n\n" ++
-                "@repr(C, zero_pad: true)\n" ++
+                "@repr(C, zero_pad=true)\n" ++
                 "pub struct PairPacket {{\n" ++
                 "    pub tag_u8: u8,\n" ++
                 "    pub payload_i32: i32,\n" ++
@@ -232,7 +232,7 @@ fn generateRandomValidCxProgram(allocator: std.mem.Allocator, prng_seed: u64) ![
             "        @drop_trace(400);\n" ++
             "    }}\n" ++
             "    let orelse_term: i32 = (maybe_bonus orelse {d}) +% unwrap_or_early(maybe_bonus, 6);\n" ++
-            "    let call_term: i32 = affine_calc({d}) +% affine_calc(scale_val: 3, lhs_val: {d}, mid_val: 4);\n" ++
+            "    let call_term: i32 = affine_calc({d}) +% affine_calc(scale_val=3, lhs_val={d}, mid_val=4);\n" ++
             "    let lane_arr: [i32; 4] = [2, 4, 6, {d}];\n" ++
             "    let dollar_tail: i32 = lane_arr[..][$ - 1];\n" ++
             "    for lane_item, lane_idx in lane_arr {{\n" ++

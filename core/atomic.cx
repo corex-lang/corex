@@ -5,7 +5,7 @@
 /# to C11 / LLVM atomic instructions via runtime-capable `@atomic_*` compiler intrinsics (`ADR-26F`).
 /#
 /# Methods operate on shared `&self` borrows using `self.inner.get()` projections inside
-/# `@std_cap_boundary(clears: [unsafe_op])` boundaries so callers need neither `var` nor `unsafe`.
+/# `@std_cap_boundary(clears=[unsafe_op])` boundaries so callers need neither `var` nor `unsafe`.
 
 use ./mem.UnsafeCell;
 
@@ -35,14 +35,14 @@ pub struct AtomicBool {
 }
 
 /| Lock-free 32-bit unsigned atomic integer cell.
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct AtomicU32 {
     /| Backing interior-mutable 32-bit unsigned cell.
     inner: UnsafeCell[u32],
 }
 
 /| Lock-free 64-bit unsigned atomic integer cell.
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct AtomicU64 {
     /| Backing interior-mutable 64-bit unsigned cell.
     inner: UnsafeCell[u64],
@@ -86,13 +86,13 @@ impl AtomicBool {
     }
 
     /| Atomically loads the boolean flag with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): bool => unsafe {
         @atomic_load(self.inner.get().cast_const(), normalize_load_order(order)) != 0_u8
     };
 
     /| Atomically stores `is_next_set` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, is_next_set: bool, /, *, order: Ordering = .SeqCst) {
         unsafe {
             @atomic_store(self.inner.get(), is_next_set as u8, normalize_store_order(order));
@@ -100,38 +100,37 @@ impl AtomicBool {
     }
 
     /| Atomically swaps `is_next_set` into `self` and returns the previous boolean value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, is_next_set: bool, /, *, order: Ordering = .SeqCst): bool => unsafe {
         @atomic_rmw_xchg(self.inner.get(), is_next_set as u8, order) != 0_u8
     };
 
     /| Atomically computes logical AND with `operand` and returns the previous boolean value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_and(&self, operand: bool, /, *, order: Ordering = .SeqCst): bool => unsafe {
         @atomic_rmw_and(self.inner.get(), operand as u8, order) != 0_u8
     };
 
     /| Atomically computes logical OR with `operand` and returns the previous boolean value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_or(&self, operand: bool, /, *, order: Ordering = .SeqCst): bool => unsafe {
         @atomic_rmw_or(self.inner.get(), operand as u8, order) != 0_u8
     };
 
     /| Atomically computes logical XOR with `operand` and returns the previous boolean value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_xor(&self, operand: bool, /, *, order: Ordering = .SeqCst): bool => unsafe {
         @atomic_rmw_xor(self.inner.get(), operand as u8, order) != 0_u8
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior flag.
     /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
         current_val: bool,
         desired_val: bool,
-        /,
-        *,
+        /, *,
         success: Ordering = .SeqCst,
         failure: Ordering = .SeqCst,
         is_weak: bool = false,
@@ -170,13 +169,13 @@ impl AtomicU32 {
     }
 
     /| Atomically loads the `u32` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u32, /, *, order: Ordering = .SeqCst) {
         unsafe {
             @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
@@ -184,62 +183,61 @@ impl AtomicU32 {
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_xchg(self.inner.get(), next_val, order)
     };
 
     /| Atomically adds `delta` to `self` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_add(self.inner.get(), delta, order)
     };
 
     /| Atomically subtracts `delta` from `self` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_sub(self.inner.get(), delta, order)
     };
 
     /| Atomically computes bitwise AND with `mask` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_and(&self, mask: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_and(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise OR with `mask` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_or(&self, mask: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_or(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise XOR with `mask` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_xor(&self, mask: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_xor(self.inner.get(), mask, order)
     };
 
     /| Atomically stores `min(self, other)` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_min(&self, other: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_min(self.inner.get(), other, order)
     };
 
     /| Atomically stores `max(self, other)` and returns the previous `u32` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_max(&self, other: u32, /, *, order: Ordering = .SeqCst): u32 => unsafe {
         @atomic_rmw_max(self.inner.get(), other, order)
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
     /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
         current_val: u32,
         desired_val: u32,
-        /,
-        *,
+        /, *,
         success: Ordering = .SeqCst,
         failure: Ordering = .SeqCst,
         is_weak: bool = false,
@@ -277,13 +275,13 @@ impl AtomicU64 {
     }
 
     /| Atomically loads the `u64` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: u64, /, *, order: Ordering = .SeqCst) {
         unsafe {
             @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
@@ -291,62 +289,61 @@ impl AtomicU64 {
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_xchg(self.inner.get(), next_val, order)
     };
 
     /| Atomically adds `delta` to `self` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_add(self.inner.get(), delta, order)
     };
 
     /| Atomically subtracts `delta` from `self` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_sub(self.inner.get(), delta, order)
     };
 
     /| Atomically computes bitwise AND with `mask` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_and(&self, mask: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_and(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise OR with `mask` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_or(&self, mask: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_or(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise XOR with `mask` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_xor(&self, mask: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_xor(self.inner.get(), mask, order)
     };
 
     /| Atomically stores `min(self, other)` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_min(&self, other: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_min(self.inner.get(), other, order)
     };
 
     /| Atomically stores `max(self, other)` and returns the previous `u64` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_max(&self, other: u64, /, *, order: Ordering = .SeqCst): u64 => unsafe {
         @atomic_rmw_max(self.inner.get(), other, order)
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
     /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
         current_val: u64,
         desired_val: u64,
-        /,
-        *,
+        /, *,
         success: Ordering = .SeqCst,
         failure: Ordering = .SeqCst,
         is_weak: bool = false,
@@ -384,13 +381,13 @@ impl AtomicUsize {
     }
 
     /| Atomically loads the `usize` value with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Release` upgrade to `.Acquire`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn load(&self, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_load(self.inner.get().cast_const(), normalize_load_order(order))
     };
 
     /| Atomically stores `next_val` into `self` with `order` (`default: .SeqCst`; dynamic `.AcqRel`/`.Acquire` upgrade to `.Release`/`.SeqCst`).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn store(&self, next_val: usize, /, *, order: Ordering = .SeqCst) {
         unsafe {
             @atomic_store(self.inner.get(), next_val, normalize_store_order(order));
@@ -398,62 +395,61 @@ impl AtomicUsize {
     }
 
     /| Atomically swaps `next_val` into `self` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn swap(&self, next_val: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_xchg(self.inner.get(), next_val, order)
     };
 
     /| Atomically adds `delta` to `self` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_add(&self, delta: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_add(self.inner.get(), delta, order)
     };
 
     /| Atomically subtracts `delta` from `self` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_sub(&self, delta: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_sub(self.inner.get(), delta, order)
     };
 
     /| Atomically computes bitwise AND with `mask` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_and(&self, mask: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_and(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise OR with `mask` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_or(&self, mask: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_or(self.inner.get(), mask, order)
     };
 
     /| Atomically computes bitwise XOR with `mask` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_xor(&self, mask: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_xor(self.inner.get(), mask, order)
     };
 
     /| Atomically stores `min(self, other)` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_min(&self, other: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_min(self.inner.get(), other, order)
     };
 
     /| Atomically stores `max(self, other)` and returns the previous `usize` value.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn fetch_max(&self, other: usize, /, *, order: Ordering = .SeqCst): usize => unsafe {
         @atomic_rmw_max(self.inner.get(), other, order)
     };
 
     /| Atomically replaces `current_val` with `desired_val`, returning `.Ok` or `.Err` with the prior value.
     /| Dynamic runtime `failure` `.AcqRel` and `.Release` orderings conservatively upgrade to `.Acquire` and `.SeqCst`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn compare_exchange(
         &self,
         current_val: usize,
         desired_val: usize,
-        /,
-        *,
+        /, *,
         success: Ordering = .SeqCst,
         failure: Ordering = .SeqCst,
         is_weak: bool = false,
@@ -473,7 +469,7 @@ impl AtomicUsize {
 }
 
 /| Emits a hardware and compiler atomic memory fence (`default: .SeqCst`; `.Relaxed` is a no-op).
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
 pub fn fence(*, order: Ordering = .SeqCst) {
     unsafe {
         @atomic_fence(order);
@@ -484,35 +480,35 @@ pub fn fence(*, order: Ordering = .SeqCst) {
 test "atomic u32/bool UnsafeCell interior mutability, bitwise/minmax RMW, and runtime Ordering" {
     var counter = AtomicU32.new(10_u32);
     let rt_ord: Ordering = .AcqRel;
-    if counter.fetch_add(5_u32, order: rt_ord) != 10_u32 {
+    if counter.fetch_add(5_u32, order=rt_ord) != 10_u32 {
         @panic("AtomicU32.fetch_add must return previous value 10");
     }
     if counter.compare_exchange(15_u32, 42_u32) is not .Ok(15_u32) {
         @panic("AtomicU32.compare_exchange must succeed on 15 to 42");
     }
-    _ = counter.fetch_or(1_u32, order: rt_ord);
-    _ = counter.fetch_and(0x2F_u32, order: rt_ord);
-    _ = counter.fetch_xor(0x03_u32, order: rt_ord);
-    _ = counter.fetch_min(40_u32, order: rt_ord);
-    _ = counter.fetch_max(44_u32, order: rt_ord);
+    _ = counter.fetch_or(1_u32, order=rt_ord);
+    _ = counter.fetch_and(0x2F_u32, order=rt_ord);
+    _ = counter.fetch_xor(0x03_u32, order=rt_ord);
+    _ = counter.fetch_min(40_u32, order=rt_ord);
+    _ = counter.fetch_max(44_u32, order=rt_ord);
     counter.get_mut().* = 99_u32;
     if (own counter).into_inner() != 99_u32 {
         @panic("AtomicU32.into_inner must observe updated value 99");
     }
 
     let flag = AtomicBool.new(false);
-    if flag.fetch_or(true, order: rt_ord) {
+    if flag.fetch_or(true, order=rt_ord) {
         @panic("AtomicBool.fetch_or must return previous false");
     }
-    if not flag.fetch_xor(true, order: rt_ord) {
+    if not flag.fetch_xor(true, order=rt_ord) {
         @panic("AtomicBool.fetch_xor must return previous true");
     }
-    _ = flag.fetch_and(false, order: rt_ord);
+    _ = flag.fetch_and(false, order=rt_ord);
     if (own flag).into_inner() {
         @panic("AtomicBool.into_inner must observe false");
     }
-    fence(order: .Relaxed);
-    fence(order: rt_ord);
+    fence(order=.Relaxed);
+    fence(order=rt_ord);
 
     // Dynamic runtime invalid `load` / `store` / `failure` orderings conservatively upgrade without dropping barriers:
     if normalize_load_order(.Relaxed) != .Relaxed
@@ -532,12 +528,12 @@ test "atomic u32/bool UnsafeCell interior mutability, bitwise/minmax RMW, and ru
     var dyn_order: Ordering = .Relaxed;
     let dyn_cell = AtomicUsize.new(7_usize);
     dyn_order = .Acquire;
-    dyn_cell.store(19_usize, order: dyn_order);
+    dyn_cell.store(19_usize, order=dyn_order);
     dyn_order = .Release;
-    if dyn_cell.load(order: dyn_order) != 19_usize {
+    if dyn_cell.load(order=dyn_order) != 19_usize {
         @panic("AtomicUsize.load with dynamic .Release must observe stored value 19");
     }
-    if dyn_cell.compare_exchange(0_usize, 1_usize, success: .AcqRel, failure: dyn_order) is not .Err(
+    if dyn_cell.compare_exchange(0_usize, 1_usize, success=.AcqRel, failure=dyn_order) is not .Err(
         19_usize,
     ) {
         @panic("AtomicUsize.compare_exchange with dynamic failure .Release must return .Err(19)");

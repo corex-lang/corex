@@ -364,6 +364,7 @@ pub const STMT_STARTER_SET: TokenSet128 = TokenSet128.initMany(&.{
 pub const TYPE_STARTER_SET: TokenSet128 = TokenSet128.initMany(&.{
     .prim_type,
     .kw_self_type,
+    .underscore,
     .amp,
     .star,
     .kw_own,
@@ -3086,7 +3087,7 @@ pub const Parser = struct {
         _ = try self.parseAttributesWithSlice(has_error);
     }
 
-    /// Parses `( [ [IDENT ":"] Expr { "," [IDENT ":"] Expr } [","] ] )` on an attribute and returns its `end_byte`.
+    /// Parses `( [ [IDENT "="] Expr { "," [IDENT "="] Expr } [","] ] )` on an attribute and returns its `end_byte`.
     fn parseAttributeArgList(self: *Parser, has_attr_err: *bool) anyerror!u32 {
         const open_paren = try self.consumeLeaf(.token_leaf, .{});
         while (self.peekKind() != .rparen and
@@ -3094,26 +3095,99 @@ pub const Parser = struct {
             self.peekKind() != .eof)
         {
             const loop_start = self.cursor;
-            if (isIdentifierKind(self.peekKind()) and
-                (self.peekKindNth(1) == .eq or self.peekKindNth(1) == .colon))
-            {
-                _ = try self.consumeLeaf(.token_leaf, .{});
-                const sep_tok = try self.consumeLeaf(.token_leaf, .{});
-                if (self.token_buffer.getToken(sep_tok).kind == .eq) {
+            if (isIdentifierKind(self.peekKind()) and self.peekKindNth(1) == .eq) {
+                const key_tok = try self.consumeLeaf(.token_leaf, .{});
+                const eq_tok = try self.consumeLeaf(.token_leaf, .{});
+                if (self.peekKind() == .comma or
+                    self.peekKind() == .rparen or
+                    self.peekKind() == .rbrace or
+                    self.peekKind() == .eof)
+                {
                     has_attr_err.* = true;
-                    const eq_span = self.getTokenSpan(sep_tok);
-                    try self.emitDiagnosticWithFix(
-                        .e0223_retired_attribute_eq,
-                        eq_span,
-                        "`=` key-value separator inside `@attr(…)` has been retired; use `:` instead",
-                        "retired `=` in attribute argument; write `:`",
-                        eq_span,
-                        ":",
-                        "replace `=` with `:`",
+                    const pun_span = Span.init(
+                        self.file_id,
+                        self.getTokenSpan(key_tok).start_byte,
+                        self.getTokenSpan(eq_tok).end_byte,
                     );
+                    try self.emitDiagnosticWithFix(
+                        .e0265_invalid_call_or_attr_kw_arg,
+                        pun_span,
+                        "attribute keyword arguments do not support `key=` punning; supply an explicit compile-time value (`key=val`)",
+                        "`key=` punning is not allowed in `@attribute` arguments",
+                        null,
+                        null,
+                        null,
+                    );
+                } else if (self.isBareWalrusAt(0)) {
+                    has_attr_err.* = true;
+                    const val_start_byte = self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte;
+                    const val_expr = try self.parseBareWalrusExpr();
+                    const val_end_byte = self.prevNonCarrierTokenEndByte(val_start_byte);
+                    const val_span = Span.init(self.file_id, val_start_byte, @max(val_start_byte, val_end_byte));
+                    const opt_wrap: ?[]const u8 = if (self.diagnostic_sink) |sink|
+                        (if (self.isCompleteBareWalrusForWrapFix(val_expr) and
+                            val_start_byte < val_end_byte and
+                            @as(usize, val_end_byte) <= self.source.len and
+                            !hasCommentMarkerInSlice(self.source, val_start_byte, val_end_byte))
+                            try std.fmt.allocPrint(
+                                sink.arena.asAllocator(),
+                                "({s})",
+                                .{self.source[val_start_byte..val_end_byte]},
+                            )
+                        else
+                            null)
+                    else
+                        null;
+                    try self.emitDiagnosticWithFix(
+                        .e0265_invalid_call_or_attr_kw_arg,
+                        val_span,
+                        "`:=` binding inside a `key=…` argument must be parenthesized (`key=(name := expr)`)",
+                        "wrap `:=` binding in parentheses",
+                        if (opt_wrap != null) val_span else null,
+                        opt_wrap,
+                        "parenthesize `:=` binding inside keyword argument",
+                    );
+                } else {
+                    _ = try self.parseExpr(true);
                 }
+            } else if (isIdentifierKind(self.peekKind()) and
+                self.peekKindNth(1) == .colon and
+                !self.isBareWalrusAt(0))
+            {
+                has_attr_err.* = true;
+                const key_tok = try self.consumeLeaf(.token_leaf, .{});
+                const colon_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                const key_span = self.getTokenSpan(key_tok);
+                const colon_span = self.getTokenSpan(colon_tok);
+                const has_val = self.peekKind() != .comma and
+                    self.peekKind() != .rparen and
+                    self.peekKind() != .rbrace and
+                    self.peekKind() != .eof;
+                const replace_end = if (has_val)
+                    @max(colon_span.end_byte, self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte)
+                else
+                    colon_span.end_byte;
+                const replace_span = Span.init(self.file_id, key_span.end_byte, replace_end);
+                const can_fix = !hasCommentMarkerInSlice(
+                    self.source,
+                    replace_span.start_byte,
+                    replace_span.end_byte,
+                );
+                try self.emitDiagnosticWithFix(
+                    .e0223_retired_attribute_colon,
+                    colon_span,
+                    "`:` key-value separator inside `@attr(…)` has been retired; use `=` instead (`@attr(key=val)`)",
+                    "retired `:` in attribute argument; write `=`",
+                    if (can_fix) replace_span else null,
+                    if (can_fix) "=" else null,
+                    "replace `:` with `=`",
+                );
+                if (has_val) {
+                    _ = try self.parseExpr(true);
+                }
+            } else {
+                _ = try self.parseExpr(true);
             }
-            _ = try self.parseExpr(true);
             if (self.peekKind() == .comma) {
                 _ = try self.consumeLeaf(.token_leaf, .{});
             } else {
@@ -3324,7 +3398,7 @@ pub const Parser = struct {
         });
     }
 
-    /// Parses `( Selector { "," Selector } [ "," "reason" ":" STRING_LIT ] [","] )` on `@allow` / `@expect` (`DR-25`).
+    /// Parses `( Selector { "," Selector } [ "," "reason" "=" STRING_LIT ] [","] )` on `@allow` / `@expect` (`DR-25`).
     fn parseLintSelectorList(self: *Parser, attr_start_byte: u32, has_attr_err: *bool) anyerror!void {
         const open_paren = try self.consumeLeaf(.token_leaf, .{});
         var rule_count: u32 = 0;
@@ -3338,55 +3412,96 @@ pub const Parser = struct {
             const cur_kind = self.peekKind();
 
             if (isIdentifierKind(cur_kind) and
-                (self.peekKindNth(1) == .colon or self.peekKindNth(1) == .eq))
+                (self.peekKindNth(1) == .eq or
+                    (self.peekKindNth(1) == .colon and !self.isBareWalrusAt(0))))
             {
                 const key_tok = try self.consumeLeaf(.token_leaf, .{});
-                const sep_tok = try self.consumeLeaf(.token_leaf, .{});
-                if (self.token_buffer.getToken(sep_tok).kind == .eq) {
-                    has_attr_err.* = true;
-                    const eq_span = self.getTokenSpan(sep_tok);
-                    try self.emitDiagnosticWithFix(
-                        .e0223_retired_attribute_eq,
-                        eq_span,
-                        "`=` key-value separator inside `@attr(…)` has been retired; use `:` instead",
-                        "retired `=` in attribute argument; write `:`",
-                        eq_span,
-                        ":",
-                        "replace `=` with `:`",
-                    );
-                }
+                const is_colon_sep = self.peekKind() == .colon;
+                const sep_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = is_colon_sep });
+                const key_span = self.getTokenSpan(key_tok);
+                const sep_span = self.getTokenSpan(sep_tok);
                 const key_lex = self.getTokenLexeme(key_tok);
-                if (!std.mem.eql(u8, key_lex, "reason")) {
+                const has_val = self.peekKind() != .comma and
+                    self.peekKind() != .rparen and
+                    self.peekKind() != .rbrace and
+                    self.peekKind() != .eof;
+
+                if (is_colon_sep) {
                     has_attr_err.* = true;
-                    try self.emitLintSelectorDiagnostic(
-                        self.getTokenSpan(key_tok),
-                        "unknown keyword argument in lint suppression; only `reason: \"…\"` is permitted",
-                        "expected `reason: \"…\"`",
+                    const replace_end = if (has_val)
+                        @max(sep_span.end_byte, self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte)
+                    else
+                        sep_span.end_byte;
+                    const replace_span = Span.init(self.file_id, key_span.end_byte, replace_end);
+                    const can_fix = !hasCommentMarkerInSlice(
+                        self.source,
+                        replace_span.start_byte,
+                        replace_span.end_byte,
+                    );
+                    try self.emitDiagnosticWithFix(
+                        .e0223_retired_attribute_colon,
+                        sep_span,
+                        "`:` key-value separator inside `@attr(…)` has been retired; use `=` instead (`reason=\"…\"`)",
+                        "retired `:` in attribute argument; write `=`",
+                        if (can_fix) replace_span else null,
+                        if (can_fix) "=" else null,
+                        "replace `:` with `=`",
+                    );
+                } else if (!has_val) {
+                    has_attr_err.* = true;
+                    if (std.mem.eql(u8, key_lex, "reason")) has_seen_reason = true;
+                    try self.emitDiagnosticWithFix(
+                        .e0265_invalid_call_or_attr_kw_arg,
+                        Span.init(self.file_id, key_span.start_byte, sep_span.end_byte),
+                        "attribute keyword arguments do not support `key=` punning; write `reason=\"…\"`",
+                        "`key=` punning is not allowed in `@allow` / `@expect`",
+                        null,
+                        null,
                         null,
                     );
-                    _ = try self.parseExpr(true);
-                } else {
-                    if (has_seen_reason) {
+                }
+
+                if (is_colon_sep or has_val) {
+                    if (!std.mem.eql(u8, key_lex, "reason")) {
                         has_attr_err.* = true;
                         try self.emitLintSelectorDiagnostic(
-                            self.getTokenSpan(key_tok),
-                            "duplicate `reason:` argument in lint suppression",
-                            "duplicate `reason:`",
+                            key_span,
+                            "unknown keyword argument in lint suppression; only `reason=\"…\"` is permitted",
+                            "expected `reason=\"…\"`",
                             null,
                         );
-                    }
-                    has_seen_reason = true;
-                    if (self.peekKind() == .string_lit) {
-                        _ = try self.consumeLeaf(.literal_expr, .{});
+                        if (has_val) _ = try self.parseExpr(true);
                     } else {
-                        has_attr_err.* = true;
-                        try self.emitLintSelectorDiagnostic(
-                            self.getTokenSpan(self.peekTokenIndexNth(0)),
-                            "`reason:` requires a plain string literal (`reason: \"…\"`)",
-                            "expected plain string literal",
-                            null,
-                        );
-                        _ = try self.parseExpr(true);
+                        if (has_seen_reason) {
+                            has_attr_err.* = true;
+                            try self.emitLintSelectorDiagnostic(
+                                key_span,
+                                "duplicate `reason=` argument in lint suppression",
+                                "duplicate `reason=`",
+                                null,
+                            );
+                        }
+                        has_seen_reason = true;
+                        if (self.peekKind() == .string_lit) {
+                            _ = try self.consumeLeaf(.literal_expr, .{});
+                        } else if (has_val) {
+                            has_attr_err.* = true;
+                            try self.emitLintSelectorDiagnostic(
+                                self.getTokenSpan(self.peekTokenIndexNth(0)),
+                                "`reason=` requires a plain string literal (`reason=\"…\"`)",
+                                "expected plain string literal",
+                                null,
+                            );
+                            _ = try self.parseExpr(true);
+                        } else {
+                            has_attr_err.* = true;
+                            try self.emitLintSelectorDiagnostic(
+                                sep_span,
+                                "`reason=` requires a plain string literal (`reason=\"…\"`)",
+                                "expected plain string literal",
+                                null,
+                            );
+                        }
                     }
                 }
             } else if (cur_kind == .star) {
@@ -3409,8 +3524,8 @@ pub const Parser = struct {
                     has_attr_err.* = true;
                     try self.emitLintSelectorDiagnostic(
                         self.getTokenSpan(first_tok),
-                        "lint rule selectors must precede `reason: \"…\"`",
-                        "place rule selector before `reason:`",
+                        "lint rule selectors must precede `reason=\"…\"`",
+                        "place rule selector before `reason=`",
                         null,
                     );
                 }
@@ -3504,7 +3619,7 @@ pub const Parser = struct {
                 const bad_tok = try self.consumeLeaf(.invalid_parse_leaf, .{ .has_error = true });
                 try self.emitLintSelectorDiagnostic(
                     self.getTokenSpan(bad_tok),
-                    "expected `kebab-case` lint rule slug, `W0xxx` code, or `reason: \"…\"`",
+                    "expected `kebab-case` lint rule slug, `W0xxx` code, or `reason=\"…\"`",
                     "invalid lint selector token",
                     null,
                 );
@@ -10362,24 +10477,46 @@ pub const Parser = struct {
                     .main_token = err_tok,
                 }, hole_cst);
             },
+            .underscore => {
+                const us_tok = try self.consumeLeaf(.named_type, .{});
+                const leaf_cst = CstNodeIndex.fromInt(@intCast(self.cst.countNodes() - 1));
+                return self.ast.appendNodeWithCst(.{
+                    .tag = .type_hole,
+                    .main_token = us_tok,
+                    .lhs = PackedOperand.initToken(us_tok),
+                    .rhs = .NONE,
+                }, leaf_cst);
+            },
             .lbracket => {
                 const arr_cst = try self.startCstNode(.slice_or_array_type);
                 var has_err = false;
                 const open_bracket = try self.consumeLeaf(.token_leaf, .{});
+                const elem_first_span = self.getTokenSpan(self.peekTokenIndexNth(0));
                 const elem_ty = try self.parseType();
                 var len_expr_op: PackedOperand = .NONE;
                 var is_array = false;
                 if (self.peekKind() == .semi) {
                     is_array = true;
-                    _ = try self.consumeLeaf(.token_leaf, .{});
-                    len_expr_op = PackedOperand.initNode(try self.parseExpr(false));
+                    const elem_end_byte = self.prevNonCarrierTokenEndByte(elem_first_span.start_byte);
+                    const semi_tok = try self.consumeLeaf(.token_leaf, .{});
+                    const len_node = try self.parseArrayLenSpecWithMultiDimCheck(
+                        open_bracket,
+                        elem_first_span.start_byte,
+                        elem_end_byte,
+                        semi_tok,
+                        false,
+                        "expected `]` to close slice or array type",
+                        &has_err,
+                    );
+                    len_expr_op = PackedOperand.initNode(len_node);
+                } else {
+                    try self.expectClosingDelimiter(
+                        .rbracket,
+                        open_bracket,
+                        &has_err,
+                        "expected `]` to close slice or array type",
+                    );
                 }
-                try self.expectClosingDelimiter(
-                    .rbracket,
-                    open_bracket,
-                    &has_err,
-                    "expected `]` to close slice or array type",
-                );
                 self.cst.finishNode(arr_cst, .{ .has_error = has_err });
                 return self.ast.appendNodeWithCst(.{
                     .tag = if (is_array) .array_type else .slice_type,
@@ -12772,6 +12909,7 @@ pub const Parser = struct {
                 var elem_pats: std.ArrayList(u32) = .empty;
                 defer elem_pats.deinit(self.ast.allocator);
                 var rest_count: u32 = 0;
+                const first_elem_start_byte = self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte;
 
                 while (self.peekKind() != .rbracket and
                     self.peekKind() != .rbrace and
@@ -13005,6 +13143,61 @@ pub const Parser = struct {
                         break;
                     }
                     if (self.cursor == loop_start) break;
+                }
+                if (self.peekKind() == .semi) {
+                    const elem_end_byte = self.prevNonCarrierTokenEndByte(first_elem_start_byte);
+                    const semi_tok = try self.consumeLeaf(.token_leaf, .{
+                        .has_error = rest_count > 0 or elem_pats.items.len != 1,
+                    });
+                    if (rest_count > 0) {
+                        has_err = true;
+                        try self.emitDiagnosticWithFix(
+                            .e0458_invalid_range_rest_or_repeat_pattern,
+                            self.getTokenSpan(semi_tok),
+                            "`..` rest pattern cannot be combined with `[pat; count]` repeat length syntax",
+                            "`..` rest element is not allowed in `[pat; count]` repeat pattern",
+                            null,
+                            null,
+                            null,
+                        );
+                    } else if (elem_pats.items.len != 1) {
+                        has_err = true;
+                        try self.emitUnexpectedToken(
+                            semi_tok,
+                            "repeat pattern `[pat; count]` requires a single element pattern before `;`",
+                            "unexpected `;` in slice pattern",
+                        );
+                    }
+                    const len_node = try self.parseArrayLenSpecWithMultiDimCheck(
+                        open_bracket,
+                        first_elem_start_byte,
+                        elem_end_byte,
+                        semi_tok,
+                        true,
+                        "expected `]` to close repeat pattern",
+                        &has_err,
+                    );
+                    self.cst.finishNode(slice_cst, .{ .has_error = has_err });
+                    if (rest_count == 0 and elem_pats.items.len == 1) {
+                        return self.ast.appendNodeWithCst(.{
+                            .tag = .slice_pat,
+                            .main_token = open_bracket,
+                            .lhs = PackedOperand.initNode(NodeIndex.fromInt(elem_pats.items[0])),
+                            .rhs = PackedOperand.initNode(len_node),
+                        }, slice_cst);
+                    }
+                    var bad_lhs_op: PackedOperand = .NONE;
+                    var bad_rhs_op: PackedOperand = .NONE;
+                    if (elem_pats.items.len > 0) {
+                        bad_lhs_op = PackedOperand.initExtra(try self.ast.appendExtraSlice(elem_pats.items));
+                        bad_rhs_op = .{ .tag = .extra, .payload = @intCast(elem_pats.items.len) };
+                    }
+                    return self.ast.appendNodeWithCst(.{
+                        .tag = .slice_pat,
+                        .main_token = open_bracket,
+                        .lhs = bad_lhs_op,
+                        .rhs = bad_rhs_op,
+                    }, slice_cst);
                 }
                 try self.expectClosingDelimiter(
                     .rbracket,
@@ -13473,6 +13666,50 @@ pub const Parser = struct {
                             }
                         }
                     }
+                } else if (self.peekKind() == .eq) {
+                    has_field_err = true;
+                    const eq_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    const field_span = self.getTokenSpan(field_tok);
+                    const eq_span = self.getTokenSpan(eq_tok);
+                    const pat_first_span = self.getTokenSpan(self.peekTokenIndexNth(0));
+                    const pat_cst_before = self.cst.countNodes();
+                    const sub_pat = try self.parsePattern(is_binding_slot);
+                    try payload_pats.append(self.ast.allocator, sub_pat.asInt());
+
+                    var opt_fix_span: ?Span = null;
+                    var opt_fix_text: ?[]const u8 = null;
+                    if (!has_shorthand_mod and !sub_pat.isNone()) {
+                        const sub_node = self.ast.getNode(sub_pat);
+                        const is_same_bind = self.cst.countNodes() == pat_cst_before + 2 and
+                            sub_node.tag == .bind_pat and
+                            !sub_node.main_token.isNone() and
+                            self.token_buffer.getToken(sub_node.main_token).kind == .ident and
+                            std.mem.eql(u8, self.getTokenLexeme(field_tok), self.getTokenLexeme(sub_node.main_token));
+                        if (is_same_bind) {
+                            const bind_span = self.getTokenSpan(sub_node.main_token);
+                            const cand_span = Span.init(self.file_id, field_span.end_byte, bind_span.end_byte);
+                            if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                                opt_fix_span = cand_span;
+                                opt_fix_text = "";
+                            }
+                        } else if (sub_node.tag != .pattern_hole) {
+                            const replace_end = @max(eq_span.end_byte, pat_first_span.start_byte);
+                            const cand_span = Span.init(self.file_id, field_span.end_byte, replace_end);
+                            if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                                opt_fix_span = cand_span;
+                                opt_fix_text = ": ";
+                            }
+                        }
+                    }
+                    try self.emitDiagnosticWithFix(
+                        .e0266_eq_in_struct_literal_or_pattern,
+                        eq_span,
+                        "struct and enum-variant patterns use `:` for field bindings (`{ field: pat }` or `{ field }`), not `=`",
+                        "invalid `=` in struct/variant pattern; use `:` or field shorthand",
+                        opt_fix_span,
+                        opt_fix_text,
+                        "rewrite struct pattern field binding with `:` or shorthand",
+                    );
                 } else {
                     const bind_node = try self.ast.appendNodeWithCst(.{
                         .tag = .bind_pat,
@@ -13540,6 +13777,7 @@ pub const Parser = struct {
                 },
                 .kw_const,
                 .kw_own,
+                .underscore,
                 .tilde,
                 .kw_fn,
                 .kw_unsafe,
@@ -13879,7 +14117,7 @@ pub const Parser = struct {
     }
 
     /// Returns `true` if `src[lo..hi)` contains any `//`, `/|`, `/#`, or `/*` comment marker.
-    fn hasCommentMarkerInSlice(src: []const u8, lo: u32, hi: u32) bool {
+    pub fn hasCommentMarkerInSlice(src: []const u8, lo: u32, hi: u32) bool {
         const clamped_hi = @min(@as(usize, hi), src.len);
         var idx = @min(@as(usize, lo), clamped_hi);
         while (idx + 1 < clamped_hi) : (idx += 1) {
@@ -14292,14 +14530,70 @@ pub const Parser = struct {
         return pipe_span.end_byte == gt_span.start_byte;
     }
 
-    /// Returns `true` if `{` at `peek(0)` starts a `StructLiteral` (`{}`, `{ ..x }`, `{ a: 1 }`, `{ a, }`).
+    /// Returns `true` if `peek(start_off)` (immediately after `{ ident =`) scans a recovered `=`-separated struct literal (`E0266`).
+    fn isRecoveredEqStructLiteralBodyAt(self: *const Parser, start_off: usize) bool {
+        var scan_off: usize = start_off;
+        var delim_depth: u32 = 0;
+        var steps: usize = 0;
+        while (steps < 128) : (steps += 1) {
+            const cur_kind = self.peekKindNth(scan_off);
+            if (cur_kind == .eof) return false;
+            if (delim_depth == 0) {
+                switch (cur_kind) {
+                    .rbrace => return true,
+                    .comma => {
+                        const after_comma = self.peekKindNth(scan_off + 1);
+                        if (after_comma == .rbrace or after_comma == .dotdot) return true;
+                        if (isIdentifierKind(after_comma)) {
+                            const second_after = self.peekKindNth(scan_off + 2);
+                            return second_after == .colon or
+                                second_after == .eq or
+                                second_after == .comma or
+                                second_after == .rbrace;
+                        }
+                        return false;
+                    },
+                    .semi,
+                    .kw_let,
+                    .kw_var,
+                    .kw_return,
+                    .kw_defer,
+                    .kw_errdefer,
+                    .kw_break,
+                    .kw_continue,
+                    .kw_yield,
+                    .kw_while,
+                    .kw_for,
+                    .kw_loop,
+                    .kw_with,
+                    => return false,
+                    else => {},
+                }
+            }
+            if (cur_kind == .lparen or cur_kind == .lbracket or cur_kind == .lbrace) {
+                delim_depth += 1;
+            } else if (cur_kind == .rparen or cur_kind == .rbracket or cur_kind == .rbrace) {
+                if (delim_depth == 0) return false;
+                delim_depth -= 1;
+            }
+            scan_off += 1;
+        }
+        return false;
+    }
+
+    /// Returns `true` if `{` at `peek(0)` starts a `StructLiteral` (`{}`, `{ ..x }`, `{ a: 1 }`, `{ a, }`, or recovered `{ a = 1 }`).
     fn isStructLiteralBrace(self: *const Parser) bool {
         if (self.peekKind() != .lbrace) return false;
         const first_inside = self.peekKindNth(1);
         if (first_inside == .rbrace or first_inside == .dotdot) return true;
         if (isIdentifierKind(first_inside)) {
             const second_inside = self.peekKindNth(2);
-            return second_inside == .colon or second_inside == .comma or second_inside == .rbrace;
+            if (second_inside == .colon or second_inside == .comma or second_inside == .rbrace) {
+                return true;
+            }
+            if (second_inside == .eq) {
+                return self.isRecoveredEqStructLiteralBodyAt(3);
+            }
         }
         return false;
     }
@@ -15444,33 +15738,160 @@ pub const Parser = struct {
             var has_arg_err = false;
             has_trailing_comma = false;
 
-            var opt_label_tok: TokenIndex = .none;
-            if (isIdentifierKind(self.peekKind()) and self.peekKindNth(1) == .colon) {
-                opt_label_tok = try self.expectIdentifierRefWithCasing(
+            if (isIdentifierKind(self.peekKind()) and self.peekKindNth(1) == .eq) {
+                const key_tok = try self.expectIdentifierRefWithCasing(
                     .ident,
                     .snake_case,
                     &has_arg_err,
-                    "expected `snake_case` named argument label",
+                    "expected `snake_case` keyword argument label",
                 );
-                _ = try self.consumeLeaf(.token_leaf, .{});
-            }
+                const key_leaf_cst: CstNodeIndex = if (self.cst.countNodes() > 0)
+                    CstNodeIndex.fromInt(@intCast(self.cst.countNodes() - 1))
+                else
+                    arg_cst;
+                const eq_tok = try self.consumeLeaf(.token_leaf, .{});
 
-            const arg_expr = try self.parseExpr(true);
-            if (self.ast.getNode(arg_expr).tag == .expr_hole) {
+                if (self.peekKind() == .comma or self.peekKind() == .rparen) {
+                    if (has_arg_err) has_error.* = true;
+                    self.cst.finishNode(arg_cst, .{ .has_error = has_arg_err });
+                    const val_expr = try self.ast.appendNodeWithCst(.{
+                        .tag = .ident_expr,
+                        .main_token = key_tok,
+                        .lhs = .NONE,
+                        .rhs = .NONE,
+                    }, key_leaf_cst);
+                    const named_node = try self.ast.appendNodeWithCst(.{
+                        .tag = .named_arg,
+                        .main_token = key_tok,
+                        .lhs = PackedOperand.initNode(val_expr),
+                        .rhs = PackedOperand.initToken(eq_tok),
+                    }, arg_cst);
+                    try arg_nodes.append(self.ast.allocator, named_node.asInt());
+                } else if (self.isBareWalrusAt(0)) {
+                    has_arg_err = true;
+                    const val_start_byte = self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte;
+                    const val_expr = try self.parseBareWalrusExpr();
+                    const val_end_byte = self.prevNonCarrierTokenEndByte(val_start_byte);
+                    const val_span = Span.init(self.file_id, val_start_byte, @max(val_start_byte, val_end_byte));
+                    const opt_wrap: ?[]const u8 = if (self.diagnostic_sink) |sink|
+                        (if (self.isCompleteBareWalrusForWrapFix(val_expr) and
+                            val_start_byte < val_end_byte and
+                            @as(usize, val_end_byte) <= self.source.len and
+                            !hasCommentMarkerInSlice(self.source, val_start_byte, val_end_byte))
+                            try std.fmt.allocPrint(
+                                sink.arena.asAllocator(),
+                                "({s})",
+                                .{self.source[val_start_byte..val_end_byte]},
+                            )
+                        else
+                            null)
+                    else
+                        null;
+                    try self.emitDiagnosticWithFix(
+                        .e0265_invalid_call_or_attr_kw_arg,
+                        val_span,
+                        "`:=` binding inside a `key=…` keyword argument must be parenthesized (`key=(name := expr)`)",
+                        "wrap `:=` binding in parentheses",
+                        if (opt_wrap != null) val_span else null,
+                        opt_wrap,
+                        "parenthesize `:=` binding inside keyword argument",
+                    );
+                    has_error.* = true;
+                    self.cst.finishNode(arg_cst, .{ .has_error = true });
+                    const named_node = try self.ast.appendNodeWithCst(.{
+                        .tag = .named_arg,
+                        .main_token = key_tok,
+                        .lhs = PackedOperand.initNode(val_expr),
+                        .rhs = PackedOperand.initToken(eq_tok),
+                    }, arg_cst);
+                    try arg_nodes.append(self.ast.allocator, named_node.asInt());
+                } else {
+                    const arg_expr = try self.parseExpr(true);
+                    if (self.ast.getNode(arg_expr).tag == .expr_hole) {
+                        has_arg_err = true;
+                        is_incomplete_out.* = true;
+                    }
+                    if (has_arg_err) has_error.* = true;
+                    self.cst.finishNode(arg_cst, .{ .has_error = has_arg_err });
+                    const named_node = try self.ast.appendNodeWithCst(.{
+                        .tag = .named_arg,
+                        .main_token = key_tok,
+                        .lhs = PackedOperand.initNode(arg_expr),
+                        .rhs = PackedOperand.initToken(eq_tok),
+                    }, arg_cst);
+                    try arg_nodes.append(self.ast.allocator, named_node.asInt());
+                }
+            } else if (isIdentifierKind(self.peekKind()) and
+                self.peekKindNth(1) == .colon and
+                !self.isBareWalrusAt(0))
+            {
                 has_arg_err = true;
-                is_incomplete_out.* = true;
-            }
-            if (has_arg_err) has_error.* = true;
-            self.cst.finishNode(arg_cst, .{ .has_error = has_arg_err });
+                const key_tok = try self.expectIdentifierRefWithCasing(
+                    .ident,
+                    .snake_case,
+                    &has_arg_err,
+                    "expected `snake_case` keyword argument label",
+                );
+                const colon_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                const key_span = self.getTokenSpan(key_tok);
+                const colon_span = self.getTokenSpan(colon_tok);
+                const val_first_span = self.getTokenSpan(self.peekTokenIndexNth(0));
+                const expr_cst_before = self.cst.countNodes();
+                const arg_expr = try self.parseExpr(true);
+                const arg_node = self.ast.getNode(arg_expr);
+                if (arg_node.tag == .expr_hole) {
+                    is_incomplete_out.* = true;
+                }
 
-            if (!opt_label_tok.isNone()) {
+                var opt_fix_span: ?Span = null;
+                var opt_fix_text: ?[]const u8 = null;
+                const is_same_ident = self.cst.countNodes() == expr_cst_before + 1 and
+                    arg_node.tag == .ident_expr and
+                    !arg_node.main_token.isNone() and
+                    self.token_buffer.getToken(arg_node.main_token).kind != .at and
+                    std.mem.eql(u8, self.getTokenLexeme(key_tok), self.getTokenLexeme(arg_node.main_token));
+                if (is_same_ident) {
+                    const val_span = self.getTokenSpan(arg_node.main_token);
+                    const cand_span = Span.init(self.file_id, key_span.end_byte, val_span.end_byte);
+                    if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                        opt_fix_span = cand_span;
+                        opt_fix_text = "=";
+                    }
+                } else if (arg_node.tag != .expr_hole) {
+                    const replace_end = @max(colon_span.end_byte, val_first_span.start_byte);
+                    const cand_span = Span.init(self.file_id, key_span.end_byte, replace_end);
+                    if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                        opt_fix_span = cand_span;
+                        opt_fix_text = "=";
+                    }
+                }
+                try self.emitDiagnosticWithFix(
+                    .e0265_invalid_call_or_attr_kw_arg,
+                    colon_span,
+                    "call keyword arguments use `=` (`key=val` or punned `key=`), not `:`",
+                    "retired `:` in call keyword argument; write `=`",
+                    opt_fix_span,
+                    opt_fix_text,
+                    if (is_same_ident) "rewrite as punned `key=`" else "replace `:` with `=`",
+                );
+
+                has_error.* = true;
+                self.cst.finishNode(arg_cst, .{ .has_error = true });
                 const named_node = try self.ast.appendNodeWithCst(.{
                     .tag = .named_arg,
-                    .main_token = opt_label_tok,
+                    .main_token = key_tok,
                     .lhs = PackedOperand.initNode(arg_expr),
+                    .rhs = PackedOperand.initToken(colon_tok),
                 }, arg_cst);
                 try arg_nodes.append(self.ast.allocator, named_node.asInt());
             } else {
+                const arg_expr = try self.parseExpr(true);
+                if (self.ast.getNode(arg_expr).tag == .expr_hole) {
+                    has_arg_err = true;
+                    is_incomplete_out.* = true;
+                }
+                if (has_arg_err) has_error.* = true;
+                self.cst.finishNode(arg_cst, .{ .has_error = has_arg_err });
                 try arg_nodes.append(self.ast.allocator, arg_expr.asInt());
             }
 
@@ -16221,18 +16642,28 @@ pub const Parser = struct {
                 var elem_nodes: std.ArrayList(u32) = .empty;
                 defer elem_nodes.deinit(self.ast.allocator);
 
+                var is_repeat_with_close = false;
                 if (self.peekKind() != .rbracket and
                     self.peekKind() != .rbrace and
                     self.peekKind() != .eof)
                 {
+                    const elem_first_span = self.getTokenSpan(self.peekTokenIndexNth(0));
                     try elem_nodes.append(self.ast.allocator, (try self.parseExpr(true)).asInt());
 
                     if (self.peekKind() == .semi) {
-                        _ = try self.consumeLeaf(.token_leaf, .{});
-                        try elem_nodes.append(
-                            self.ast.allocator,
-                            (try self.parseExpr(true)).asInt(),
+                        is_repeat_with_close = true;
+                        const elem_end_byte = self.prevNonCarrierTokenEndByte(elem_first_span.start_byte);
+                        const semi_tok = try self.consumeLeaf(.token_leaf, .{});
+                        const len_node = try self.parseArrayLenSpecWithMultiDimCheck(
+                            open_bracket,
+                            elem_first_span.start_byte,
+                            elem_end_byte,
+                            semi_tok,
+                            true,
+                            "expected `]` to close array literal",
+                            &has_err,
                         );
+                        try elem_nodes.append(self.ast.allocator, len_node.asInt());
                     } else {
                         while (self.peekKind() == .comma) {
                             _ = try self.consumeLeaf(.token_leaf, .{});
@@ -16249,12 +16680,14 @@ pub const Parser = struct {
                         }
                     }
                 }
-                try self.expectClosingDelimiter(
-                    .rbracket,
-                    open_bracket,
-                    &has_err,
-                    "expected `]` to close array literal",
-                );
+                if (!is_repeat_with_close) {
+                    try self.expectClosingDelimiter(
+                        .rbracket,
+                        open_bracket,
+                        &has_err,
+                        "expected `]` to close array literal",
+                    );
+                }
                 self.cst.finishNode(arr_cst, .{ .has_error = has_err });
                 self.has_last_expr_block_body = false;
 
@@ -16552,6 +16985,29 @@ pub const Parser = struct {
         }, walrus_cst);
     }
 
+    /// Returns `true` when `expr_id` is an error-free `.walrus_expr` with a non-hole RHS initializer (`[MED-3]`).
+    fn isCompleteBareWalrusForWrapFix(self: *const Parser, expr_id: NodeIndex) bool {
+        if (expr_id.isNone() or expr_id.asInt() >= self.ast.countNodes()) return false;
+        const w_cst = self.ast.getCstOrigin(expr_id);
+        if (!w_cst.isNone() and w_cst.asInt() < self.cst.countNodes() and self.cst.getNode(w_cst).flags.has_error) {
+            return false;
+        }
+        const w_node = self.ast.getNode(expr_id);
+        if (w_node.tag != .walrus_expr or w_node.rhs.tag != .extra) return false;
+        if (w_node.rhs.payload + 3 > self.ast.extra_data.items.len) return false;
+        const w_extra = self.ast.getExtraSlice(ExtraIndex.fromInt(w_node.rhs.payload), 3);
+        const init_id = NodeIndex.fromInt(w_extra[2]);
+        if (init_id.isNone() or init_id.asInt() >= self.ast.countNodes()) return false;
+        if (self.ast.getNode(init_id).tag == .expr_hole) return false;
+        const init_cst = self.ast.getCstOrigin(init_id);
+        if (!init_cst.isNone() and init_cst.asInt() < self.cst.countNodes() and
+            self.cst.getNode(init_cst).flags.has_error)
+        {
+            return false;
+        }
+        return true;
+    }
+
     /// Parses a standalone `f"…"` interpolation hole expression (allowing bare top-level `[var] x [: T] := expr`, `SW-035`).
     pub fn parseFmtHoleExpr(self: *Parser) anyerror!NodeIndex {
         const cst_start = self.cst.countNodes();
@@ -16768,6 +17224,151 @@ pub const Parser = struct {
             cur += sub_len;
         }
         return false;
+    }
+
+    /// Parses one `ArrayLenSpec` (`"_" | Expr`), returning its AST `NodeIndex` and source byte span.
+    fn parseSingleArrayLenSpec(
+        self: *Parser,
+        semi_tok: TokenIndex,
+        allow_struct_lit_in_expr: bool,
+        out_span: *Span,
+        has_dim_err: *bool,
+    ) anyerror!NodeIndex {
+        if (self.peekKind() == .underscore and
+            (self.peekKindNth(1) == .rbracket or self.peekKindNth(1) == .comma))
+        {
+            const us_tok = try self.consumeLeaf(.token_leaf, .{});
+            const leaf_cst = CstNodeIndex.fromInt(@intCast(self.cst.countNodes() - 1));
+            out_span.* = self.getTokenSpan(us_tok);
+            return self.ast.appendNodeWithCst(.{
+                .tag = .type_hole,
+                .main_token = us_tok,
+                .lhs = PackedOperand.initToken(us_tok),
+                .rhs = PackedOperand.initToken(semi_tok),
+            }, leaf_cst);
+        }
+        const dim_start_byte = self.getTokenSpan(self.peekTokenIndexNth(0)).start_byte;
+        const dim_node = try self.parseExpr(allow_struct_lit_in_expr);
+        if (self.ast.getNode(dim_node).tag == .expr_hole) {
+            has_dim_err.* = true;
+        }
+        const dim_end_byte = self.prevNonCarrierTokenEndByte(dim_start_byte);
+        out_span.* = Span.init(self.file_id, dim_start_byte, @max(dim_start_byte, dim_end_byte));
+        return dim_node;
+    }
+
+    /// Parses `ArrayLenSpec` after `;`, diagnosing multi-dimensional comma `[Elem; D1, D2]` (`E0267`) and consuming `]`.
+    fn parseArrayLenSpecWithMultiDimCheck(
+        self: *Parser,
+        open_bracket: TokenIndex,
+        elem_start_byte: u32,
+        elem_end_byte: u32,
+        semi_tok: TokenIndex,
+        allow_struct_lit_in_expr: bool,
+        close_err_msg: []const u8,
+        has_err: *bool,
+    ) anyerror!NodeIndex {
+        var has_dim_err = false;
+        var first_dim_span: Span = Span.ZERO;
+        const first_len_node = try self.parseSingleArrayLenSpec(
+            semi_tok,
+            allow_struct_lit_in_expr,
+            &first_dim_span,
+            &has_dim_err,
+        );
+
+        var dim_spans: std.ArrayListUnmanaged(Span) = .empty;
+        defer dim_spans.deinit(self.ast.allocator);
+        try dim_spans.append(self.ast.allocator, first_dim_span);
+
+        while (self.peekKind() == .comma) {
+            _ = try self.consumeLeaf(.token_leaf, .{});
+            if (self.peekKind() == .rbracket or
+                self.peekKind() == .rbrace or
+                self.peekKind() == .eof)
+            {
+                break;
+            }
+            var extra_dim_span: Span = Span.ZERO;
+            _ = try self.parseSingleArrayLenSpec(
+                semi_tok,
+                allow_struct_lit_in_expr,
+                &extra_dim_span,
+                &has_dim_err,
+            );
+            try dim_spans.append(self.ast.allocator, extra_dim_span);
+        }
+
+        const close_tok = self.peekTokenIndexNth(0);
+        const has_real_close = self.peekKind() == .rbracket and !self.peekNth(0).flags.is_synthesized;
+        var has_close_err = false;
+        try self.expectClosingDelimiter(
+            .rbracket,
+            open_bracket,
+            &has_close_err,
+            close_err_msg,
+        );
+        if (has_close_err or has_dim_err) has_err.* = true;
+
+        if (dim_spans.items.len >= 2) {
+            has_err.* = true;
+            const open_span = self.getTokenSpan(open_bracket);
+            const last_dim_span = dim_spans.items[dim_spans.items.len - 1];
+            const dims_diag_span = Span.init(self.file_id, first_dim_span.start_byte, last_dim_span.end_byte);
+            var opt_fix_span: ?Span = null;
+            var opt_rewrite: ?[]const u8 = null;
+
+            if (has_real_close and
+                !has_close_err and
+                !has_dim_err and
+                self.diagnostic_sink != null and
+                elem_start_byte < elem_end_byte and
+                @as(usize, elem_end_byte) <= self.source.len)
+            {
+                const close_span = self.getTokenSpan(close_tok);
+                const full_bracket_span = Span.init(self.file_id, open_span.start_byte, close_span.end_byte);
+                var all_dims_valid = !hasCommentMarkerInSlice(
+                    self.source,
+                    full_bracket_span.start_byte,
+                    full_bracket_span.end_byte,
+                );
+                for (dim_spans.items) |dim_sp| {
+                    if (dim_sp.start_byte >= dim_sp.end_byte or
+                        @as(usize, dim_sp.end_byte) > self.source.len)
+                    {
+                        all_dims_valid = false;
+                    }
+                }
+                if (all_dims_valid) {
+                    const arena_alloc = self.diagnostic_sink.?.arena.asAllocator();
+                    var rewrite_buf: std.ArrayListUnmanaged(u8) = .empty;
+                    try rewrite_buf.appendNTimes(arena_alloc, '[', dim_spans.items.len);
+                    try rewrite_buf.appendSlice(arena_alloc, self.source[elem_start_byte..elem_end_byte]);
+                    var rev_idx: usize = dim_spans.items.len;
+                    while (rev_idx > 0) {
+                        rev_idx -= 1;
+                        const dim_sp = dim_spans.items[rev_idx];
+                        try rewrite_buf.appendSlice(arena_alloc, "; ");
+                        try rewrite_buf.appendSlice(arena_alloc, self.source[dim_sp.start_byte..dim_sp.end_byte]);
+                        try rewrite_buf.append(arena_alloc, ']');
+                    }
+                    opt_fix_span = full_bracket_span;
+                    opt_rewrite = rewrite_buf.items;
+                }
+            }
+
+            try self.emitDiagnosticWithFix(
+                .e0267_multidim_array_comma_len,
+                dims_diag_span,
+                "multi-dimensional fixed arrays do not use comma-separated lengths `[Elem; D1, D2]`; " ++
+                    "nest outer-to-inner as `[[Elem; D2]; D1]`",
+                "comma-separated array dimensions are not valid; nest outer-to-inner",
+                opt_fix_span,
+                opt_rewrite,
+                "rewrite as nested fixed-size array `[[Elem; D2]; D1]`",
+            );
+        }
+        return first_len_node;
     }
 
     /// Returns `true` if `array_cst` is a `[val; count]` repeat array expression with a direct `.semi` leaf.
@@ -18442,6 +19043,50 @@ pub const Parser = struct {
                             }
                         }
                     }
+                } else if (self.peekKind() == .eq) {
+                    has_field_err = true;
+                    const eq_tok = try self.consumeLeaf(.token_leaf, .{ .has_error = true });
+                    const field_span = self.getTokenSpan(field_tok);
+                    const eq_span = self.getTokenSpan(eq_tok);
+                    const val_first_span = self.getTokenSpan(self.peekTokenIndexNth(0));
+                    const expr_cst_before = self.cst.countNodes();
+                    const val_expr = try self.parseExpr(true);
+                    try field_nodes.append(self.ast.allocator, val_expr.asInt());
+
+                    var opt_fix_span: ?Span = null;
+                    var opt_fix_text: ?[]const u8 = null;
+                    if (!val_expr.isNone()) {
+                        const val_node = self.ast.getNode(val_expr);
+                        const is_same_ident = self.cst.countNodes() == expr_cst_before + 1 and
+                            val_node.tag == .ident_expr and
+                            !val_node.main_token.isNone() and
+                            self.token_buffer.getToken(val_node.main_token).kind != .at and
+                            std.mem.eql(u8, self.getTokenLexeme(field_tok), self.getTokenLexeme(val_node.main_token));
+                        if (is_same_ident) {
+                            const val_span = self.getTokenSpan(val_node.main_token);
+                            const cand_span = Span.init(self.file_id, field_span.end_byte, val_span.end_byte);
+                            if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                                opt_fix_span = cand_span;
+                                opt_fix_text = "";
+                            }
+                        } else if (val_node.tag != .expr_hole) {
+                            const replace_end = @max(eq_span.end_byte, val_first_span.start_byte);
+                            const cand_span = Span.init(self.file_id, field_span.end_byte, replace_end);
+                            if (!hasCommentMarkerInSlice(self.source, cand_span.start_byte, cand_span.end_byte)) {
+                                opt_fix_span = cand_span;
+                                opt_fix_text = ": ";
+                            }
+                        }
+                    }
+                    try self.emitDiagnosticWithFix(
+                        .e0266_eq_in_struct_literal_or_pattern,
+                        eq_span,
+                        "struct and enum-variant literals use `:` for field initializers (`{ field: val }` or `{ field }`), not `=`",
+                        "invalid `=` in struct/variant literal; use `:` or field shorthand",
+                        opt_fix_span,
+                        opt_fix_text,
+                        "rewrite struct field initializer with `:` or shorthand",
+                    );
                 } else {
                     const shorthand_node = try self.ast.appendNodeWithCst(.{
                         .tag = .ident_expr,
@@ -19849,6 +20494,12 @@ fn spliceRawLintCandidatesInPlace(
                 const codepoint_lo: u32 = @intCast(cand_item.aux_payload & 0xFFFF_FFFF);
                 const new_lit_end: u32 = @intCast(@max(0, @as(i64, old_lit_end) + byte_delta));
                 shifted.aux_payload = (@as(u64, new_lit_end) << 32) | codepoint_lo;
+            } else if (cand_item.rule_id == .non_idiomatic_syntax and
+                (cand_item.fix_kind == 10 or cand_item.fix_kind == 12))
+            {
+                if (cand_item.aux_payload != std.math.maxInt(u64)) {
+                    shifted.aux_payload = @intCast(@max(0, @as(i64, @intCast(cand_item.aux_payload)) + byte_delta));
+                }
             }
             updated.appendAssumeCapacity(shifted);
         }
@@ -20556,15 +21207,15 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\use cx/io.{IoError, Stdout};
         \\use cx/mem.Arena;
         \\const DEFAULT_BUF_CAP: usize = 65_536;
-        \\@cli_command(name: "cx-scan", version: "1.0.0")
+        \\@cli_command(name="cx-scan", version="1.0.0")
         \\pub struct ScanOptions {
-        \\    @arg(short: 'p', long: "pattern")
+        \\    @arg(short='p', long="pattern")
         \\    pub pattern: str,
-        \\    @arg(short: 'f', long: "file")
+        \\    @arg(short='f', long="file")
         \\    pub file_path: str,
-        \\    @flag(short: 'i', long: "ignore-case")
+        \\    @flag(short='i', long="ignore-case")
         \\    pub ignore_case: bool = false,
-        \\    @arg(short: 'm', long: "max-matches")
+        \\    @arg(short='m', long="max-matches")
         \\    pub max_matches: usize = 1_000,
         \\}
         \\pub struct ScanStats {
@@ -20653,7 +21304,7 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\        .DatabaseError(_) => Response.status(StatusCode.InternalServerError),
         \\    };
         \\}
-        \\@route(method: "POST", path: "/v1/users")
+        \\@route(method="POST", path="/v1/users")
         \\pub async fn create_user(req: &mut Request, pool: &PgPool): Json[CreateUserResp] ! ApiError {
         \\    let body_bytes = req.read_body_bounded(MAX_BODY_BYTES).await?;
         \\    let payload = Json.parse[CreateUserReq](body_bytes)
@@ -20747,29 +21398,29 @@ test "test_parser_all_four_dr21_domain_showcases_zero_errors" {
         \\        };
         \\    });
         \\    let is_critical = Computed.new(|| latest_cpu.get() >= threshold_pct);
-        \\    return Card(padding: 16, border_color: theme.border_subtle) {
-        \\        Row(justify: .SpaceBetween, align: .Center) {
-        \\            Text(value: f"Node: {node_name}", weight: .Bold, size: 18);
+        \\    return Card(padding=16, border_color=theme.border_subtle) {
+        \\        Row(justify=.SpaceBetween, align=.Center) {
+        \\            Text(value=f"Node: {node_name}", weight=.Bold, size=18);
         \\            if is_critical.get() {
-        \\                Badge(label: "CRITICAL", color: Color.Red);
+        \\                Badge(label="CRITICAL", color=Color.Red);
         \\            } else {
-        \\                Badge(label: "HEALTHY", color: Color.Emerald);
+        \\                Badge(label="HEALTHY", color=Color.Emerald);
         \\            }
         \\        }
-        \\        Column(gap: 12) {
+        \\        Column(gap=12) {
         \\            ProgressBar(
-        \\                value: latest_cpu.get(),
-        \\                max: 100.0,
-        \\                tint: if is_critical.get() => Color.Red else Color.Cyan,
+        \\                value=latest_cpu.get(),
+        \\                max=100.0,
+        \\                tint=if is_critical.get() => Color.Red else Color.Cyan,
         \\            );
-        \\            Row(gap: 8) {
+        \\            Row(gap=8) {
         \\                Button(
-        \\                    label: if is_paused => "Resume Stream" else "Pause Stream",
-        \\                    on_click: || { is_paused = not is_paused; },
+        \\                    label=if is_paused => "Resume Stream" else "Pause Stream",
+        \\                    on_click=|| { is_paused = not is_paused; },
         \\                );
         \\                Button(
-        \\                    label: "Reset Alert (+5%)",
-        \\                    on_click: || { threshold_pct += 5.0; },
+        \\                    label="Reset Alert (+5%)",
+        \\                    on_click=|| { threshold_pct += 5.0; },
         \\                );
         \\            }
         \\        }
@@ -21207,8 +21858,8 @@ test "test_parser_red_team_adversarial_regressions_rt01_to_rt07" {
         &ast_arena,
     );
 
-    // [6] `RT-07` – Generic & standard call with empty trailing view block `Card[u32](padding: 16) {}`:
-    const rt07_src = "fn render() { Card[u32](padding: 16) {} Row(gap: 8) {} }\n";
+    // [6] `RT-07` – Generic & standard call with empty trailing view block `Card[u32](padding=16) {}`:
+    const rt07_src = "fn render() { Card[u32](padding=16) {} Row(gap=8) {} }\n";
     sink.diagnostics.clearRetainingCapacity();
     sink.error_count = 0;
     sink.warning_count = 0;
@@ -21343,7 +21994,7 @@ test "test_parser_dr21_surface_elevations_contracts_and_diagnostics" {
         \\        let rest = items[1..];
         \\        let full = items[..];
         \\        let dyn_call = table[ColumnKey.Primary](tail[$-1]);
-        \\        let piped = add_scaled(items[0], scale: 3, pred: |val| val > 0);
+        \\        let piped = add_scaled(items[0], scale=3, pred=|val| val > 0);
         \\        let found = ^search for &item, idx in items {
         \\            if item.* == piped {
         \\                break ^search idx as i32;
@@ -21654,7 +22305,7 @@ test "test_parser_dr22_canonical_showcases_types_elevations_and_autofixes" {
     // [2] Verify all 10 `DR-22` retired-syntax diagnostics (`E0219`–`E0228`) + autofixes:
     const retired_src =
         \\@noalloc
-        \\@cfg(os = "linux")
+        \\@cfg(os: "linux")
         \\struct LegacyStruct {
         \\    first: *const u8;
         \\    second: i32 ! u32 ! bool,
@@ -21692,7 +22343,7 @@ test "test_parser_dr22_canonical_showcases_types_elevations_and_autofixes" {
             .e0220_retired_bang_prefix => seen_codes[1] = true,
             .e0221_retired_mutability_or_param_mode => seen_codes[2] = true,
             .e0222_chained_result_type => seen_codes[3] = true,
-            .e0223_retired_attribute_eq => seen_codes[4] = true,
+            .e0223_retired_attribute_colon => seen_codes[4] = true,
             .e0224_retired_semicolon_member_sep => seen_codes[5] = true,
             .e0225_retired_noalloc_attribute => seen_codes[6] = true,
             .e0226_retired_const_raw_ptr => seen_codes[7] = true,
@@ -21743,7 +22394,7 @@ test "test_parser_extern_blocks_extern_static_and_c_casing_exemption" {
     const extern_src =
         \\@cfg(target.os == "windows")
         \\pub extern "C" {
-        \\    @link(name: "CreateFileW")
+        \\    @link(name="CreateFileW")
         \\    pub fn CreateFileW(path: *u16, access: u32): *mut opaque;
         \\    pub(pkg) fn sqlite3_open_v2(filename: *u8, pp_db: *mut *mut opaque, flags: i32, vfs: *u8): i32;
         \\    fn EVP_DigestInit_ex(ctx: *mut opaque, md_type: *opaque, impl_ptr: *mut opaque): i32;
@@ -21756,7 +22407,7 @@ test "test_parser_extern_blocks_extern_static_and_c_casing_exemption" {
         \\    fn free(ptr: *mut opaque);
         \\}
         \\
-        \\@link(section: ".bss")
+        \\@link(section=".bss")
         \\pub(super) extern "C" var __errno_location_cache: *mut i32;
         \\extern "C" fn WSAStartup(version_req: u16, data_out: *mut opaque): i32;
     ;
@@ -22120,8 +22771,8 @@ test "test_parser_depth_caps_precede_extern_attrs_and_incremental_w0201_parity" 
     const precede_extern_src =
         "fn check_expr(): i32 {\n" ++
         "    return {\n" ++
-        "        @link(name: \"cos\") extern \"C\" { fn c_cos(val: f64): f64; }\n" ++
-        "        @link(name: \"errno\") extern \"C\" var c_errno: i32;\n" ++
+        "        @link(name=\"cos\") extern \"C\" { fn c_cos(val: f64): f64; }\n" ++
+        "        @link(name=\"errno\") extern \"C\" var c_errno: i32;\n" ++
         "        1\n" ++
         "    } + 2;\n" ++
         "}\n";
@@ -22244,17 +22895,17 @@ test "test_parser_allow_non_canonical_case_and_c_scalar_aliases_suppress_w0201" 
         "pub type c_char = i8;\n" ++
         "pub type c_ulonglong = u64;\n" ++
         "pub type c_void = opaque;\n\n" ++
-        "@allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "@allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "@repr(C)\n" ++
         "pub struct sqlite3_stmt {\n" ++
         "    pub pVm: i32,\n" ++
         "}\n\n" ++
         "pub struct SqliteRow {\n" ++
-        "    @allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "    @allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "    pub nCol: c_char,\n" ++
         "}\n\n" ++
         "impl sqlite3_stmt {\n" ++
-        "    @allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "    @allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "    pub fn isReady(&self): bool {\n" ++
         "        return self.pVm == 1;\n" ++
         "    }\n" ++
@@ -22270,17 +22921,17 @@ test "test_parser_allow_non_canonical_case_and_c_scalar_aliases_suppress_w0201" 
         "pub type c_char = i8;\n" ++
         "pub type c_ulonglong = u64;\n" ++
         "pub type c_void = opaque;\n\n" ++
-        "@allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "@allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "@repr(C)\n" ++
         "pub struct sqlite3_stmt {\n" ++
         "    pub pVm: i32,\n" ++
         "}\n\n" ++
         "pub struct SqliteRow {\n" ++
-        "    @allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "    @allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "    pub nCol: c_char,\n" ++
         "}\n\n" ++
         "impl sqlite3_stmt {\n" ++
-        "    @allow(non-canonical-case, reason: \"C FFI binding\")\n" ++
+        "    @allow(non-canonical-case, reason=\"C FFI binding\")\n" ++
         "    pub fn isReady(&self): bool {\n" ++
         "        return self.pVm == 1;\n" ++
         "    }\n" ++
@@ -22766,21 +23417,21 @@ test "test_dr25_attributed_stmt_block_match_arm_and_lint_selector_e0240" {
 
     // [1] Valid `{ Attribute }` on `Stmt` (`return`, assignment, call), expression `Block`, and `MatchArm`:
     const valid_src =
-        \\@expect(single-char-ident, W0408, reason: "matrix loop")
+        \\@expect(single-char-ident, W0408, reason="matrix loop")
         \\pub fn eval_step(flag: bool, code: i32): i32 {
-        \\    var acc: i32 = @expect(non-idiomatic-syntax, reason: "block expr") {
+        \\    var acc: i32 = @expect(non-idiomatic-syntax, reason="block expr") {
         \\        let inner = 10;
         \\        inner + 5
         \\    };
-        \\    @expect(manual-assign-or-swap, reason: "stmt assign")
+        \\    @expect(manual-assign-or-swap, reason="stmt assign")
         \\    acc = acc + 1;
         \\    let matched = match code {
-        \\        @expect(unreachable-pattern, reason: "match arm")
+        \\        @expect(unreachable-pattern, reason="match arm")
         \\        0 => 100,
-        \\        _ => @expect(non-idiomatic-syntax, reason: "arm block") unsafe { acc },
+        \\        _ => @expect(non-idiomatic-syntax, reason="arm block") unsafe { acc },
         \\    };
         \\    if @default_init[bool]() {
-        \\        @expect(needless-trailing-return, reason: "early return")
+        \\        @expect(needless-trailing-return, reason="early return")
         \\        return matched;
         \\    }
         \\    return matched;

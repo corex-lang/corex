@@ -439,7 +439,7 @@ test "test_snapshot_parser_cst_and_ast_tree" {
     const sample_source =
         "/# Parser CST & AST snapshot showcase.\n\n" ++
         "/| Aligned generic metric wrapper.\n" ++
-        "@repr(C, align: 8)\n" ++
+        "@repr(C, align=8)\n" ++
         "pub struct Metric[T] {\n" ++
         "    /| Wrapped metric payload.\n" ++
         "    pub val: T,\n" ++
@@ -452,8 +452,8 @@ test "test_snapshot_parser_cst_and_ast_tree" {
         "        0 => \"idle\",\n" ++
         "        _ => f\"active:{score}\",\n" ++
         "    };\n" ++
-        "    return Card(padding: if score > 0 => 16 else 8) {\n" ++
-        "        Text(value: label);\n" ++
+        "    return Card(padding=if score > 0 => 16 else 8) {\n" ++
+        "        Text(value=label);\n" ++
         "    };\n" ++
         "}\n";
 
@@ -580,7 +580,7 @@ test "test_snapshot_fmt_showcases" {
         "const SQL_FILTER: str = \"meta != '{}'\";\n" ++
         "/| Aligned metric wrapper.\n" ++
         "@derive(Copy, Debug)\n" ++
-        "@repr(zero_pad: true, align: 8, C)\n" ++
+        "@repr(zero_pad=true, align=8, C)\n" ++
         "pub struct Metric[T] {\n" ++
         "    pub val: T,\n" ++
         "}\n" ++
@@ -606,8 +606,8 @@ test "test_snapshot_fmt_showcases" {
         "        0 => \"idle\",\n" ++
         "        _ => \"active\",\n" ++
         "    };\n" ++
-        "    return Card(padding: if (score > 0) => 16 else 8) {\n" ++
-        "        Text(value: label, detail: summary);\n" ++
+        "    return Card(padding=if (score > 0) => 16 else 8) {\n" ++
+        "        Text(value=label, detail=summary);\n" ++
         "    };\n" ++
         "}\n";
 
@@ -1930,7 +1930,7 @@ test "test_snapshot_phase7_codegen_c_and_llvm_showcase" {
 
     const showcase_src =
         "/# Phase 7 Tier A (`-ofmt=c`) & Tier B (`LLVM`) Golden Codegen Showcase\n" ++
-        "@repr(C, zero_pad: true)\n" ++
+        "@repr(C, zero_pad=true)\n" ++
         "pub struct PacketHeader {\n" ++
         "    pub kind_tag: u8,\n" ++
         "    pub payload_len: u32,\n" ++

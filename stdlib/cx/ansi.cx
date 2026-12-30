@@ -74,7 +74,7 @@ pub enum TermColorKind: u8 {
 }
 
 /| Exact 4-byte (`align 4`) terminal color slot (`IntoBytes`) supporting default, indexed, and TrueColor modes.
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
 pub struct TermColor {
     /| Color encoding family (`Default`, `Ansi16`, `Ansi256`, or `Rgb`).
     pub kind: TermColorKind = .Default,
@@ -158,7 +158,7 @@ pub bit_field ResetMask: u16 {
 }
 
 /| Exact 16-byte (`align 4`) `Copy` terminal style (`IntoBytes`, `2 x u64` registers).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Hash, Clone, Debug, Default)
 pub struct Style {
     /| Foreground text color (`4 B`).
     pub fg: TermColor = TermColor.DEFAULT,
@@ -173,7 +173,7 @@ pub struct Style {
 }
 
 /| Fixed 132-byte (`8 * 16 B` frames + `4 B` depth/overflow state) inline stack tracking nested SGR scopes.
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct StyleStack {
     /| Inline stack of merged active [Style] frames (`0..MAX_STYLE_STACK_DEPTH`).
     pub frames: [Style; 8] = [Style.PLAIN; 8],
@@ -186,7 +186,7 @@ pub struct StyleStack {
 }
 
 /| Exact 12-byte (`align 2`, `zero_pad`) detected terminal capability snapshot (`W0413` value-passed).
-@repr(C, align: 2, zero_pad: true) @derive(Copy, Equatable, Clone, Debug, Default)
+@repr(C, align=2, zero_pad=true) @derive(Copy, Equatable, Clone, Debug, Default)
 pub struct TermCaps {
     /| Maximum active color-depth tier (`.None` when `NO_COLOR`, `TERM=dumb`, or `--color=never`).
     pub color_depth: ColorDepth = .None,
@@ -339,7 +339,7 @@ pub struct SyncUpdateGuard {
 }
 
 /| `@linear` guard restoring POSIX `termios` (`60 B` Linux / `72 B` Darwin) or Win32 Console modes on `.restore()`.
-@repr(C, align: 8) @linear
+@repr(C, align=8) @linear
 pub struct RawModeGuard {
     /| POSIX file descriptor (`0`) or raw Win32 input `HANDLE` address.
     fd_or_handle: usize,
@@ -370,7 +370,7 @@ struct OsConsoleProbe {
 }
 
 /| Per-sink scoped formatting state inside thread-local `AnsiFmtTlsState` (`176 B` on 64-bit, `160 B` on `wasm32`).
-@repr(C, align: 8) @derive(Copy, Clone)
+@repr(C, align=8) @derive(Copy, Clone)
 struct AnsiSinkSlot {
     /| Stack or heap address of the active `FmtWriter` identifying this sink (`0` when free).
     sink_addr: usize,
@@ -391,7 +391,7 @@ struct AnsiSinkSlot {
 }
 
 /| Zero-initialized thread-local ANSI formatting state anchored at `@tls_alloc_state() + 408` (`384 B` on 64-bit).
-@repr(C, align: 8)
+@repr(C, align=8)
 struct AnsiFmtTlsState {
     /| Two re-entrant formatting slots supporting nested `String.fmt` inside `Writer.print`.
     slots: [AnsiSinkSlot; 2],
@@ -450,7 +450,7 @@ fn slice_b(buf: &[u8], start: usize, end: usize, /): &[u8] =>
 
 /| Returns `true` when `haystack` contains `needle` (ASCII case-insensitive).
 fn has_ascii_ignore_case(haystack: str, needle: str, /): bool =>
-    haystack.contains(needle, ignore_ascii_case: true);
+    haystack.contains(needle, ignore_ascii_case=true);
 
 /| Parses leading `"<major>.<minor>"` version numbers from `$TERM_PROGRAM_VERSION` (e.g., `"3.7a"` -> `(3, 7)`).
 fn parse_major_minor_version(ver_text: str, /): (u16, u16) {
@@ -716,7 +716,7 @@ fn emit_sgr_transition_buf(
 }
 
 /| Writes the minimal SGR transition from `prev` to `next` directly into a `FmtWriter`.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 fn emit_sgr_to_fmt_writer(
     out: &mut FmtWriter,
     prev: Style,
@@ -733,7 +733,7 @@ fn emit_sgr_to_fmt_writer(
 }
 
 /| Returns a mutable pointer to thread-local `AnsiFmtTlsState` at `@tls_alloc_state() + 408` (`.null` if unavailable).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn ansi_fmt_tls_ptr(): *mut AnsiFmtTlsState {
     let base_raw: *mut u8 = @tls_alloc_state().cast[u8]();
     if base_raw.is_null() {
@@ -745,7 +745,7 @@ fn ansi_fmt_tls_ptr(): *mut AnsiFmtTlsState {
 }
 
 /| Reads `(active_stdio_fmt_ctx, active_stdio_fd)` published by `io.cx` at `@tls_alloc_state() + 392..401`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn read_active_stdio_fmt_tls(): (*mut opaque, u8) {
     let base_raw: *mut u8 = @tls_alloc_state().cast[u8]();
     if base_raw.is_null() {
@@ -761,7 +761,7 @@ fn read_active_stdio_fmt_tls(): (*mut opaque, u8) {
 }
 
 /| Resolves the 3-tier [TermCaps] for `(sink_addr, sink_ctx_addr)` without mutating or claiming a formatting slot.
-@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
 fn resolve_unpinned_caps_for_ctx(
     tls: &mut AnsiFmtTlsState,
     sink_addr: usize,
@@ -791,7 +791,7 @@ fn resolve_unpinned_caps_for_ctx(
 }
 
 /| Finds an existing `AnsiSinkSlot` matching `sink_addr`, or claims a free slot (`2` = exhausted).
-@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
 fn acquire_fmt_sink_slot(
     tls: &mut AnsiFmtTlsState,
     sink_addr: usize,
@@ -827,7 +827,7 @@ fn acquire_fmt_sink_slot(
 }
 
 /| Reconstructs the active outer `OSC 8` URI stored inside `slot` (valid strictly while `osc8_depth >= 1`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn slot_outer_uri(slot: &AnsiSinkSlot, /): str {
     if slot.outer_uri_ptr.is_null() or slot.outer_uri_len == 0_usize {
         return "";
@@ -948,7 +948,7 @@ fn osc_safe_scalar_step(bytes: &[u8], idx: usize, /): (usize, bool) {
 }
 
 /| Streams sanitized `OSC 8` hyperlink open/restore sequence `\x1b]8;;<uri>\x1b\\` into `out` (stripping C0, C1, and bad UTF-8).
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 fn write_osc8_uri_fmt(out: &mut FmtWriter, uri: str, /): unit!FmtError {
     out.write_str("\x1b]8;;")?;
     let bytes: &[u8] = uri.as_bytes();
@@ -977,7 +977,7 @@ fn canonical_fmt_sink_key(out: &FmtWriter, /): usize {
 }
 
 /| Opens a scoped `OSC 8` + SGR `StyleStack` frame on `out` before formatting an inner `Styled` or `Hyperlink` payload.
-@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
 fn enter_ansi_fmt_scope(
     uri: str,
     style: Style,
@@ -1069,7 +1069,7 @@ fn enter_ansi_fmt_scope(
 }
 
 /| Pops a scoped `OSC 8` + SGR `StyleStack` frame opened by `enter_ansi_fmt_scope` and propagates formatting errors.
-@std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+@std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
 fn leave_ansi_fmt_scope(
     slot_idx: usize,
     caps: TermCaps,
@@ -1127,7 +1127,7 @@ fn leave_ansi_fmt_scope(
 }
 
 /| Coalescing `FmtWriter` callback flushing `512 B` stack chunks into `AnsiWriterBridge.target`.
-@std_cap_boundary(clears: [unsafe_op, may_panic])
+@std_cap_boundary(clears=[unsafe_op, may_panic])
 fn ansi_writer_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     if chunk.is_empty() or ctx.is_null() {
         return .Ok(());
@@ -1175,7 +1175,7 @@ fn ansi_writer_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
 }
 
 /| `FmtWriter` callback appending validated UTF-8/ANSI bytes into `AnsiStringBridge.target`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn ansi_string_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
     if chunk.is_empty() or ctx.is_null() {
         return .Ok(());
@@ -1207,7 +1207,7 @@ fn ansi_string_bridge_cb(ctx: *mut opaque, chunk: &[u8]): unit!FmtError {
 }
 
 /| Pins `caps` onto a thread-local `AnsiSinkSlot` keyed by `fmt_sink` address (evicting and restoring `slots[1]` at depth `>= 3`).
-@std_cap_boundary(clears: [unsafe_op, may_panic])
+@std_cap_boundary(clears=[unsafe_op, may_panic])
 fn run_pinned_fmt_write(
     fmt_sink: &mut FmtWriter,
     args: FmtArgs,
@@ -1279,7 +1279,7 @@ fn run_pinned_fmt_write(
 
 // --------------- OS Console & Raw Mode Helpers ----------------
 /| Probes `isatty(fd)` and `ioctl(fd, TIOCGWINSZ)` on Linux.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn probe_os_console(fd: i32, /): OsConsoleProbe {
     if fd < 0 {
         return OsConsoleProbe { .. };
@@ -1307,7 +1307,7 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
 }
 
 /| Probes `isatty(fd)` and `ioctl(fd, TIOCGWINSZ)` on macOS.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn probe_os_console(fd: i32, /): OsConsoleProbe {
     if fd < 0 {
         return OsConsoleProbe { .. };
@@ -1335,7 +1335,7 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
 }
 
 /| Probes Win32 console mode, idempotently enables `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`), and reads viewport size.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn probe_os_console(fd: i32, /): OsConsoleProbe {
     let std_id: u32 = match fd {
         0 => sys.windows.STD_INPUT_HANDLE,
@@ -1405,10 +1405,10 @@ fn probe_os_console(fd: i32, /): OsConsoleProbe {
 }
 
 /| Enters unbuffered raw `termios` mode on Linux, leaving `OPOST` output newline translation intact.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
     if stdin_fd < 0 {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Stat));
     }
     var orig = sys.linux.LinuxTermios { .. };
     if (
@@ -1422,8 +1422,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                 unsafe {
                     sys.linux.linux_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1465,8 +1465,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                 unsafe {
                     sys.linux.linux_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1488,7 +1488,7 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
 }
 
 /| Restores saved `LinuxTermios` and pops Kitty keyboard state on Linux.
-@cfg(target.os == "linux") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "linux") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_restore_raw_mode(
     fd_or_handle: usize,
     saved_words: &[u64; 9],
@@ -1521,8 +1521,8 @@ fn os_restore_raw_mode(
                 unsafe {
                     sys.linux.linux_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1530,10 +1530,10 @@ fn os_restore_raw_mode(
 }
 
 /| Enters unbuffered raw `DarwinTermios` (`72 B`) mode on macOS, leaving `OPOST` intact.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
     if stdin_fd < 0 {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Stat));
     }
     var orig = sys.macos.DarwinTermios { .. };
     if (
@@ -1547,8 +1547,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                 unsafe {
                     sys.macos.darwin_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1590,8 +1590,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                 unsafe {
                     sys.macos.darwin_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1613,7 +1613,7 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
 }
 
 /| Restores saved `DarwinTermios` (`72 B`) and pops Kitty keyboard state on macOS.
-@cfg(target.os == "macos") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "macos") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_restore_raw_mode(
     fd_or_handle: usize,
     saved_words: &[u64; 9],
@@ -1646,8 +1646,8 @@ fn os_restore_raw_mode(
                 unsafe {
                     sys.macos.darwin_errno_location().read()
                 },
-                domain: .PosixErrno,
-                op: .Stat,
+                domain=.PosixErrno,
+                op=.Stat,
             ),
         );
     }
@@ -1656,20 +1656,20 @@ fn os_restore_raw_mode(
 
 /| Enters Win32 raw console input mode (clearing `0x0200` `ENABLE_VIRTUAL_TERMINAL_INPUT` unless `vt_input` is `true`
 /| so `ReadConsoleInputW` delivers intact `VK_*` virtual-key events).
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeGuard!IoError {
     _ = caps;
     let std_id: u32 = match stdin_fd {
         0 => sys.windows.STD_INPUT_HANDLE,
         1 => sys.windows.STD_OUTPUT_HANDLE,
         2 => sys.windows.STD_ERROR_HANDLE,
-        _ => return .Err(IoError.from_kind(.InvalidInput, op: .Stat)),
+        _ => return .Err(IoError.from_kind(.InvalidInput, op=.Stat)),
     };
     let in_handle: *mut opaque = unsafe {
         sys.windows.win32_get_std_handle(std_id)
     };
     if in_handle.is_null() or (in_handle.addr() as% isize) == sys.windows.INVALID_HANDLE_BITS {
-        return .Err(IoError.from_kind(.InvalidInput, op: .Stat));
+        return .Err(IoError.from_kind(.InvalidInput, op=.Stat));
     }
     var orig_in_mode = 0_u32;
     if (
@@ -1685,8 +1685,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                         sys.windows.win32_get_last_error()
                     },
                 ),
-                domain: .Win32Error,
-                op: .Stat,
+                domain=.Win32Error,
+                op=.Stat,
             ),
         );
     }
@@ -1714,8 +1714,8 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
                         sys.windows.win32_get_last_error()
                     },
                 ),
-                domain: .Win32Error,
-                op: .Stat,
+                domain=.Win32Error,
+                op=.Stat,
             ),
         );
     }
@@ -1763,7 +1763,7 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
 }
 
 /| Restores saved Win32 input/output console modes on Windows.
-@cfg(target.os == "windows") @std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic])
+@cfg(target.os == "windows") @std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic])
 fn os_restore_raw_mode(
     fd_or_handle: usize,
     saved_words: &[u64; 9],
@@ -1797,8 +1797,8 @@ fn os_restore_raw_mode(
                         sys.windows.win32_get_last_error()
                     },
                 ),
-                domain: .Win32Error,
-                op: .Stat,
+                domain=.Win32Error,
+                op=.Stat,
             ),
         );
     }
@@ -1811,7 +1811,7 @@ fn os_enter_raw_mode(stdin_fd: i32, caps: TermCaps, vt_input: bool, /): RawModeG
     _ = stdin_fd;
     _ = caps;
     _ = vt_input;
-    return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+    return .Err(IoError.from_kind(.Unsupported, op=.Stat));
 }
 
 /| No-op raw-mode restore stub on WASI and freestanding WebAssembly targets.
@@ -1842,7 +1842,7 @@ fn subslice_utf8_safe(text: str, start: usize, end_idx: usize, /): str {
 }
 
 /| Non-backtracking ECMA-48 escape sequence length scanner (`CSI`, `OSC`/`DCS`/`APC` `BEL` or `ST`, `nF` `\x1b(B`, `Fp`/`Fe`).
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 fn scan_ansi_escape_len(bytes: &[u8], start: usize, /): usize {
     let total: usize = bytes.len();
     if start >= total or bytes[start] != 0x1B_u8 {
@@ -1893,7 +1893,7 @@ fn scan_ansi_escape_len(bytes: &[u8], start: usize, /): usize {
 }
 
 /| Classifies an ANSI escape slice for active SGR (`\x1b[…m`) and properly terminated `OSC 8` hyperlink open/close tracking.
-@std_cap_boundary(clears: [may_panic])
+@std_cap_boundary(clears=[may_panic])
 fn update_active_escape_flags(
     seq: &[u8],
     has_sgr: &mut bool,
@@ -2207,7 +2207,7 @@ fn is_osc8_buf_eq(
 }
 
 /| Transitions `out` from `(emitted_style, emitted_osc_*)` to `(active_style, active_osc_*)` and synchronizes emitted state.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 fn sync_emitted_ansi_state(
     out: &mut Writer,
     emitted_style: &mut Style,
@@ -2236,7 +2236,7 @@ fn sync_emitted_ansi_state(
 }
 
 /| Closes any active `emitted_osc_len` and `emitted_style` on `out` before a line suffix or wrap boundary.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 fn close_emitted_ansi_state(
     out: &mut Writer,
     emitted_style: &mut Style,
@@ -2255,7 +2255,7 @@ fn close_emitted_ansi_state(
 }
 
 /| Lazily emits the net folded pre-`start_col` `OSC 8` and SGR state once the first visible cell in `[start_col, end_col)` is written.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 fn flush_lazy_slice_prefix(
     out: &mut Writer,
     has_flushed_prefix: &mut bool,
@@ -2282,7 +2282,7 @@ fn flush_lazy_slice_prefix(
 }
 
 /| Flushes deferred valid SGR / `OSC 8` escapes in `bytes[start..end]` once a visible grapheme fits within budget.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 fn flush_pending_ansi_escapes(
     out: &mut Writer,
     bytes: &[u8],
@@ -2338,7 +2338,7 @@ fn encode_utf8_scalar(ch: char, out_buf: &mut [u8; 4], /): usize {
 }
 
 /| Streams `pad_cols` terminal columns of `fill` (guarding `char_width <= 0` and odd remainders on `2`-col fills).
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 fn write_pad_columns(out: &mut Writer, pad_cols: usize, fill: char, /): unit!IoError {
     if pad_cols == 0_usize {
         return .Ok(());
@@ -2533,7 +2533,7 @@ impl TermColor {
     /| Selects opaque pure black or white maximizing legibility against `background` (default `.Apca`).
     @no_alloc @no_panic @must_use
     pub fn readable_text_on(background: Self, /, *, method: ContrastMethod = .Apca): Self =>
-        Self.from_color(Color.readable_text_on(background.to_color(), method: method));
+        Self.from_color(Color.readable_text_on(background.to_color(), method=));
 
     /| Downsamples `self` to at most `depth` (`TrueColor -> Ansi256 -> Ansi16 -> Default`) via integer Redmean quantization.
     @no_alloc @no_panic @must_use
@@ -2626,7 +2626,7 @@ impl TermCaps {
     /| enabling Win32 VT output mode (`0x0004`) idempotently, honoring `NO_COLOR`, `FORCE_COLOR`,
     /| `COLORTERM`, `TERM`, `TERM_PROGRAM`, `$TMUX` (`>= 3.7` gate for `DECSET 2026`),
     /| `FORCE_HYPERLINK`, `COLUMNS`, and `LINES`, and returning deterministic values under `--sim`.
-    @std_cap_boundary(emits: [env], clears: [ffi, unsafe_op, indirect_opaque, alloc, may_panic])
+    @std_cap_boundary(emits=[env], clears=[ffi, unsafe_op, indirect_opaque, alloc, may_panic])
     @no_alloc @no_panic @must_use
     pub fn detect(stream_fd: i32 = 1_i32, /, *, choice: ColorChoice = .Auto): Self {
         if not context.reactor.vtable.is_null() {
@@ -3078,12 +3078,12 @@ impl Style {
     /| Populates `fg` with optimal black/white contrast against `self.bg` (default `.Apca`).
     @no_alloc @no_panic @must_use
     pub fn with_auto_fg(self, *, method: ContrastMethod = .Apca): Self =>
-        Self { fg: TermColor.readable_text_on(self.bg, method: method), ..self };
+        Self { fg: TermColor.readable_text_on(self.bg, method=), ..self };
 
     /| Populates `bg` with optimal black/white contrast behind `self.fg` (default `.Apca`).
     @no_alloc @no_panic @must_use
     pub fn with_auto_bg(self, *, method: ContrastMethod = .Apca): Self =>
-        Self { bg: TermColor.readable_text_on(self.fg, method: method), ..self };
+        Self { bg: TermColor.readable_text_on(self.fg, method=), ..self };
 
     /| Streams `self`'s opening SGR transition from [Style.PLAIN] into `out` downsampled to `caps`.
     @no_alloc
@@ -3096,7 +3096,7 @@ impl Style {
         emit_sgr_transition(out, self.*, Self.PLAIN, caps);
 
     /| Streams `text` bracketed by `self.write_prefix` and `self.write_reset` into `out`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn write_styled(
         &self,
         out: &mut Writer,
@@ -3170,7 +3170,7 @@ impl StyleStack {
 
 impl[T: Display] Display for Styled[T] {
     /| Pushes `self.style` onto `out`'s thread-local [StyleStack], forwards `spec` to `self.value`, and restores outer SGR state.
-    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    @std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
             "",
@@ -3193,7 +3193,7 @@ impl[T: Display] Display for Styled[T] {
 
 impl[T: Debug] Debug for Styled[T] {
     /| Pushes `self.style` onto `out`'s thread-local [StyleStack], forwards `spec` to `self.value.fmt_debug`, and restores outer SGR state.
-    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    @std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
             "",
@@ -3216,7 +3216,7 @@ impl[T: Debug] Debug for Styled[T] {
 
 impl[T: Display] Display for Hyperlink[T] {
     /| Brackets `self.value` in an `OSC 8` clickable hyperlink and optional [Style], preserving outer `OSC 8` URIs across nesting.
-    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    @std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
             self.uri,
@@ -3239,7 +3239,7 @@ impl[T: Display] Display for Hyperlink[T] {
 
 impl[T: Debug] Debug for Hyperlink[T] {
     /| Brackets `self.value.fmt_debug` in an `OSC 8` clickable hyperlink and optional [Style].
-    @std_cap_boundary(clears: [env, ffi, unsafe_op, alloc, may_panic])
+    @std_cap_boundary(clears=[env, ffi, unsafe_op, alloc, may_panic])
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let (slot_idx, caps, has_tls, emit_link, emit_style) = enter_ansi_fmt_scope(
             self.uri,
@@ -3541,7 +3541,7 @@ impl S {
 
 // ---------------- Streaming Layout & Gradients ----------------
 /| Emits the minimal single-CSI SGR delta transitioning from `prev` to `next` into `out`, downsampled to `caps`.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn emit_sgr_transition(
     out: &mut Writer,
     prev: Style,
@@ -3558,17 +3558,16 @@ pub fn emit_sgr_transition(
 }
 
 /| Streams `args` into `out` bound explicitly to `caps` (`0` heap allocations, `512 B` stack coalescing).
-@std_cap_boundary(clears: [unsafe_op, alloc]) @no_alloc
+@std_cap_boundary(clears=[unsafe_op, alloc]) @no_alloc
 pub fn write_fmt(
     out: &mut Writer,
     args: FmtArgs,
-    /,
-    *,
+    /, *,
     caps: TermCaps = TermCaps.FULL,
 ): unit!IoError {
     var bridge = AnsiWriterBridge {
         target: &raw mut out.*,
-        scratch: [0_u8; 512],
+        scratch: [0_u8; _],
         filled: 0_usize,
         sticky_err: .None,
     };
@@ -3577,7 +3576,7 @@ pub fn write_fmt(
         write_fn: ansi_writer_bridge_cb,
     };
     run_pinned_fmt_write(&mut fmt_sink, args, caps) catch {
-        return .Err(bridge.sticky_err orelse IoError.from_kind(.Other, op: .Write));
+        return .Err(bridge.sticky_err orelse IoError.from_kind(.Other, op=.Write));
     };
     if bridge.filled > 0_usize {
         out.write_all(slice_b(&bridge.scratch, 0_usize, bridge.filled))?;
@@ -3586,7 +3585,7 @@ pub fn write_fmt(
 }
 
 /| Formats `args` into an owned `str.String` bound explicitly to `caps` (staying SSO-inline when `<= 23` bytes).
-@std_cap_boundary(clears: [unsafe_op]) @must_use
+@std_cap_boundary(clears=[unsafe_op]) @must_use
 pub fn format_string(args: FmtArgs, /, *, caps: TermCaps = TermCaps.FULL): str.String {
     var out_str = str.String.new();
     var bridge = AnsiStringBridge { target: &raw mut out_str };
@@ -3603,7 +3602,7 @@ pub fn format_string(args: FmtArgs, /, *, caps: TermCaps = TermCaps.FULL): str.S
 /| Formats `args` directly inside `arena` bound explicitly to `caps`, returning an arena-backed slice.
 @must_use
 pub fn format_in(arena: &mut Arena, args: FmtArgs, /, *, caps: TermCaps = TermCaps.FULL): str {
-    let rendered: str.String = format_string(args, caps: caps);
+    let rendered: str.String = format_string(args, caps=);
     if rendered.is_empty() {
         return "";
     }
@@ -3611,7 +3610,7 @@ pub fn format_in(arena: &mut Arena, args: FmtArgs, /, *, caps: TermCaps = TermCa
 }
 
 /| Computes visible terminal display columns (`UAX #29` / `VS15` / `VS16` / ZWJ / RI aware), skipping all ANSI escapes.
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic @must_use
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic @must_use
 pub fn visible_width(ansi_text: str, /): usize {
     let bytes: &[u8] = ansi_text.as_bytes();
     var cols = 0_usize;
@@ -3636,7 +3635,7 @@ pub fn visible_width(ansi_text: str, /): usize {
 }
 
 /| Strips all ANSI CSI, OSC, DCS, and ECMA-48 escape sequences from `ansi_text` into `out` (`0` heap allocations).
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn write_stripped_ansi(out: &mut Writer, ansi_text: str, /): unit!IoError {
     let bytes: &[u8] = ansi_text.as_bytes();
     var span_start = 0_usize;
@@ -3660,7 +3659,7 @@ pub fn write_stripped_ansi(out: &mut Writer, ansi_text: str, /): unit!IoError {
 }
 
 /| Strips all ANSI escape sequences from `ansi_text` into a single exact-sized allocation in `arena`.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @must_use
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @must_use
 pub fn strip_ansi_in(arena: &mut Arena, ansi_text: str, /): str {
     let bytes: &[u8] = ansi_text.as_bytes();
     if bytes.is_empty() {
@@ -3692,7 +3691,7 @@ pub fn strip_ansi_in(arena: &mut Arena, ansi_text: str, /): str {
     if clean_len == 0_usize {
         return "";
     }
-    let dst: &mut [u8] = arena.alloc_slice[u8](clean_len, zeroed: false);
+    let dst: &mut [u8] = arena.alloc_slice[u8](clean_len, zeroed=false);
     var write_off = 0_usize;
     span_start = 0_usize;
     pos = 0_usize;
@@ -3733,7 +3732,7 @@ pub fn strip_ansi_in(arena: &mut Arena, ansi_text: str, /): str {
 
 /| Streams the visible column sub-range `[start_col .. end_col)` of `ansi_text` into `out`,
 /| stepping by `UAX #29` grapheme clusters, padding clipped 2-column glyphs, and closing active SGR/`OSC 8` state.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn write_visible_slice(
     out: &mut Writer,
     ansi_text: str,
@@ -3848,13 +3847,12 @@ pub fn write_visible_slice(
 
 /| Truncates `ansi_text` to `max_cols` visible columns along `UAX #29` grapheme boundaries,
 /| appending `ellipsis` (`"…"`) and closing active SGR/`OSC 8` sequences without bleeding post-budget opens.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn write_truncated(
     out: &mut Writer,
     ansi_text: str,
     max_cols: usize,
-    /,
-    *,
+    /, *,
     ellipsis: str = "…",
 ): unit!IoError {
     if visible_width(ansi_text) <= max_cols {
@@ -3978,25 +3976,24 @@ pub fn write_truncated(
 }
 
 /| Truncates `ansi_text` to `max_cols` visible columns inside `arena`, returning an arena-backed slice.
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @must_use
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @must_use
 pub fn truncate_in(
     arena: &mut Arena,
     ansi_text: str,
     max_cols: usize,
-    /,
-    *,
+    /, *,
     ellipsis: str = "…",
 ): str {
     if visible_width(ansi_text) <= max_cols {
         return arena.dupe_str(ansi_text);
     }
     let cap_bytes: usize = ansi_text.len() +% ellipsis.len() +% 24_usize;
-    let buf: &mut [u8] = arena.alloc_slice[u8](cap_bytes, zeroed: false);
+    let buf: &mut [u8] = arena.alloc_slice[u8](cap_bytes, zeroed=false);
     let buf_ptr: *u8 = buf.as_ptr();
     let written_len: usize = {
         var sw = SliceWriter.new(buf);
         var writer: Writer = sw.as_writer();
-        write_truncated(&mut writer, ansi_text, max_cols, ellipsis: ellipsis) catch {};
+        write_truncated(&mut writer, ansi_text, max_cols, ellipsis=) catch {};
         sw.written().len()
     };
     if written_len == 0_usize {
@@ -4009,7 +4006,7 @@ pub fn truncate_in(
 
 /| Word-wraps `ansi_text` to `max_cols` visible columns along `UAX #29` grapheme boundaries,
 /| carrying active `16 B` [Style] and `OSC 8` state cleanly across line breaks with `0` heap allocations.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn wrap_ansi_streaming(
     out: &mut Writer,
     ansi_text: str,
@@ -4237,13 +4234,12 @@ pub fn wrap_ansi_streaming(
 }
 
 /| Pads `ansi_text` on the right (left-aligned) up to `target_cols` visible columns using `fill`.
-@std_cap_boundary(clears: [alloc]) @no_alloc
+@std_cap_boundary(clears=[alloc]) @no_alloc
 pub fn write_padded_right(
     out: &mut Writer,
     ansi_text: str,
     target_cols: usize,
-    /,
-    *,
+    /, *,
     fill: char = ' ',
 ): unit!IoError {
     let vis_w: usize = visible_width(ansi_text);
@@ -4255,13 +4251,12 @@ pub fn write_padded_right(
 }
 
 /| Pads `ansi_text` on the left (right-aligned) up to `target_cols` visible columns using `fill`.
-@std_cap_boundary(clears: [alloc]) @no_alloc
+@std_cap_boundary(clears=[alloc]) @no_alloc
 pub fn write_padded_left(
     out: &mut Writer,
     ansi_text: str,
     target_cols: usize,
-    /,
-    *,
+    /, *,
     fill: char = ' ',
 ): unit!IoError {
     let vis_w: usize = visible_width(ansi_text);
@@ -4272,13 +4267,12 @@ pub fn write_padded_left(
 }
 
 /| Centers `ansi_text` within `target_cols` visible columns using `fill` (`left <= right` on odd remainders).
-@std_cap_boundary(clears: [alloc]) @no_alloc
+@std_cap_boundary(clears=[alloc]) @no_alloc
 pub fn write_padded_center(
     out: &mut Writer,
     ansi_text: str,
     target_cols: usize,
-    /,
-    *,
+    /, *,
     fill: char = ' ',
 ): unit!IoError {
     let vis_w: usize = visible_width(ansi_text);
@@ -4294,13 +4288,12 @@ pub fn write_padded_center(
 }
 
 /| Streams `text` colored across `spec` (1D/2D `.Oklab`/`.Oklch` gradient) along `UAX #29` grapheme boundaries.
-@std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+@std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
 pub fn write_gradient(
     out: &mut Writer,
     text: str,
     spec: &GradientSpec,
-    /,
-    *,
+    /, *,
     caps: TermCaps = TermCaps.FULL,
 ): unit!IoError {
     if text.is_empty() {
@@ -4374,7 +4367,7 @@ pub fn write_gradient(
         let line_t: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
             else ((0.5_f32 * max_x * dir_x + row_y * dir_y) - proj_min) / proj_span;
         let line_sampled = TermColor.from_color(
-            sample_gradient(spec.stops, line_t, space: spec.space),
+            sample_gradient(spec.stops, line_t, space=spec.space),
         );
         let line_style: Style = if spec.is_bg => spec.base_style.bg_color(line_sampled)
             else spec.base_style.fg_color(line_sampled);
@@ -4398,7 +4391,7 @@ pub fn write_gradient(
                         let wt: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
                             else (((col_x as% f32) * dir_x + row_y * dir_y) - proj_min) / proj_span;
                         let wc = TermColor.from_color(
-                            sample_gradient(spec.stops, wt, space: spec.space),
+                            sample_gradient(spec.stops, wt, space=spec.space),
                         );
                         word_style = if spec.is_bg => spec.base_style.bg_color(wc)
                             else spec.base_style.fg_color(wc);
@@ -4412,7 +4405,7 @@ pub fn write_gradient(
                     let ct: f32 = if proj_span <= 1.0e-6_f32 => 0.0_f32
                         else (((col_x as% f32) * dir_x + row_y * dir_y) - proj_min) / proj_span;
                     let cc = TermColor.from_color(
-                        sample_gradient(spec.stops, ct, space: spec.space),
+                        sample_gradient(spec.stops, ct, space=spec.space),
                     );
                     if spec.is_bg => spec.base_style.bg_color(cc) else spec.base_style.fg_color(cc)
                 },
@@ -4482,7 +4475,7 @@ pub mod Term {
     pub const BRACKETED_PASTE_OFF: str = "\x1b[?2004l";
 
     /| Moves cursor up by `rows` lines (`CSI <rows> A`; no-op when `rows == 0`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_up(out: &mut Writer, rows: u16 = 1_u16, /): unit!IoError {
         if rows == 0_u16 {
             return .Ok(());
@@ -4496,7 +4489,7 @@ pub mod Term {
     }
 
     /| Moves cursor down by `rows` lines (`CSI <rows> B`; no-op when `rows == 0`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_down(out: &mut Writer, rows: u16 = 1_u16, /): unit!IoError {
         if rows == 0_u16 {
             return .Ok(());
@@ -4510,7 +4503,7 @@ pub mod Term {
     }
 
     /| Moves cursor right by `cols` columns (`CSI <cols> C`; no-op when `cols == 0`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_right(out: &mut Writer, cols: u16 = 1_u16, /): unit!IoError {
         if cols == 0_u16 {
             return .Ok(());
@@ -4524,7 +4517,7 @@ pub mod Term {
     }
 
     /| Moves cursor left by `cols` columns (`CSI <cols> D`; no-op when `cols == 0`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_left(out: &mut Writer, cols: u16 = 1_u16, /): unit!IoError {
         if cols == 0_u16 {
             return .Ok(());
@@ -4538,7 +4531,7 @@ pub mod Term {
     }
 
     /| Moves cursor to 1-based `(row_1based, col_1based)` (`CSI <row>;<col> H`; `0` clamped to `1`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_to(out: &mut Writer, row_1based: u16, col_1based: u16, /): unit!IoError {
         let row: u16 = if row_1based == 0_u16 => 1_u16 else row_1based;
         let col: u16 = if col_1based == 0_u16 => 1_u16 else col_1based;
@@ -4553,7 +4546,7 @@ pub mod Term {
     }
 
     /| Moves cursor horizontally to 1-based `col_1based` (`CSI <col> G`; `0` clamped to `1`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn move_to_col(out: &mut Writer, col_1based: u16, /): unit!IoError {
         let col: u16 = if col_1based == 0_u16 => 1_u16 else col_1based;
         var buf: [u8; 24] = [0_u8; 24];
@@ -4565,14 +4558,14 @@ pub mod Term {
     }
 
     /| Updates hardware cursor appearance via `DECSCUSR` (`CSI <shape> SP q`).
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn set_cursor_shape(out: &mut Writer, shape: CursorShape, /): unit!IoError {
         let seq: [u8; 5] = [0x1B_u8, b'[', b'0' +% (shape as u8), b' ', b'q'];
         return out.write_all(&seq);
     }
 
     /| Sets terminal window/tab title via `OSC 2` (`\x1b]2;<title>\x1b\\`), stripping C0, C1 (`U+0080..=U+009F`), and bad UTF-8.
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn set_title_osc2(out: &mut Writer, title: str, /): unit!IoError {
         out.write_all(b"\x1b]2;")?;
         let bytes: &[u8] = title.as_bytes();
@@ -4595,16 +4588,16 @@ pub mod Term {
     }
 
     /| Notifies the terminal emulator of the active working directory via `OSC 7` (`file://<host>/<percent-encoded-path>`).
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn notify_cwd_osc7(out: &mut Writer, host: str, abs_path: Path, /): unit!IoError {
         if uri.validate_file_uri_target(abs_path, host) is .Err(_) {
-            return .Err(IoError.from_kind(.InvalidInput, op: .Write));
+            return .Err(IoError.from_kind(.InvalidInput, op=.Write));
         }
         out.write_all(b"\x1b]7;")?;
-        match abs_path.write_file_uri(out, host: host) {
+        match abs_path.write_file_uri(out, host=) {
             .Ok(_) => {},
             .Err(uri.UriError.Io(io_err)) => return .Err(io_err),
-            .Err(_) => return .Err(IoError.from_kind(.InvalidInput, op: .Write)),
+            .Err(_) => return .Err(IoError.from_kind(.InvalidInput, op=.Write)),
         }
         return out.write_all(b"\x1b\\");
     }
@@ -4615,7 +4608,7 @@ pub mod Term {
     /| : text: UTF-8 payload to copy (`<= 74,994` bytes; empty `""` is an intentional no-op avoiding Ghostty `#8018` warnings).
     /| ! PayloadTooLarge: `text.len()` exceeds [MAX_OSC52_RAW_BYTES] (`74,994` bytes).
     /| ! Io: Underlying write or flush failed.
-    @std_cap_boundary(clears: [alloc, may_panic]) @no_alloc
+    @std_cap_boundary(clears=[alloc, may_panic]) @no_alloc
     pub fn copy_clipboard_osc52(out: &mut Writer, text: str, /): unit!Osc52Error {
         if text.is_empty() {
             return .Ok(());
@@ -4636,7 +4629,7 @@ pub mod Term {
             let chunk_b64: str = Base64.encode_into(
                 slice_b(bytes, offset, offset +% 57_usize),
                 &mut b64_buf,
-                variant: .StandardUnpadded,
+                variant=.StandardUnpadded,
             ) catch "";
             out.write_all(chunk_b64.as_bytes())?;
             offset +%= 57_usize;
@@ -4645,7 +4638,7 @@ pub mod Term {
             let tail_b64: str = Base64.encode_into(
                 bytes[offset..bytes.len()],
                 &mut b64_buf,
-                variant: .Standard,
+                variant=.Standard,
             ) catch "";
             if not tail_b64.is_empty() {
                 out.write_all(tail_b64.as_bytes())?;
@@ -4657,11 +4650,10 @@ pub mod Term {
     }
 
     /| Hides the hardware cursor when `caps.is_tty` and returns a `@linear` [CursorHideGuard].
-    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    @std_cap_boundary(clears=[alloc]) @no_alloc @must_use
     pub fn hide_cursor(
         var out: Writer,
-        /,
-        *,
+        /, *,
         caps: TermCaps = TermCaps.FULL,
     ): CursorHideGuard!IoError {
         let active: bool = caps.is_tty;
@@ -4672,11 +4664,10 @@ pub mod Term {
     }
 
     /| Enters the alternate screen buffer (`1049h`) when `caps.is_tty` and returns a `@linear` [AltScreenGuard].
-    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    @std_cap_boundary(clears=[alloc]) @no_alloc @must_use
     pub fn enter_alt_screen(
         var out: Writer,
-        /,
-        *,
+        /, *,
         caps: TermCaps = TermCaps.FULL,
     ): AltScreenGuard!IoError {
         let active: bool = caps.is_tty;
@@ -4687,11 +4678,10 @@ pub mod Term {
     }
 
     /| Begins a tear-free `DECSET 2026` synchronized frame (`2026h`) when `caps.is_tty and caps.sync_output_2026`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc @must_use
+    @std_cap_boundary(clears=[alloc]) @no_alloc @must_use
     pub fn begin_sync_update(
         var out: Writer,
-        /,
-        *,
+        /, *,
         caps: TermCaps = TermCaps.FULL,
     ): SyncUpdateGuard!IoError {
         let active: bool = caps.is_tty and caps.sync_output_2026;
@@ -4705,13 +4695,12 @@ pub mod Term {
     @no_alloc @must_use
     pub fn enter_raw_mode(
         stdin_fd: i32 = 0_i32,
-        /,
-        *,
+        /, *,
         caps: TermCaps = TermCaps.FULL,
         vt_input: bool = false,
     ): RawModeGuard!IoError {
         if not context.reactor.vtable.is_null() {
-            return .Err(IoError.from_kind(.Unsupported, op: .Stat));
+            return .Err(IoError.from_kind(.Unsupported, op=.Stat));
         }
         return os_enter_raw_mode(stdin_fd, caps, vt_input);
     }
@@ -4723,7 +4712,7 @@ impl CursorHideGuard {
     pub fn writer(&mut self): &mut Writer => &mut self.out;
 
     /| Emits `\x1b[?25h` and flushes `self.out` when active, consuming `self`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn restore(own self): unit!IoError {
         let CursorHideGuard { var out, active } = self;
         if active {
@@ -4755,7 +4744,7 @@ impl AltScreenGuard {
     pub fn writer(&mut self): &mut Writer => &mut self.out;
 
     /| Emits `\x1b[?1049l` and flushes `self.out` when active, consuming `self`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn restore(own self): unit!IoError {
         let AltScreenGuard { var out, active } = self;
         if active {
@@ -4787,7 +4776,7 @@ impl SyncUpdateGuard {
     pub fn writer(&mut self): &mut Writer => &mut self.out;
 
     /| Emits `\x1b[?2026l` and flushes `self.out` when active, consuming `self`.
-    @std_cap_boundary(clears: [alloc]) @no_alloc
+    @std_cap_boundary(clears=[alloc]) @no_alloc
     pub fn end_frame(own self): unit!IoError {
         let SyncUpdateGuard { var out, active } = self;
         if active {
@@ -4873,13 +4862,13 @@ impl Scoped for RawModeGuard {
 // ---------------------------------------- TESTS ----------------------------------------
 test "ansi style algebra nested sgr 22 restoration fmtspec forwarding and const_str" {
     // [1] Exact nested shared-reset (`SGR 22`) trace (`\x1b[1;36ma \x1b[22;2mb\x1b[22;1m c\x1b[22;39m`):
-    let nested = format_string(f"{(S.BOLD | S.CYAN)(f"a {S.DIM("b")} c")}", caps: TermCaps.FULL);
+    let nested = format_string(f"{(S.BOLD | S.CYAN)(f"a {S.DIM("b")} c")}", caps=TermCaps.FULL);
     assert(nested.as_str() == "\x1b[1;36ma \x1b[22;2mb\x1b[22;1m c\x1b[22;39m");
 
     // [2] Outer numeric `:08.2f` `FmtSpec` forwarding + dynamic theme style:
     let accent: Style = S.BR.BLUE | S.BOLD;
     let elapsed_ms = 12.5_f64;
-    let formatted_num = format_string(f"{accent(elapsed_ms):08.2f} ms", caps: TermCaps.FULL);
+    let formatted_num = format_string(f"{accent(elapsed_ms):08.2f} ms", caps=TermCaps.FULL);
     assert(formatted_num.as_str() == "\x1b[1;94m00012.50\x1b[22;39m ms");
 
     // [3] Comptime `.rodata` folding via `S.const_str` and hex badge with APCA `with_auto_fg`:
@@ -4889,7 +4878,7 @@ test "ansi style algebra nested sgr 22 restoration fmtspec forwarding and const_
 
     let warn_badge = format_string(
         f"{S.BG.hex("#67F").with_auto_fg().bold()(" WARN ")}",
-        caps: TermCaps.FULL,
+        caps=TermCaps.FULL,
     );
     assert(
         warn_badge
@@ -4901,9 +4890,9 @@ test "ansi style algebra nested sgr 22 restoration fmtspec forwarding and const_
     let rgb_span = S.rgb(114_u8, 116_u8, 114_u8)("gray");
     let c256_caps = TermCaps { color_depth: .Ansi256, ..TermCaps.NONE };
     let c16_caps = TermCaps { color_depth: .Ansi16, ..TermCaps.NONE };
-    assert(format_string(f"{rgb_span}", caps: c256_caps).as_str() == "\x1b[38;5;243mgray\x1b[39m");
-    assert(format_string(f"{rgb_span}", caps: c16_caps).as_str() == "\x1b[90mgray\x1b[39m");
-    assert(format_string(f"{rgb_span}", caps: TermCaps.NONE).as_str() == "gray");
+    assert(format_string(f"{rgb_span}", caps=c256_caps).as_str() == "\x1b[38;5;243mgray\x1b[39m");
+    assert(format_string(f"{rgb_span}", caps=c16_caps).as_str() == "\x1b[90mgray\x1b[39m");
+    assert(format_string(f"{rgb_span}", caps=TermCaps.NONE).as_str() == "gray");
 
     // [5] `StyleStack` depth > 8 overflow/underflow balance regression (`overflow_depth`):
     var scratch: [u8; 512] = [0_u8; 512];
@@ -4948,7 +4937,7 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     let linked = format_in(
         &mut arena,
         f"{S.link("https://corex.dev", S.BR.BLUE.curly().ul_hex("#F55")("src.cx:42"))}",
-        caps: TermCaps.FULL,
+        caps=TermCaps.FULL,
     );
     assert(linked.contains("\x1b]8;;https://corex.dev\x1b\\"));
     assert(linked.contains("4:3;94;58;2;255;85;85m"));
@@ -4956,12 +4945,12 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     assert(strip_ansi_in(&mut strip_arena, linked) == "src.cx:42");
     assert(visible_width("\x1b(B⚠\u{FE0E}") == 1_usize);
     assert(
-        visible_width(format_string(f"{S.RED("你好e\u{0301}")}", caps: TermCaps.FULL).as_str())
+        visible_width(format_string(f"{S.RED("你好e\u{0301}")}", caps=TermCaps.FULL).as_str())
             == 5_usize,
     );
 
     // [2] `write_truncated` and `write_visible_slice` with CJK 2-col boundary & SGR close:
-    let cjk_styled = format_string(f"{S.GREEN("你好世界")}", caps: TermCaps.FULL);
+    let cjk_styled = format_string(f"{S.GREEN("你好世界")}", caps=TermCaps.FULL);
     let trunc_cjk = truncate_in(&mut arena, cjk_styled.as_str(), 5_usize);
     assert(visible_width(trunc_cjk) == 5_usize);
     assert(strip_ansi_in(&mut strip_arena, trunc_cjk) == "你好…");
@@ -4979,7 +4968,7 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     var wrap_buf: [u8; 256] = [0_u8; 256];
     var wrap_sw = SliceWriter.new(&mut wrap_buf);
     var wrap_w: Writer = wrap_sw.as_writer();
-    let wrap_in = format_string(f"{S.CYAN("alpha beta gamma")}", caps: TermCaps.FULL);
+    let wrap_in = format_string(f"{S.CYAN("alpha beta gamma")}", caps=TermCaps.FULL);
     assert(wrap_ansi_streaming(&mut wrap_w, wrap_in.as_str(), 10_usize, "│ ", " │") is .Ok(_));
     let wrapped_str: str = str.from_utf8(wrap_sw.written()) catch "";
     assert(strip_ansi_in(&mut arena, wrapped_str) == "│ alpha beta │\n│ gamma │");
@@ -4987,7 +4976,7 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     var pad_buf: [u8; 128] = [0_u8; 128];
     var pad_sw = SliceWriter.new(&mut pad_buf);
     var pad_w: Writer = pad_sw.as_writer();
-    assert(write_padded_center(&mut pad_w, "hi", 6_usize, fill: '\0') is .Ok(_));
+    assert(write_padded_center(&mut pad_w, "hi", 6_usize, fill='\0') is .Ok(_));
     assert((str.from_utf8(pad_sw.written()) catch "") == "  hi  ");
 
     let stops: [GradientStop; 2] = [
@@ -4998,7 +4987,7 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     var grad_buf: [u8; 256] = [0_u8; 256];
     var grad_sw = SliceWriter.new(&mut grad_buf);
     var grad_w: Writer = grad_sw.as_writer();
-    assert(write_gradient(&mut grad_w, "CoreX", &gspec, caps: TermCaps.FULL) is .Ok(_));
+    assert(write_gradient(&mut grad_w, "CoreX", &gspec, caps=TermCaps.FULL) is .Ok(_));
     let grad_str: str = str.from_utf8(grad_sw.written()) catch "";
     assert(visible_width(grad_str) == 5_usize);
     assert(strip_ansi_in(&mut arena, grad_str) == "CoreX");
@@ -5025,7 +5014,7 @@ test "ansi uax29 visible_width slice truncate wrap pad gradient osc52 and linear
     var guard_buf: [u8; 128] = [0_u8; 128];
     var guard_sw = SliceWriter.new(&mut guard_buf);
     {
-        if Term.begin_sync_update(guard_sw.as_writer(), caps: TermCaps.FULL) is .Ok(var sync_guard) {
+        if Term.begin_sync_update(guard_sw.as_writer(), caps=TermCaps.FULL) is .Ok(var sync_guard) {
             assert(sync_guard.writer().write_all(b"frame") is .Ok(_));
             assert((own sync_guard).end_frame() is .Ok(_));
         } else {
@@ -5135,7 +5124,7 @@ test "ansi sim_tls_isolation lazy_slice group_reset_truncate and deferred_wrap" 
     {
         var wrap_sw = SliceWriter.new(&mut wrap_buf);
         var wrap_w: Writer = wrap_sw.as_writer();
-        let wrap_in = format_string(f"alpha {S.RED("beta")}", caps: TermCaps.FULL);
+        let wrap_in = format_string(f"alpha {S.RED("beta")}", caps=TermCaps.FULL);
         assert(wrap_ansi_streaming(&mut wrap_w, wrap_in.as_str(), 5_usize, "│ ", " │") is .Ok(_));
         let wrapped: str = str.from_utf8(wrap_sw.written()) catch "";
         assert(wrapped == "│ alpha │\n│ \x1b[31mbeta\x1b[39m │");
@@ -5144,25 +5133,25 @@ test "ansi sim_tls_isolation lazy_slice group_reset_truncate and deferred_wrap" 
     {
         var fit_sw = SliceWriter.new(&mut wrap_buf);
         var fit_w: Writer = fit_sw.as_writer();
-        let fit_in = format_string(f"alpha {S.BG.RED("beta")}", caps: TermCaps.FULL);
+        let fit_in = format_string(f"alpha {S.BG.RED("beta")}", caps=TermCaps.FULL);
         assert(wrap_ansi_streaming(&mut fit_w, fit_in.as_str(), 12_usize, "│ ", " │") is .Ok(_));
         let fitted: str = str.from_utf8(fit_sw.written()) catch "";
         assert(fitted == "│ alpha \x1b[41mbeta\x1b[49m │");
     }
 
     // [3] Group-reset closure (`\x1b[49m` / `\x1b[39m`) before trailing `ellipsis` in `write_truncated`:
-    let badge_line = format_string(f"{S.BG.RED(" ERR ")} details", caps: TermCaps.FULL);
+    let badge_line = format_string(f"{S.BG.RED(" ERR ")} details", caps=TermCaps.FULL);
     assert(truncate_in(&mut arena, badge_line.as_str(), 6_usize) == "\x1b[41m ERR \x1b[0m…");
 
     let badge_then_blue = format_string(
         f"{S.BG.RED(" ERR ")}{S.BLUE("details")}",
-        caps: TermCaps.FULL,
+        caps=TermCaps.FULL,
     );
     assert(truncate_in(&mut arena, badge_then_blue.as_str(), 6_usize) == "\x1b[41m ERR \x1b[0m…");
 
     let nested_badge = format_string(
         f"{(S.BOLD | S.CYAN)(f"{S.BG.RED(" ERR ")} details")}",
-        caps: TermCaps.FULL,
+        caps=TermCaps.FULL,
     );
     assert(
         truncate_in(&mut arena, nested_badge.as_str(), 6_usize)
@@ -5170,7 +5159,7 @@ test "ansi sim_tls_isolation lazy_slice group_reset_truncate and deferred_wrap" 
     );
 
     // [4] Lazy pre-`start_col` escape emission in `write_visible_slice` (`0` dead SGR bytes & `0` out-of-range bytes):
-    let red_ab_plain_cd = format_string(f"{S.RED("ab")}cd", caps: TermCaps.FULL);
+    let red_ab_plain_cd = format_string(f"{S.RED("ab")}cd", caps=TermCaps.FULL);
     {
         var sl_sw = SliceWriter.new(&mut wrap_buf);
         var sl_w: Writer = sl_sw.as_writer();
@@ -5190,7 +5179,7 @@ test "ansi sim_tls_isolation lazy_slice group_reset_truncate and deferred_wrap" 
     {
         var fold_sw = SliceWriter.new(&mut wrap_buf);
         var fold_w: Writer = fold_sw.as_writer();
-        let nested_abcd = format_string(f"{S.BOLD(S.RED("abcd"))}", caps: TermCaps.FULL);
+        let nested_abcd = format_string(f"{S.BOLD(S.RED("abcd"))}", caps=TermCaps.FULL);
         assert(
             write_visible_slice(&mut fold_w, nested_abcd.as_str(), 2_usize, 4_usize) is .Ok(_),
         );

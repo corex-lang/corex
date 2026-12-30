@@ -8,7 +8,7 @@ const MAX_PORT: u16 = 65535;
 const SQL_FILTER: str = "meta != '{}'";
 
 /| Aligned metric wrapper.
-@repr(C, align: 8, zero_pad: true) @derive(Copy, Debug)
+@repr(C, align=8, zero_pad=true) @derive(Copy, Debug)
 pub struct Metric[T] {
     pub val: T,
 }
@@ -38,7 +38,7 @@ pub fn render_dashboard[T](opt_val: T?, raw_score: i32): View {
         0 => "idle",
         _ => "active",
     };
-    return Card(padding: if score > 0 => 16 else 8) {
-        Text(value: label, detail: summary);
+    return Card(padding=if score > 0 => 16 else 8) {
+        Text(value=label, detail=summary);
     };
 }

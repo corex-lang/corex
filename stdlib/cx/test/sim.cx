@@ -642,7 +642,7 @@ fn is_sim_strict_descendant(dir_path: str, cand_path: str, /): bool {
 }
 
 /| Returns a mutable pointer to the thread-local active `SimWorld` (`null` when outside `sim.run`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn active_sim_world_ptr(): *mut SimWorld {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
@@ -658,7 +658,7 @@ fn active_sim_world_ptr(): *mut SimWorld {
 }
 
 /| Installs `world_ptr` as the active thread-local `SimWorld` inside `TestHarnessSlab`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn set_active_sim_world_ptr(world_ptr: *mut SimWorld, /) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
         slab.active_sim_world = world_ptr as *mut opaque;
@@ -680,7 +680,7 @@ fn hash_buggify_loc(loc: SourceLoc, /): u64 {
 }
 
 /| Pre-allocation telemetry callback enforcing prefix-digest determinism and OOM injection.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn sim_alloc_event_cb(ctx_raw: *mut opaque, source_kind: u8, cur_seq: u64, byte_len: usize): bool {
     let world_ptr = ctx_raw.cast[SimWorld]();
     if world_ptr.is_null() {
@@ -896,7 +896,7 @@ extern "C" fn world_cb_buggify_gate(ctx_raw: *mut opaque, site_hash: u64, prob_p
 }
 
 /| Copies `src` bytes into raw destination `dst_ptr[0..dst_cap]` and returns bytes copied.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn copy_bytes_to_raw(dst_ptr: *mut u8, dst_cap: usize, src: &[u8], /): usize {
     if dst_ptr.is_null() or dst_cap == 0_usize or src.is_empty() {
         return 0_usize;
@@ -909,7 +909,7 @@ fn copy_bytes_to_raw(dst_ptr: *mut u8, dst_cap: usize, src: &[u8], /): usize {
 }
 
 /| Borrows a raw `(ptr, len)` byte pair as `&[u8]` (`&[]` when `ptr` is null or `len == 0`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn raw_bytes_view(ptr: *u8, len: usize, /): &[u8] {
     if ptr.is_null() or len == 0_usize {
         return &[];
@@ -920,7 +920,7 @@ fn raw_bytes_view(ptr: *u8, len: usize, /): &[u8] {
 }
 
 /| Executes a single `SimWorld` pass and returns `(final_digest, alloc_count, prefix_digests)` or `SimViolation`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn execute_single_sim_pass(
     cfg: SimConfig,
     fail_alloc_idx: u64,
@@ -929,7 +929,7 @@ fn execute_single_sim_pass(
     /,
 ): (u64, u64, Vec[u64])!SimViolation {
     reset_and_release_tls_scratch_arenas();
-    var world = SimWorld.new(cfg, fail_alloc_idx: fail_alloc_idx);
+    var world = SimWorld.new(cfg, fail_alloc_idx=);
     if not reference_digests.is_empty() {
         enter_alloc_exempt();
         world.expected_digests.extend_from_slice(reference_digests);
@@ -940,8 +940,8 @@ fn execute_single_sim_pass(
     set_active_sim_world_ptr(&raw mut world);
     configure_sim_fault_allocator(
         fail_alloc_idx,
-        hook_ctx: (&raw mut world) as *mut opaque,
-        on_alloc_event: .Some(sim_alloc_event_cb),
+        hook_ctx=(&raw mut world) as *mut opaque,
+        on_alloc_event=.Some(sim_alloc_event_cb),
     );
     let sim_rng_seed: u64 = if cfg.seed == 0_u64 => 0x9E37_79B9_7F4A_7C15_u64 else cfg.seed;
     defer stdio_reset_live_frame_for_sim();
@@ -1065,8 +1065,7 @@ impl SimWorld {
     /| Constructs an isolated `SimWorld` seeded from `cfg` with PCT priority-drop points initialized.
     pub fn new(
         cfg: SimConfig,
-        /,
-        *,
+        /, *,
         est_steps: u64 = 256,
         fail_alloc_idx: u64 = u64.MAX,
     ): SimWorld {
@@ -1451,7 +1450,7 @@ impl SimWorld {
     }
 
     /| Dispatches simulated `SIM_OP_*` requests across `SimVfs`, `SimEnv`, `SimNet`, and `SimReactor`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_submit_io(&mut self, sub: &IoSubmission, /): i64 {
         self.fold_digest(
             0x1050_B000_u64 | (sub.kind as u64),
@@ -1495,7 +1494,7 @@ impl SimWorld {
     }
 
     /| Forwards `sub` to the underlying `cx.async.SimReactor` and synchronizes virtual clocks.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn forward_to_base(&mut self, sub: &IoSubmission, /): i64 {
         self.base.advance_to(self.monotonic_ns);
         let base_reactor: Reactor = self.base.as_reactor();
@@ -1521,7 +1520,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_ENV_OP` (`SimEnvSubOp` / `SimEnvPayload` / `SimEnvKvPair`) inside `SimWorld`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_env_op(&mut self, sub: &IoSubmission, /): i64 {
         let pay_ptr = sub.buf_ptr.cast[SimEnvPayload]();
         if pay_ptr.is_null() {
@@ -2111,7 +2110,7 @@ impl SimWorld {
     }
 
     /| Writes normalized `Metadata` fields for `inode_idx` into `meta_ptr`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn write_vfs_metadata_into(&self, inode_idx: usize, meta_ptr: *mut Metadata, /): i64 {
         if meta_ptr.is_null() {
             return SIM_FAULT_EBADF;
@@ -2293,7 +2292,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_OPEN` against `SimVfs`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_open(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
@@ -2318,7 +2317,7 @@ impl SimWorld {
     }
 
     /| Handles parent-fd-relative `SIM_OP_FS_OP_BENEATH` (`open_file`, `open_dir`, `mkdir`, `unlink`, `metadata`, `rmdir`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_op_beneath(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
@@ -2457,7 +2456,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_RW` with partial `1..len` read/write slicing and `EIO`/`ENOSPC` injection.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_rw(&mut self, sub: &IoSubmission, /): i64 {
         let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
         if raw_slot < 0 {
@@ -2700,7 +2699,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_STAT` (`0 = fstat`, `1 = stat`, `2 = fchmod`, `3 = lstat`) on `SimVfs`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_stat(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
@@ -2786,7 +2785,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_RENAME_ATOMIC` (`StagedAtomicFile.create`, `.publish`, `.abort`, and `TempFile.persist_to`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_rename_atomic(&mut self, sub: &IoSubmission, /): i64 {
         // `flags == 0`; `StagedAtomicFile.create`:
         if sub.flags == 0_u8 {
@@ -3027,7 +3026,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_DIR_OP` (`open_dir`, shuffled `entries`, `next`, `close`, `mkdir`, `unlink`, `remove_tree`, `rmdir`, `rename`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_dir_op(&mut self, sub: &IoSubmission, /): i64 {
         // `flags == 1`; `Dir.entries()` -> collect direct children and Fisher–Yates shuffle via `self.prng`:
         if sub.flags == 1_u8 {
@@ -3402,7 +3401,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_MATERIALIZE` (`copy_to`) in memory inside `SimVfs`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_materialize(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
@@ -3490,7 +3489,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_LOCK` (`Shared` / `Exclusive` advisory locking and `unlock_and_close`) inside `SimVfs`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_lock(&mut self, sub: &IoSubmission, /): i64 {
         if sub.flags == 2_u8 {
             return self.handle_sim_fs_close(sub.fd_or_handle);
@@ -3515,7 +3514,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_WATCH_POLL` in memory so `FsWatcher` never falls through to host OS under `--sim`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_watch_poll(&mut self, sub: &IoSubmission, /): i64 {
         if sub.flags == 0_u8 {
             return 1_i64;
@@ -3548,7 +3547,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_RESOLVE` (`resolve_path` & `resolve_or_create_path`) inside `SimVfs`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_resolve(&mut self, sub: &IoSubmission, /): i64 {
         if self.vfs_io_err_ppm > 0_u32 and self.prng.hit_ppm(self.vfs_io_err_ppm) {
             return SIM_FAULT_EIO;
@@ -3633,7 +3632,7 @@ impl SimWorld {
     }
 
     /| Handles `SIM_OP_FS_MMAP` by returning a borrowed slice into the inode's page cache.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn handle_sim_fs_mmap(&mut self, sub: &IoSubmission, /): i64 {
         let raw_slot: i32 = sub.fd_or_handle - SIM_VFS_FD_BASE;
         if raw_slot < 0 {
@@ -3845,7 +3844,7 @@ impl SimWorld {
 }
 
 /| Controlled fault-injection probe: two-phase `SimPrng` activation inside `SimWorld`, `false` outside `--sim`.
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque, alloc, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque, alloc, may_panic]) @no_alloc @no_panic
 pub fn should_buggify(*, prob_ppm: u32 = 250_000, loc: SourceLoc = @caller_location()): bool {
     if prob_ppm == 0_u32 {
         return false;
@@ -3872,7 +3871,7 @@ pub fn should_buggify(*, prob_ppm: u32 = 250_000, loc: SourceLoc = @caller_locat
 }
 
 /| Configures `SimVfs` `EIO`/`ENOSPC` and partial `1..len` read/write fault probabilities inside `SimWorld`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn set_vfs_fault_rate(io_err_ppm: u32, partial_rw_ppm: u32, /) {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
     if world_ptr.is_null() {
@@ -3887,7 +3886,7 @@ pub fn set_vfs_fault_rate(io_err_ppm: u32, partial_rw_ppm: u32, /) {
 }
 
 /| Simulates a power-loss crash + remount, discarding all `SimVfs` writes lacking `File.sync` / `write_atomic`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn crash_remount_vfs() {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
     if world_ptr.is_null() {
@@ -3900,7 +3899,7 @@ pub fn crash_remount_vfs() {
 }
 
 /| Configures virtual network link latency jitter range and packet-drop rate (`ppm`) inside `SimWorld`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn set_net_link_policy(delay_range: (Duration, Duration), drop_ppm: u32, /) {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
     if world_ptr.is_null() {
@@ -3918,7 +3917,7 @@ pub fn set_net_link_policy(delay_range: (Duration, Duration), drop_ppm: u32, /) 
 }
 
 /| Installs or removes a directed one-way network partition `(from_port → to_port)` inside `SimWorld`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn partition_net_oneway(from_port: u16, to_port: u16, blocked: bool, /) {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
     if world_ptr.is_null() {
@@ -3964,7 +3963,7 @@ pub fn partition_net_oneway(from_port: u16, to_port: u16, blocked: bool, /) {
 }
 
 /| Borrows the currently active `SimWorld` mutably when called inside `sim.run`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn with_active_world[R](body: |&mut SimWorld|: R, /): R? {
     let world_ptr: *mut SimWorld = active_sim_world_ptr();
     if world_ptr.is_null() {

@@ -133,7 +133,7 @@ fn popcnt_u8(val: u8, /): usize {
 }
 
 /| Sweeps one 16-byte `Simd[u8, 16]` counter vector, updating `virgin_ptr` and returning new bucket hits.
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic])
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op, may_panic])
 fn sweep_chunk16_simd(cntr_ptr: *mut u8, virgin_ptr: *mut u8, ever_hit: &mut usize, /): usize {
     let zero_vec: Simd[u8, 16] = @simd_splat[[u8; 16]](0_u8);
     let cntr_vec: Simd[u8, 16] = unsafe {
@@ -295,7 +295,7 @@ fn build_deleted_slice(scratch: &mut Vec[u8], src: &[u8], del_start: usize, del_
 }
 
 /| Records a 32-bit comparison inside `TestHarnessSlab` (`@no_fuzz_instrument @no_alloc @no_panic`).
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 fn sancov_record_cmp4(arg1: u32, arg2: u32, /) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
         slab.cmp_events +%= 1_u64;
@@ -305,7 +305,7 @@ fn sancov_record_cmp4(arg1: u32, arg2: u32, /) {
 }
 
 /| Records a 64-bit comparison inside `TestHarnessSlab` (`@no_fuzz_instrument @no_alloc @no_panic`).
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 fn sancov_record_cmp8(arg1: u64, arg2: u64, /) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
         slab.cmp_events +%= 1_u64;
@@ -365,10 +365,10 @@ impl ValueProfileRings {
 
 // ----------- 17 `__sanitizer_cov_*` C-ABI Callbacks -----------
 /| SanCov callback 1/17: registers disjoint `[start..stop)` inline 8-bit edge counter array (`@no_alloc @no_panic`).
-@link(name: "__sanitizer_cov_8bit_counters_init")
+@link(name="__sanitizer_cov_8bit_counters_init")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op, may_panic])
+@std_cap_boundary(clears=[unsafe_op, may_panic])
 @no_alloc @no_panic
 pub extern "C" fn sancov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
     if start.is_null() or stop.is_null() or (start.addr()) >= (stop.addr()) {
@@ -397,10 +397,10 @@ pub extern "C" fn sancov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
 }
 
 /| SanCov callback 2/17: registers disjoint `[pcs_beg..pcs_end)` `[PC, PCFlags]` table (`@no_alloc @no_panic`).
-@link(name: "__sanitizer_cov_pcs_init")
+@link(name="__sanitizer_cov_pcs_init")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op, may_panic])
+@std_cap_boundary(clears=[unsafe_op, may_panic])
 @no_alloc @no_panic
 pub extern "C" fn sancov_pcs_init(pcs_beg: *usize, pcs_end: *usize) {
     if pcs_beg.is_null() or pcs_end.is_null() or (pcs_beg.addr()) >= (pcs_end.addr()) {
@@ -429,58 +429,58 @@ pub extern "C" fn sancov_pcs_init(pcs_beg: *usize, pcs_end: *usize) {
 }
 
 /| SanCov callback 3/17: traces dynamic 8-bit integer comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_cmp1(arg1: u8, arg2: u8) {
     sancov_record_cmp4(arg1 as u32, arg2 as u32);
 }
 
 /| SanCov callback 4/17: traces dynamic 16-bit integer comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_cmp2(arg1: u16, arg2: u16) {
     sancov_record_cmp4(arg1 as u32, arg2 as u32);
 }
 
 /| SanCov callback 5/17: traces dynamic 32-bit integer comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_cmp4(arg1: u32, arg2: u32) {
     sancov_record_cmp4(arg1, arg2);
 }
 
 /| SanCov callback 6/17: traces dynamic 64-bit integer comparisons into `TORC8`.
-@link(name: "__sanitizer_cov_trace_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_cmp8(arg1: u64, arg2: u64) {
     sancov_record_cmp8(arg1, arg2);
 }
 
 /| SanCov callback 7/17: traces constant-operand 8-bit comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_const_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_const_cmp1") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_const_cmp1(arg1: u8, arg2: u8) {
     sancov_record_cmp4(arg1 as u32, arg2 as u32);
 }
 
 /| SanCov callback 8/17: traces constant-operand 16-bit comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_const_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_const_cmp2") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_const_cmp2(arg1: u16, arg2: u16) {
     sancov_record_cmp4(arg1 as u32, arg2 as u32);
 }
 
 /| SanCov callback 9/17: traces constant-operand 32-bit comparisons into `TORC4`.
-@link(name: "__sanitizer_cov_trace_const_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_const_cmp4") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_const_cmp4(arg1: u32, arg2: u32) {
     sancov_record_cmp4(arg1, arg2);
 }
 
 /| SanCov callback 10/17: traces constant-operand 64-bit comparisons into `TORC8`.
-@link(name: "__sanitizer_cov_trace_const_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_const_cmp8") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_const_cmp8(arg1: u64, arg2: u64) {
     sancov_record_cmp8(arg1, arg2);
 }
 
 /| SanCov callback 11/17: traces `switch` operands (`cases[0] = count`, `cases[2..]` = constants) into `TORC8`.
-@link(name: "__sanitizer_cov_trace_switch")
+@link(name="__sanitizer_cov_trace_switch")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_switch(val: u64, cases: *u64) {
     let slab: &mut TestHarnessSlab = deref_initialized_slab(ensure_harness_slab()) orelse return;
@@ -506,10 +506,10 @@ pub extern "C" fn sancov_trace_switch(val: u64, cases: *u64) {
 }
 
 /| SanCov callback 12/17: traces 32-bit dynamic divisors into `DIV8`.
-@link(name: "__sanitizer_cov_trace_div4")
+@link(name="__sanitizer_cov_trace_div4")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_div4(val: u32) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
@@ -519,10 +519,10 @@ pub extern "C" fn sancov_trace_div4(val: u32) {
 }
 
 /| SanCov callback 13/17: traces 64-bit dynamic divisors into `DIV8`.
-@link(name: "__sanitizer_cov_trace_div8")
+@link(name="__sanitizer_cov_trace_div8")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_div8(val: u64) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
@@ -532,16 +532,16 @@ pub extern "C" fn sancov_trace_div8(val: u64) {
 }
 
 /| SanCov callback 14/17: traces dynamic array/GEP indices into `TORC8`.
-@link(name: "__sanitizer_cov_trace_gep") @export @no_fuzz_instrument @no_alloc @no_panic
+@link(name="__sanitizer_cov_trace_gep") @export @no_fuzz_instrument @no_alloc @no_panic
 pub extern "C" fn sancov_trace_gep(idx: usize) {
     sancov_record_cmp8(0_u64, idx as u64);
 }
 
 /| SanCov callback 15/17: traces indirect call targets (`trace-pc-indir`).
-@link(name: "__sanitizer_cov_trace_pc_indir")
+@link(name="__sanitizer_cov_trace_pc_indir")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_pc_indir(callee: usize) {
     if deref_initialized_slab(ensure_harness_slab()) is .Some(slab) {
@@ -554,10 +554,10 @@ pub extern "C" fn sancov_trace_pc_indir(callee: usize) {
 }
 
 /| SanCov callback 16/17: assigns monotonic guard IDs across `[start..stop)` (`trace-pc-guard`).
-@link(name: "__sanitizer_cov_trace_pc_guard_init")
+@link(name="__sanitizer_cov_trace_pc_guard_init")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_pc_guard_init(start: *mut u32, stop: *mut u32) {
     if start.is_null() or stop.is_null() or start.addr() >= stop.addr() {
@@ -582,10 +582,10 @@ pub extern "C" fn sancov_trace_pc_guard_init(start: *mut u32, stop: *mut u32) {
 }
 
 /| SanCov callback 17/17: increments fallback 8-bit counter for `*guard` (`trace-pc-guard`).
-@link(name: "__sanitizer_cov_trace_pc_guard")
+@link(name="__sanitizer_cov_trace_pc_guard")
 @export
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 @no_alloc @no_panic
 pub extern "C" fn sancov_trace_pc_guard(guard: *mut u32) {
     if guard.is_null() {
@@ -607,7 +607,7 @@ pub extern "C" fn sancov_trace_pc_guard(guard: *mut u32) {
 
 // ------- SIMD Counter Sweep, Mutator & 5-Pass Shrinker --------
 /| Sweeps `cntrs` in paired 32-byte `Simd[u8, 16]` chunks into AFL's 9 logarithmic buckets (`STD-04` §3.6).
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 pub fn sweep_sancov_counters_simd(cntrs: &mut [u8], virgin_mask: &mut [u8], /): usize {
     let len: usize = if cntrs.len() < virgin_mask.len() => cntrs.len() else virgin_mask.len();
     var newly_unlocked: usize = 0;
@@ -672,7 +672,7 @@ pub fn sweep_sancov_counters_simd(cntrs: &mut [u8], virgin_mask: &mut [u8], /): 
 }
 
 /| Returns the total edge count across all disjoint `__sanitizer_cov_8bit_counters_init` spans.
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 pub fn total_sancov_edges(): usize {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
@@ -688,7 +688,7 @@ pub fn total_sancov_edges(): usize {
 }
 
 /| Zeros every registered `__sancov_cntrs` span individually (`0..cntrs_span_count`) without touching gap memory.
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
 pub fn zero_sancov_counters() {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
@@ -715,7 +715,7 @@ pub fn zero_sancov_counters() {
 }
 
 /| Sweeps all registered disjoint `cntrs_spans` across cumulative offsets in `virgin_mask` and zeros each span.
-@no_fuzz_instrument @std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+@no_fuzz_instrument @std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
 pub fn sweep_registered_sancov_counters(virgin_mask: &mut [u8], /): usize {
     let hdr_ptr: *mut TestHarnessTlsHeader = harness_tls_header_ptr();
     if hdr_ptr.is_null() {
@@ -803,7 +803,7 @@ pub fn sweep_registered_sancov_counters(virgin_mask: &mut [u8], /): usize {
 }
 
 /| Returns `true` when active `__sanitizer_cov_8bit_counters_init` counters are registered in this binary.
-@std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
 pub fn has_active_sancov_counters(): bool {
     return total_sancov_edges() > 0_usize;
 }
@@ -1021,8 +1021,7 @@ pub fn shrink_shortlex(
     initial: &[u8],
     recorded_spans: &[ChoiceSpan],
     is_reproducing: |&[u8]|: bool,
-    /,
-    *,
+    /, *,
     budget_ms: u64 = DEFAULT_SHRINK_BUDGET_MS,
 ): Vec[u8] {
     var best = Vec[u8].with_capacity(initial.len());
@@ -1354,8 +1353,7 @@ pub fn shrink_shortlex(
 pub fn save_crash_artifact(
     target_name: str,
     minimized: &[u8],
-    /,
-    *,
+    /, *,
     corpus_root: str = "tests/fuzz/corpus",
 ): String!FsError {
     let digest: [u8; 32] = blake3.hash(minimized);
@@ -1363,9 +1361,9 @@ pub fn save_crash_artifact(
     let hex16_str: str = Hex.encode_into(digest[0..8], &mut hex16_bytes) catch "0000000000000000";
     let slug: String = sanitize_artifact_slug(target_name);
     let dir_pb: PathBuf = Path(corpus_root) / slug.as_str();
-    dir_pb.mkdir(parents: true)?;
+    dir_pb.mkdir(parents=true)?;
     let artifact_pb: PathBuf = dir_pb.as_path() / f"crash-{hex16_str}.cxfuzz";
-    artifact_pb.write_atomic(minimized, durability: .CrashSafe)?;
+    artifact_pb.write_atomic(minimized, durability=.CrashSafe)?;
     var out_str = String.new();
     if artifact_pb.as_str() is .Some(valid_path) {
         out_str.push_str(valid_path);

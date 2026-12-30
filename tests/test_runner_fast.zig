@@ -106,6 +106,8 @@ pub const phase114f_std09_test = @import("unit/phase114f_std09_test.zig");
 pub const phase114g_lang_stdlib_test = @import("unit/phase114g_lang_stdlib_test.zig");
 /// Comprehensive Phase 11.4g `corex lsp` custom operator tokens, `@attr(key:)` IntelliSense, `W0401` fading, & `didChange` suite.
 pub const phase114g_lsp_ide_test = @import("unit/phase114g_lsp_ide_test.zig");
+/// Comprehensive Phase 11.4h (`DR-34` `ADR-34A` & `ADR-34B`) `key=val`/`key=`, `[T; _]`, 4-tier, LSP, & 11 Red-Team regressions suite.
+pub const phase114h_dr34_test = @import("unit/phase114h_dr34_test.zig");
 /// Unit tests for `diag/diagnostic.zig` and `diag/renderer.zig` (`DiagnosticSink`, `TransactionalPatcher`).
 pub const diagnostic_test = @import("unit/diagnostic_test.zig");
 /// Unit tests for `cli/style.zig`, `cli/box_draw.zig`, and `cli/router.zig`.
@@ -166,6 +168,7 @@ test "test_runner_references_all_fast_verification_suites" {
     _ = phase114f_std09_test;
     _ = phase114g_lang_stdlib_test;
     _ = phase114g_lsp_ide_test;
+    _ = phase114h_dr34_test;
     _ = diagnostic_test;
     _ = cli_router_test;
     _ = bench_harness_test;

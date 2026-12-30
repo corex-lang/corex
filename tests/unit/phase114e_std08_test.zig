@@ -689,20 +689,20 @@ test "test_phase114e_stage0_compiler_regressions_comptime_fmt_and_assoc_const" {
         \\
         \\    // [5] Same-file and cross-file default/keyword calls inside `f"…"` holes:
         \\    if (format_into(&mut m_buf, f"{fmt_item_tag(5_u32)}") catch "") != "109" { return 10; }
-        \\    if (format_into(&mut m_buf, f"{fmt_item_tag(5_u32, "ab", bracket: false)}") catch "") != "7" { return 11; }
+        \\    if (format_into(&mut m_buf, f"{fmt_item_tag(5_u32, "ab", bracket=false)}") catch "") != "7" { return 11; }
         \\    if (format_into(&mut m_buf, f"{plural(1, "byte")}") catch "") != "1 byte" { return 12; }
-        \\    if (format_into(&mut m_buf, f"{plural(2, "entry", include_count: false)}") catch "") != "entries" {
+        \\    if (format_into(&mut m_buf, f"{plural(2, "entry", include_count=false)}") catch "") != "entries" {
         \\        return 13;
         \\    }
         \\
         \\    // [6] `Styled[T]` & `Hyperlink[T]` outer `FmtSpec` forwarding (`:08.2f`, `:#06x`, `:04b`, `:?`):
-        \\    let flt_s = format_string(f"{(S.BR.BLUE | S.BOLD)(12.5_f64):08.2f}", caps: TermCaps.FULL);
+        \\    let flt_s = format_string(f"{(S.BR.BLUE | S.BOLD)(12.5_f64):08.2f}", caps=TermCaps.FULL);
         \\    if flt_s.as_str() != "\x1b[1;94m00012.50\x1b[22;39m" { return 14; }
-        \\    let hex_s = format_string(f"{S.CYAN(0x2a_u32):#06x}", caps: TermCaps.FULL);
+        \\    let hex_s = format_string(f"{S.CYAN(0x2a_u32):#06x}", caps=TermCaps.FULL);
         \\    if hex_s.as_str() != "\x1b[36m0x002a\x1b[39m" { return 15; }
-        \\    let link_bin = format_string(f"{S.link("https://corex.dev", 5_u8):04b}", caps: TermCaps.FULL);
+        \\    let link_bin = format_string(f"{S.link("https://corex.dev", 5_u8):04b}", caps=TermCaps.FULL);
         \\    if not link_bin.as_str().contains("0101") { return 16; }
-        \\    let dbg_box = format_string(f"{S.GREEN(MeterBox { mm: 42_i64 }):?}", caps: TermCaps.FULL);
+        \\    let dbg_box = format_string(f"{S.GREEN(MeterBox { mm: 42_i64 }):?}", caps=TermCaps.FULL);
         \\    if not dbg_box.as_str().contains("MeterBox") or not dbg_box.as_str().contains("42") { return 17; }
         \\    if Color.hex("#369").to_u24() != 0x336699_u32 { return 18; }
         \\    return 0;
@@ -729,12 +729,12 @@ test "test_phase114e_stage0_compiler_regressions_comptime_fmt_and_assoc_const" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Command schema carrying `examples` tuple aggregates and `choices` string slices.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "agg-probe", version: "0.1.0", about: "Probe {cmd}", examples: &[
+        \\@cli_command(name="agg-probe", version="0.1.0", about="Probe {cmd}", examples=&[
         \\    ("{cmd} --mode=fast", "Fast mode"),
         \\],)
         \\struct AggProbeCli {
         \\    /| Execution mode restricted to `choices`.
-        \\    @arg(long: "mode", value_name: "MODE", help: "Mode", choices: &["fast", "safe"])
+        \\    @arg(long="mode", value_name="MODE", help="Mode", choices=&["fast", "safe"])
         \\    mode: str = "fast",
         \\}
         \\
@@ -761,12 +761,12 @@ test "test_phase114e_stage0_compiler_regressions_comptime_fmt_and_assoc_const" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Command schema carrying `examples` tuple aggregates and `choices` string slices.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "agg-probe", version: "0.1.0", about: "Probe {cmd}", examples: &[
+        \\@cli_command(name="agg-probe", version="0.1.0", about="Probe {cmd}", examples=&[
         \\    ("{cmd} --mode=fast", "Fast mode"),
         \\],)
         \\struct AggProbeCli {
         \\    /| Execution mode restricted to `choices`.
-        \\    @arg(long: "mode", value_name: "MODE", help: "Mode", choices: &["fast", "safe"])
+        \\    @arg(long="mode", value_name="MODE", help="Mode", choices=&["fast", "safe"])
         \\    mode: str = "fast",
         \\}
         \\
@@ -891,7 +891,7 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
             \\    var buf: [u8; 32] = [0_u8; 32];
             \\    var sw = SliceWriter.new(&mut buf);
             \\    let out: Writer = sw.as_writer();
-            \\    if Term.hide_cursor(out, caps: TermCaps.FULL) is .Ok(guard) {
+            \\    if Term.hide_cursor(out, caps=TermCaps.FULL) is .Ok(guard) {
             \\        _ = &guard;
             \\    }
             \\    return 0;
@@ -905,7 +905,7 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
             \\use cx/ansi.TermCaps;
             \\use cx/cli.ProgressBarGuard;
             \\pub fn main(): i32 {
-            \\    let pb = ProgressBarGuard.start(10_u64, message: "Work", caps: .Some(TermCaps.NONE));
+            \\    let pb = ProgressBarGuard.start(10_u64, message="Work", caps=.Some(TermCaps.NONE));
             \\    _ = &pb;
             \\    return 0;
             \\}
@@ -916,13 +916,13 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
             .expected_code = .e0510_compile_assertion_failed,
             .source =
             \\use cx/cli;
-            \\@cli_command(name: "collide", version: "0.1.0", about: "Collision probe")
+            \\@cli_command(name="collide", version="0.1.0", about="Collision probe")
             \\struct CollideOpts {
-            \\    @flag(short: 'n', long: "dry-run", help: "Dry run")
+            \\    @flag(short='n', long="dry-run", help="Dry run")
             \\    dry_run: bool = false,
-            \\    @flag(short: 't', long: "trace", help: "Trace")
+            \\    @flag(short='t', long="trace", help="Trace")
             \\    trace: bool = false,
-            \\    @flag(short_alias: "nt", long: "no-trace", help: "Collides with -n + -t cluster")
+            \\    @flag(short_alias="nt", long="no-trace", help="Collides with -n + -t cluster")
             \\    no_trace: bool = false,
             \\}
             \\pub fn main(): i32 {
@@ -936,9 +936,9 @@ test "test_phase114e_compile_fail_comptime_hex_linear_guards_cli_collisions_and_
             .expected_code = .e0510_compile_assertion_failed,
             .source =
             \\use cx/cli;
-            \\@cli_command(name: "bad-alias", version: "0.1.0", about: "Digit alias probe")
+            \\@cli_command(name="bad-alias", version="0.1.0", about="Digit alias probe")
             \\struct BadAliasOpts {
-            \\    @flag(short_alias: "42", long: "forty-two", help: "Ambiguous with negative -42")
+            \\    @flag(short_alias="42", long="forty-two", help="Ambiguous with negative -42")
             \\    forty_two: bool = false,
             \\}
             \\pub fn main(): i32 {
@@ -1059,16 +1059,16 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Schema fixture carrying static `.rodata` `examples` tuple slices.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "ex-tool", version: "0.1.0", about: "Examples probe", examples: &[
+        \\@cli_command(name="ex-tool", version="0.1.0", about="Examples probe", examples=&[
         \\    ("{cmd} --fast", "Fast execution"),
         \\    ("{cmd} --check", "Dry-run check"),
         \\],)
         \\struct ExampleRefCli {
         \\    /| Check mode switch.
-        \\    @flag(long: "check", help: "Check mode")
+        \\    @flag(long="check", help="Check mode")
         \\    check: bool = false,
         \\    /| Fast mode switch.
-        \\    @flag(long: "fast", help: "Fast mode")
+        \\    @flag(long="fast", help="Fast mode")
         \\    fast: bool = false,
         \\}
         \\
@@ -1111,12 +1111,12 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
         \\// ---------------------------------------- MAIN -----------------------------------------
         \\pub fn main(): i32 {
         \\    let heap_str = String.from_str("heap-borrowed");
-        \\    let styled_heap = format_string(f"{S.BOLD(&heap_str)}", caps: TermCaps.FULL);
+        \\    let styled_heap = format_string(f"{S.BOLD(&heap_str)}", caps=TermCaps.FULL);
         \\    if styled_heap.as_str() != "\x1b[1mheap-borrowed\x1b[22m" or heap_str.len() != 13_usize {
         \\        return 1;
         \\    }
         \\    let r_styled = &S.BOLD(42_i32);
-        \\    if format_string(f"{r_styled}", caps: TermCaps.FULL).as_str() != "\x1b[1m42\x1b[22m" {
+        \\    if format_string(f"{r_styled}", caps=TermCaps.FULL).as_str() != "\x1b[1m42\x1b[22m" {
         \\        return 2;
         \\    }
         \\    println(f"{r_styled}");
@@ -1200,9 +1200,9 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
             .expected_code = .e0510_compile_assertion_failed,
             .source =
             \\use cx/cli;
-            \\@cli_command(name: "bad-kebab", version: "0.1.0", about: "Non-kebab probe")
+            \\@cli_command(name="bad-kebab", version="0.1.0", about="Non-kebab probe")
             \\struct BadKebabCli {
-            \\    @flag(long: "CamelCase", help: "Must be lower-kebab-case")
+            \\    @flag(long="CamelCase", help="Must be lower-kebab-case")
             \\    camel: bool = false,
             \\}
             \\pub fn main(): i32 {
@@ -1216,9 +1216,9 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
             .expected_code = .e0510_compile_assertion_failed,
             .source =
             \\use cx/cli;
-            \\@cli_command(name: "bad-single-long", version: "0.1.0", about: "Single-letter long probe")
+            \\@cli_command(name="bad-single-long", version="0.1.0", about="Single-letter long probe")
             \\struct BadSingleLongCli {
-            \\    @flag(long: "x", help: "Single-letter flag must use short")
+            \\    @flag(long="x", help="Single-letter flag must use short")
             \\    x_flag: bool = false,
             \\}
             \\pub fn main(): i32 {
@@ -1271,7 +1271,7 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
         try std.testing.expect(bold_sink.hasErrors());
     }
 
-    // [4] `&self` callable field inside misaligned `@repr(C, packed: true)` struct is rejected:
+    // [4] `&self` callable field inside misaligned `@repr(C, packed=true)` struct is rejected:
     {
         const packed_fid = FileId.fromInt(421);
         try mountUserSourceIntoDb(
@@ -1285,7 +1285,7 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
             \\impl RefCallable {
             \\    pub fn call(&self): u32 => self.code;
             \\}
-            \\@repr(C, packed: true)
+            \\@repr(C, packed=true)
             \\struct PackedHolder {
             \\    tag: u8,
             \\    cb: RefCallable,
@@ -1312,7 +1312,7 @@ test "test_phase114e_regressions_compile_fail_and_soundness" {
             &vfs_map,
             bomb_fid,
             "src/attr_repeat_bomb.cx",
-            \\@attribute_schema(targets: .Struct)
+            \\@attribute_schema(targets=.Struct)
             \\pub struct MyAttr {
             \\    pub cube: &[[[i32; 4096]; 4096]] = &[],
             \\}
@@ -2111,26 +2111,26 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| `@cli_command` v2 fixture testing `short_alias`, `default_missing`, `choices`, and `-vvv`.
         \\@derive(Copy, Equatable, Clone, Debug)
-        \\@cli_command(name: "corex-tool", version: "0.1.0", about: "Build {cmd}", examples: &[
+        \\@cli_command(name="corex-tool", version="0.1.0", about="Build {cmd}", examples=&[
         \\    ("{cmd} -nt -vvv --color", "Run {cmd}"),
         \\],)
         \\struct ToolV2Cli {
         \\    /| Optional color mode (`--color[=WHEN]`, bare `--color` -> `"always"`).
-        \\    @arg(long: "color", value_name: "WHEN", help: "Color mode", default_missing: "always", choices: &[
+        \\    @arg(long="color", value_name="WHEN", help="Color mode", default_missing="always", choices=&[
         \\        "auto",
         \\        "always",
         \\        "never",
         \\    ],)
         \\    color: ColorChoice = .Auto,
         \\    /| Multi-char short alias (`-nt`, `--no-trace`).
-        \\    @flag(short_alias: "nt", long: "no-trace", help: "Disable trace")
+        \\    @flag(short_alias="nt", long="no-trace", help="Disable trace")
         \\    no_trace: bool = false,
         \\    /| Counted verbosity (`-v` / `-vvv`).
-        \\    @flag(short: 'v', long: "verbose", help: "Verbosity count")
+        \\    @flag(short='v', long="verbose", help="Verbosity count")
         \\    verbose: u8 = 0,
         \\}
         \\
-        \\/| Minimal serializable struct testing `SW-034` `json.to_string(*, pretty: true)`.
+        \\/| Minimal serializable struct testing `SW-034` `json.to_string(*, pretty=true)`.
         \\@derive(Copy, Equatable, Serialize, Deserialize)
         \\struct SampleJsonCfg {
         \\    /| Port value.
@@ -2227,14 +2227,14 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\    once_gate.call_once(|| { once_runs += 10_u32; });
         \\    if not once_gate.is_completed() or once_runs != 1_u32 { return false; }
         \\    if ((S.BOLD | S.RESET) | S.RED) != (S.BOLD | (S.RESET | S.RED)) { return false; }
-        \\    let nested = format_string(f"{(S.BOLD | S.CYAN)(f"a {S.DIM("b")} c")}", caps: TermCaps.FULL);
+        \\    let nested = format_string(f"{(S.BOLD | S.CYAN)(f"a {S.DIM("b")} c")}", caps=TermCaps.FULL);
         \\    if nested.as_str() != "\x1b[1;36ma \x1b[22;2mb\x1b[22;1m c\x1b[22;39m" { return false; }
         \\    let theme = ThemePalette { accent: S.BR.BLUE | S.BOLD };
-        \\    let num_styled = format_string(f"{theme.accent(12.5_f64):08.2f} ms", caps: TermCaps.FULL);
+        \\    let num_styled = format_string(f"{theme.accent(12.5_f64):08.2f} ms", caps=TermCaps.FULL);
         \\    if num_styled.as_str() != "\x1b[1;94m00012.50\x1b[22;39m ms" { return false; }
         \\    let link_styled = format_string(
         \\        f"{S.link("https://corex.dev", f"doc {S.BOLD("v1")}")}",
-        \\        caps: TermCaps.FULL,
+        \\        caps=TermCaps.FULL,
         \\    );
         \\    if link_styled.as_str() != "\x1b]8;;https://corex.dev\x1b\\doc \x1b[1mv1\x1b[22m\x1b]8;;\x1b\\" {
         \\        return false;
@@ -2243,13 +2243,13 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\    let gray_span = S.rgb(114_u8, 116_u8, 114_u8)("gray");
         \\    let caps256 = TermCaps { color_depth: .Ansi256, ..TermCaps.NONE };
         \\    let caps16 = TermCaps { color_depth: .Ansi16, ..TermCaps.NONE };
-        \\    if format_string(f"{gray_span}", caps: caps256).as_str() != "\x1b[38;5;243mgray\x1b[39m" { return false; }
-        \\    if format_string(f"{gray_span}", caps: caps16).as_str() != "\x1b[90mgray\x1b[39m" { return false; }
-        \\    if format_string(f"{gray_span}", caps: TermCaps.NONE).as_str() != "gray" { return false; }
+        \\    if format_string(f"{gray_span}", caps=caps256).as_str() != "\x1b[38;5;243mgray\x1b[39m" { return false; }
+        \\    if format_string(f"{gray_span}", caps=caps16).as_str() != "\x1b[90mgray\x1b[39m" { return false; }
+        \\    if format_string(f"{gray_span}", caps=TermCaps.NONE).as_str() != "gray" { return false; }
         \\
         \\    var arena = Arena.new();
         \\    var strip_arena = Arena.new();
-        \\    let cjk_styled = format_string(f"{S.GREEN("你好世界")}", caps: TermCaps.FULL);
+        \\    let cjk_styled = format_string(f"{S.GREEN("你好世界")}", caps=TermCaps.FULL);
         \\    if visible_width(cjk_styled.as_str()) != 8_usize {
         \\        (own strip_arena).release();
         \\        (own arena).release();
@@ -2275,8 +2275,8 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\            GradientStop { color: Color.hex("#00FFFF"), position: 1.0_f32 },
         \\        ];
         \\        let gspec = GradientSpec { stops: &stops, .. };
-        \\        if write_gradient(&mut out_w, "CX", &gspec, caps: TermCaps.FULL) is .Err(_) { return false; }
-        \\        if Term.begin_sync_update(out_w, caps: TermCaps.FULL) is .Ok(var guard) {
+        \\        if write_gradient(&mut out_w, "CX", &gspec, caps=TermCaps.FULL) is .Err(_) { return false; }
+        \\        if Term.begin_sync_update(out_w, caps=TermCaps.FULL) is .Ok(var guard) {
         \\            if guard.writer().write_all(b"F") is .Err(_) {
         \\                (own guard).discard_on_err();
         \\                return false;
@@ -2309,19 +2309,19 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\    var sw = SliceWriter.new(&mut buf);
         \\    {
         \\        var out_w: Writer = sw.as_writer();
-        \\        if write_banner(&mut out_w, "CoreX", subtitle: "STD-08", caps: TermCaps.NONE) is .Err(_) {
+        \\        if write_banner(&mut out_w, "CoreX", subtitle="STD-08", caps=TermCaps.NONE) is .Err(_) {
         \\            return false;
         \\        }
         \\        if write_box(
         \\            &mut out_w,
         \\            "你好世界宽字符裁剪\n{hr}\nClean row",
-        \\            title: "Box",
-        \\            options: BoxOptions { width: 16, .. },
-        \\            caps: TermCaps.NONE,
+        \\            title="Box",
+        \\            options=BoxOptions { width: 16, .. },
+        \\            caps=TermCaps.NONE,
         \\        ) is .Err(_) {
         \\            return false;
         \\        }
-        \\        if write_log(&mut out_w, .Success, "built", scope: "cli", caps: TermCaps.NONE) is .Err(_) {
+        \\        if write_log(&mut out_w, .Success, "built", scope="cli", caps=TermCaps.NONE) is .Err(_) {
         \\            return false;
         \\        }
         \\        if write_completions[ToolV2Cli](&mut out_w, .Zsh) is .Err(_) { return false; }
@@ -2332,32 +2332,32 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\        return false;
         \\    }
         \\
-        \\    var pb = ProgressBarGuard.start(4_u64, message: "Step", caps: .Some(TermCaps.NONE));
+        \\    var pb = ProgressBarGuard.start(4_u64, message="Step", caps=.Some(TermCaps.NONE));
         \\    if pb.inc(2_u64) is .Err(_) {
         \\        (own pb).discard_on_err();
         \\        return false;
         \\    }
         \\    if (own pb).finish_and_clear() is .Err(_) { return false; }
-        \\    var th = ThrobberGuard.start("Spin", caps: .Some(TermCaps.NONE));
+        \\    var th = ThrobberGuard.start("Spin", caps=.Some(TermCaps.NONE));
         \\    if th.tick() is .Err(_) {
         \\        (own th).discard_on_err();
         \\        return false;
         \\    }
         \\    if (own th).finish_and_clear() is .Err(_) { return false; }
         \\
-        \\    // `SW-034` `plural` + `json.to_string(pretty: true)` + `ignore_ascii_case`:
+        \\    // `SW-034` `plural` + `json.to_string(pretty=true)` + `ignore_ascii_case`:
         \\    var p_buf: [u8; 64] = [0_u8; 64];
         \\    if (format_into(&mut p_buf, f"{plural(0, "")}") catch "") != "0" { return false; }
         \\    if (format_into(&mut p_buf, f"{plural(2, "quiz"):>11}") catch "") != "  2 quizzes" { return false; }
-        \\    let pretty_j = json.to_string(&SampleJsonCfg { port: 8080_u16 }, pretty: true) catch return false;
+        \\    let pretty_j = json.to_string(&SampleJsonCfg { port: 8080_u16 }, pretty=true) catch return false;
         \\    if not pretty_j.as_str().contains("\n  \"port\": 8080") { return false; }
         \\    let probe_s = "CoreX-Engine";
-        \\    if not probe_s.equals("corex-engine", ignore_ascii_case: true) { return false; }
-        \\    if not probe_s.starts_with("COREX", ignore_ascii_case: true) { return false; }
-        \\    if not probe_s.ends_with("ENGINE", ignore_ascii_case: true) { return false; }
-        \\    if not probe_s.contains("rex-eng", ignore_ascii_case: true) { return false; }
-        \\    if probe_s.find("ENGINE", ignore_ascii_case: true) != .Some(6_usize) { return false; }
-        \\    return probe_s.rfind("corex", ignore_ascii_case: true) == .Some(0_usize);
+        \\    if not probe_s.equals("corex-engine", ignore_ascii_case=true) { return false; }
+        \\    if not probe_s.starts_with("COREX", ignore_ascii_case=true) { return false; }
+        \\    if not probe_s.ends_with("ENGINE", ignore_ascii_case=true) { return false; }
+        \\    if not probe_s.contains("rex-eng", ignore_ascii_case=true) { return false; }
+        \\    if probe_s.find("ENGINE", ignore_ascii_case=true) != .Some(6_usize) { return false; }
+        \\    return probe_s.rfind("corex", ignore_ascii_case=true) == .Some(0_usize);
         \\}
         \\
         \\/| Verifies `cx/time` Neri-Schneider EAF civil calendar, RFC 3339/9557, and `cx/serde/toml` unification.
@@ -2377,15 +2377,15 @@ test "test_phase114e_four_tier_parity_color_ansi_cli_v2_sw034_time_and_toml" {
         \\
         \\    var dt_buf: [u8; 40] = [0_u8; 40];
         \\    if pre_ep.format_rfc3339_into(&mut dt_buf) != "1969-12-31T23:59:59.500Z" { return false; }
-        \\    if pre_ep.format_rfc3339_into(&mut dt_buf, frac_digits: .Some(1_u8)) != "1969-12-31T23:59:59.5Z" {
+        \\    if pre_ep.format_rfc3339_into(&mut dt_buf, frac_digits=.Some(1_u8)) != "1969-12-31T23:59:59.5Z" {
         \\        return false;
         \\    }
         \\
         \\    // Unified `cx/serde/toml` datetime validation via `cx/time`:
         \\    var arena = Arena.new();
         \\    let bad_feb29 = toml.parse_cst(&mut arena, "ts = 2026-02-29T12:00:00Z\n") is .Err(_);
-        \\    let ok_v11_hm = toml.parse_cst(&mut arena, "tm = 07:32\n", spec: .V1_1) is .Ok(_);
-        \\    let bad_v10_hm = toml.parse_cst(&mut arena, "tm = 07:32\n", spec: .V1_0) is .Err(_);
+        \\    let ok_v11_hm = toml.parse_cst(&mut arena, "tm = 07:32\n", spec=.V1_1) is .Ok(_);
+        \\    let bad_v10_hm = toml.parse_cst(&mut arena, "tm = 07:32\n", spec=.V1_0) is .Err(_);
         \\    (own arena).release();
         \\    return bad_feb29 and ok_v11_hm and bad_v10_hm;
         \\}
@@ -2650,7 +2650,7 @@ test "test_phase114e_sim_determinism_live_progress_partial_print_prompts_and_utc
         \\            assert(UtcOffset.local_at_unix_secs(1_775_000_000_i64) == UtcOffset.UTC);
         \\            assert(DateTime.now_local().offset == UtcOffset.UTC);
         \\        },
-        \\        config: cfg,
+        \\        config=cfg,
         \\    );
         \\    if run_res is .Err(_) { return 1; }
         \\
@@ -2682,7 +2682,7 @@ test "test_phase114e_sim_determinism_live_progress_partial_print_prompts_and_utc
         \\
         \\    with context.reactor = &raw vtable {
         \\        with context.reactor_ctx = (&raw mut harness).cast[opaque]() {
-        \\            var pb = ProgressBarGuard.start(10_u64, message: "Build", caps: .Some(live_caps));
+        \\            var pb = ProgressBarGuard.start(10_u64, message="Build", caps=.Some(live_caps));
         \\            if pb.set_position(5_u64) is .Err(_) {
         \\                (own pb).discard_on_err();
         \\                return 2;
@@ -2705,14 +2705,14 @@ test "test_phase114e_sim_determinism_live_progress_partial_print_prompts_and_utc
         \\                    return 18;
         \\                }
         \\            }
-        \\            if (own pb).finish(final_message: "Done") is .Err(_) { return 3; }
+        \\            if (own pb).finish(final_message="Done") is .Err(_) { return 3; }
         \\
-        \\            let key_opt = read_key(caps: .Some(live_caps)) catch return 4;
+        \\            let key_opt = read_key(caps=.Some(live_caps)) catch return 4;
         \\            if (key_opt orelse return 5).code != KeyCode.Up { return 6; }
-        \\            if not (confirm("Proceed?", caps: .Some(live_caps)) catch return 7) { return 8; }
-        \\            let name_s = prompt_input("Name", caps: .Some(live_caps)) catch return 9;
+        \\            if not (confirm("Proceed?", caps=.Some(live_caps)) catch return 7) { return 8; }
+        \\            let name_s = prompt_input("Name", caps=.Some(live_caps)) catch return 9;
         \\            if name_s.as_str() != "coreX" { return 10; }
-        \\            let count_v: u32 = prompt_parsed[u32]("Count", caps: .Some(live_caps)) catch return 11;
+        \\            let count_v: u32 = prompt_parsed[u32]("Count", caps=.Some(live_caps)) catch return 11;
         \\            if count_v != 42_u32 { return 12; }
         \\        }
         \\    }
@@ -2762,20 +2762,20 @@ test "test_phase114e_wasm32_freestanding_cli_v2_under_10kb_zero_host_imports" {
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\/| Minimal freestanding `@cli_command` v2 schema.
         \\@derive(Copy, Equatable)
-        \\@cli_command(name: "wasm-v2", version: "0.1.0", about: "Freestanding {cmd}")
+        \\@cli_command(name="wasm-v2", version="0.1.0", about="Freestanding {cmd}")
         \\struct WasmV2Opts {
         \\    /| Optional-value color flag (`--color[=WHEN]`).
-        \\    @arg(long: "color", value_name: "WHEN", help: "Color", default_missing: "always", choices: &[
+        \\    @arg(long="color", value_name="WHEN", help="Color", default_missing="always", choices=&[
         \\        "auto",
         \\        "always",
         \\        "never",
         \\    ],)
         \\    color: ColorChoice = .Auto,
         \\    /| Multi-char short alias (`-nt`, `--no-trace`).
-        \\    @flag(short_alias: "nt", long: "no-trace", help: "Disable trace")
+        \\    @flag(short_alias="nt", long="no-trace", help="Disable trace")
         \\    no_trace: bool = false,
         \\    /| Counted verbosity (`-v` / `-vvv`).
-        \\    @flag(short: 'v', long: "verbose", help: "Verbosity")
+        \\    @flag(short='v', long="verbose", help="Verbosity")
         \\    verbose: u8 = 0,
         \\}
         \\

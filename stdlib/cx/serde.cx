@@ -35,7 +35,7 @@ pub use ./serde/toml;
 
 // ---------------------------------------- TYPES ----------------------------------------
 // ------------- Attributes, Formats & Error Types --------------
-/| Identifier case conversion rule applied by `@serde(rename_all: …)` (`STD-04` §2.4).
+/| Identifier case conversion rule applied by `@serde(rename_all=…)` (`STD-04` §2.4).
 @derive(Copy, Equatable, Clone, Debug)
 pub enum RenameRule: u8 {
     /| Preserve declared `.cx` identifier verbatim (`0`).
@@ -57,7 +57,7 @@ pub enum RenameRule: u8 {
 }
 
 /| Unified compile-time `@serde(…)` schema for `struct`, `enum`, field, and variant items (`STD-04` §2.2).
-@attribute_schema(targets: .Struct | .Enum | .StructField | .EnumVariant)
+@attribute_schema(targets=.Struct | .Enum | .StructField | .EnumVariant)
 @derive(Copy, Equatable, Clone, Debug)
 pub struct SerdeAttr {
     /| Explicit wire key or variant name overriding `rename_all` and the `.cx` identifier.
@@ -120,7 +120,7 @@ pub enum SerdeErrorKind: u8 {
     TrailingCharacters = 9,
     /| Required struct field or enum tag/content key was absent from input map (`10`).
     MissingRequiredField = 10,
-    /| Unknown struct field encountered under `@serde(deny_unknown_fields: true)` (`11`).
+    /| Unknown struct field encountered under `@serde(deny_unknown_fields=true)` (`11`).
     UnknownField = 11,
     /| Enum variant name or discriminant index did not match any non-skipped variant (`12`).
     UnknownVariant = 12,
@@ -129,7 +129,7 @@ pub enum SerdeErrorKind: u8 {
     /| TOML `[table]` reopened an explicit table or attempted to extend a closed inline table (`14`).
     ReopenedTableOrInlineExtension = 14,
     /| TOML v1.1.0 feature encountered while parsing under strict `TomlSpec.V1_0` (`15`).
-    @expect(W0201, reason: "spec-locked TOML v1.0 compatibility tag in STD-04")
+    @expect(W0201, reason="spec-locked TOML v1.0 compatibility tag in STD-04")
     V1_0ForbiddenConstruct = 15,
     /| `.None` (`null`) value encountered at standalone/array position in TOML (`16`).
     UnsupportedTomlNull = 16,
@@ -162,7 +162,7 @@ pub struct SerdeError {
 pub enum EnumTag {
     /| Compact `0`-based variant declaration ordinal (`cx.serde.bin`).
     Index(u32),
-    /| UTF-8 variant identifier or `@serde(rename: …)` string (`cx.serde.json` / `cx.serde.toml`).
+    /| UTF-8 variant identifier or `@serde(rename=…)` string (`cx.serde.json` / `cx.serde.toml`).
     Name(str),
 }
 
@@ -282,7 +282,7 @@ pub struct DeserializerVTable {
     pub enum_end: fn(*mut opaque, bool): unit!SerdeError,
     /| Skips the next complete wire value (in $O(1)$ on `JsonTape` and `TomlCst`).
     pub skip_value: fn(*mut opaque): unit!SerdeError,
-    /| Saves the current read cursor position in $O(1)$ for `@serde(tag: …)` and `@serde(untagged: true)`.
+    /| Saves the current read cursor position in $O(1)$ for `@serde(tag=…)` and `@serde(untagged=true)`.
     pub save_cursor: fn(*mut opaque): usize,
     /| Restores a previously saved read cursor position in $O(1)$.
     pub restore_cursor: fn(*mut opaque, usize),
@@ -324,7 +324,7 @@ enum EnumWireMode: u8 {
     Internal = 2,
     /| Adjacently tagged `{"tag": "Variant", "content": payload}`.
     Adjacent = 3,
-    /| Untagged structural trial-and-rewind (`@serde(untagged: true)`).
+    /| Untagged structural trial-and-rewind (`@serde(untagged=true)`).
     Untagged = 4,
 }
 
@@ -1337,7 +1337,7 @@ fn derive_deserialize_enum[T](de: &mut Deserializer, /): T!SerdeError {
         de.restore_cursor(saved_pos);
         return .Err(SerdeError { kind: .UnknownVariant, .. });
     } else if HAS_TAG {
-        // [3] Internally or Adjacently Tagged (`@serde(tag: "…", [content: "…"])`):
+        // [3] Internally or Adjacently Tagged (`@serde(tag="…", [content="…"])`):
         let map_start_pos: usize = de.save_cursor();
         _ = de.map_begin()?;
         var has_found_tag = false;
@@ -1494,13 +1494,13 @@ impl Serializer {
     /| Constructs a `Serializer` from caller-managed `ctx` and static/scoped `vtable`.
     /|
     /| unsafe: `vtable` must be non-null and outlive the returned `Serializer`, and `ctx` must satisfy every `vtable` callback invariant.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *SerializerVTable, /): Serializer {
         return Serializer { ctx, vtable };
     }
 
     /| Returns the active `SerdeFormat` of this serializer.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn format(&self): SerdeFormat {
         return unsafe {
             self.vtable.*.format
@@ -1508,7 +1508,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`bool`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_bool(&mut self, val: bool, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_bool)(self.ctx, val)
@@ -1516,7 +1516,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`i64`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_i64(&mut self, val: i64, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_i64)(self.ctx, val)
@@ -1524,7 +1524,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`i128`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_i128(&mut self, val: i128, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_i128)(self.ctx, val)
@@ -1532,7 +1532,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`u64`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_u64(&mut self, val: u64, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_u64)(self.ctx, val)
@@ -1540,7 +1540,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`u128`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_u128(&mut self, val: u128, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_u128)(self.ctx, val)
@@ -1548,7 +1548,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`f32`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_f32(&mut self, val: f32, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_f32)(self.ctx, val)
@@ -1556,7 +1556,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`f64`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_f64(&mut self, val: f64, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_f64)(self.ctx, val)
@@ -1564,7 +1564,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`char`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_char(&mut self, val: char, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_char)(self.ctx, val)
@@ -1572,7 +1572,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`str`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_str(&mut self, val: str, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_str)(self.ctx, val)
@@ -1580,7 +1580,7 @@ impl Serializer {
     }
 
     /| Writes `val` (`&[u8]`) into the underlying codec sink.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_bytes(&mut self, val: &[u8], /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_bytes)(self.ctx, val)
@@ -1588,7 +1588,7 @@ impl Serializer {
     }
 
     /| Writes an absent `Option.None` marker.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_none(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_none)(self.ctx)
@@ -1596,7 +1596,7 @@ impl Serializer {
     }
 
     /| Writes an `Option.Some` prefix marker before serializing the inner value.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn write_some_begin(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.write_some_begin)(self.ctx)
@@ -1604,7 +1604,7 @@ impl Serializer {
     }
 
     /| Opens a sequence with optional known element count `len`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_begin(&mut self, len: usize?, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.seq_begin)(self.ctx, len)
@@ -1612,7 +1612,7 @@ impl Serializer {
     }
 
     /| Marks the start of sequence element `idx`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_elem(&mut self, idx: usize, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.seq_elem)(self.ctx, idx)
@@ -1620,7 +1620,7 @@ impl Serializer {
     }
 
     /| Closes the active sequence.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.seq_end)(self.ctx)
@@ -1628,7 +1628,7 @@ impl Serializer {
     }
 
     /| Opens a map/object with optional known entry count `len`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_begin(&mut self, len: usize?, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_begin)(self.ctx, len)
@@ -1636,7 +1636,7 @@ impl Serializer {
     }
 
     /| Marks the start of map entry key `idx`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_key(&mut self, idx: usize, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_key)(self.ctx, idx)
@@ -1644,7 +1644,7 @@ impl Serializer {
     }
 
     /| Transitions from map entry key to map entry value.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_val(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_val)(self.ctx)
@@ -1652,7 +1652,7 @@ impl Serializer {
     }
 
     /| Closes the active map/object.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_end)(self.ctx)
@@ -1660,7 +1660,7 @@ impl Serializer {
     }
 
     /| Writes an externally tagged unit enum variant `(ordinal, name)`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_unit(&mut self, ordinal: u32, name: str, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_unit)(self.ctx, ordinal, name)
@@ -1668,7 +1668,7 @@ impl Serializer {
     }
 
     /| Opens an externally tagged newtype/tuple enum variant `(ordinal, name)`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_newtype_begin(&mut self, ordinal: u32, name: str, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_newtype_begin)(self.ctx, ordinal, name)
@@ -1676,7 +1676,7 @@ impl Serializer {
     }
 
     /| Closes an externally tagged newtype/tuple enum variant.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_newtype_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_newtype_end)(self.ctx)
@@ -1684,7 +1684,7 @@ impl Serializer {
     }
 
     /| Opens an externally tagged struct enum variant `(ordinal, name, len)`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_struct_begin(&mut self, ordinal: u32, name: str, len: usize?, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_struct_begin)(self.ctx, ordinal, name, len)
@@ -1692,7 +1692,7 @@ impl Serializer {
     }
 
     /| Closes an externally tagged struct enum variant.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_struct_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_struct_end)(self.ctx)
@@ -1704,13 +1704,13 @@ impl Deserializer {
     /| Constructs a `Deserializer` from caller-managed `ctx` and static/scoped `vtable`.
     /|
     /| unsafe: `vtable` must be non-null and outlive the returned `Deserializer`, and `ctx` must satisfy every `vtable` callback invariant.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub unsafe fn from_raw(ctx: *mut opaque, vtable: *DeserializerVTable, /): Deserializer {
         return Deserializer { ctx, vtable };
     }
 
     /| Returns the active `SerdeFormat` of this deserializer.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn format(&self): SerdeFormat {
         return unsafe {
             self.vtable.*.format
@@ -1718,7 +1718,7 @@ impl Deserializer {
     }
 
     /| Reads a `bool` scalar.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_bool(&mut self): bool!SerdeError {
         return unsafe {
             (self.vtable.*.read_bool)(self.ctx)
@@ -1726,7 +1726,7 @@ impl Deserializer {
     }
 
     /| Reads a signed 64-bit integer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_i64(&mut self): i64!SerdeError {
         return unsafe {
             (self.vtable.*.read_i64)(self.ctx)
@@ -1734,7 +1734,7 @@ impl Deserializer {
     }
 
     /| Reads a signed 128-bit integer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_i128(&mut self): i128!SerdeError {
         return unsafe {
             (self.vtable.*.read_i128)(self.ctx)
@@ -1742,7 +1742,7 @@ impl Deserializer {
     }
 
     /| Reads an unsigned 64-bit integer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_u64(&mut self): u64!SerdeError {
         return unsafe {
             (self.vtable.*.read_u64)(self.ctx)
@@ -1750,7 +1750,7 @@ impl Deserializer {
     }
 
     /| Reads an unsigned 128-bit integer.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_u128(&mut self): u128!SerdeError {
         return unsafe {
             (self.vtable.*.read_u128)(self.ctx)
@@ -1758,7 +1758,7 @@ impl Deserializer {
     }
 
     /| Reads an `f32` scalar.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_f32(&mut self): f32!SerdeError {
         return unsafe {
             (self.vtable.*.read_f32)(self.ctx)
@@ -1766,7 +1766,7 @@ impl Deserializer {
     }
 
     /| Reads an `f64` scalar.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_f64(&mut self): f64!SerdeError {
         return unsafe {
             (self.vtable.*.read_f64)(self.ctx)
@@ -1774,7 +1774,7 @@ impl Deserializer {
     }
 
     /| Reads a `char` Unicode scalar.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_char(&mut self): char!SerdeError {
         return unsafe {
             (self.vtable.*.read_char)(self.ctx)
@@ -1782,7 +1782,7 @@ impl Deserializer {
     }
 
     /| Reads a UTF-8 `str` slice.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_str(&mut self): str!SerdeError {
         return unsafe {
             (self.vtable.*.read_str)(self.ctx)
@@ -1790,7 +1790,7 @@ impl Deserializer {
     }
 
     /| Reads `(str, is_borrowed_from_input)` for zero-copy `CowStr` construction.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_str_borrowed_flag(&mut self): (str, bool)!SerdeError {
         return unsafe {
             (self.vtable.*.read_str_borrowed_flag)(self.ctx)
@@ -1798,7 +1798,7 @@ impl Deserializer {
     }
 
     /| Reads a raw byte slice `&[u8]`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_bytes(&mut self): (&[u8])!SerdeError {
         return unsafe {
             (self.vtable.*.read_bytes)(self.ctx)
@@ -1806,7 +1806,7 @@ impl Deserializer {
     }
 
     /| Checks whether an `Option` wire value is `.Some` (`true`) or `.None` (`false`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn read_is_some(&mut self): bool!SerdeError {
         return unsafe {
             (self.vtable.*.read_is_some)(self.ctx)
@@ -1814,7 +1814,7 @@ impl Deserializer {
     }
 
     /| Opens a sequence and returns an optional wire-bounded element count hint.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_begin(&mut self): usize?!SerdeError {
         return unsafe {
             (self.vtable.*.seq_begin)(self.ctx)
@@ -1822,7 +1822,7 @@ impl Deserializer {
     }
 
     /| Returns `true` if another element remains in the active sequence.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_has_next(&mut self): bool!SerdeError {
         return unsafe {
             (self.vtable.*.seq_has_next)(self.ctx)
@@ -1830,7 +1830,7 @@ impl Deserializer {
     }
 
     /| Closes the active sequence.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn seq_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.seq_end)(self.ctx)
@@ -1838,7 +1838,7 @@ impl Deserializer {
     }
 
     /| Opens a map/object and returns an optional wire-bounded entry count hint.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_begin(&mut self): usize?!SerdeError {
         return unsafe {
             (self.vtable.*.map_begin)(self.ctx)
@@ -1846,7 +1846,7 @@ impl Deserializer {
     }
 
     /| Returns `true` if another entry remains in the active map.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_has_next(&mut self): bool!SerdeError {
         return unsafe {
             (self.vtable.*.map_has_next)(self.ctx)
@@ -1854,7 +1854,7 @@ impl Deserializer {
     }
 
     /| Reads the next string key in the active map, or `.None` at map end.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_next_key(&mut self): str?!SerdeError {
         return unsafe {
             (self.vtable.*.map_next_key)(self.ctx)
@@ -1862,7 +1862,7 @@ impl Deserializer {
     }
 
     /| Advances from map key to map value.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_val(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_val)(self.ctx)
@@ -1870,7 +1870,7 @@ impl Deserializer {
     }
 
     /| Closes the active map/object.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn map_end(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.map_end)(self.ctx)
@@ -1878,7 +1878,7 @@ impl Deserializer {
     }
 
     /| Reads an externally tagged enum header `(EnumTag, has_wrapper)`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_begin(&mut self): (EnumTag, bool)!SerdeError {
         return unsafe {
             (self.vtable.*.enum_begin)(self.ctx)
@@ -1886,7 +1886,7 @@ impl Deserializer {
     }
 
     /| Closes an externally tagged enum wrapper.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn enum_end(&mut self, has_wrapper: bool, /): unit!SerdeError {
         return unsafe {
             (self.vtable.*.enum_end)(self.ctx, has_wrapper)
@@ -1894,7 +1894,7 @@ impl Deserializer {
     }
 
     /| Skips the next complete wire value.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn skip_value(&mut self): unit!SerdeError {
         return unsafe {
             (self.vtable.*.skip_value)(self.ctx)
@@ -1902,7 +1902,7 @@ impl Deserializer {
     }
 
     /| Saves the current cursor offset in $O(1)$.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn save_cursor(&mut self): usize {
         return unsafe {
             (self.vtable.*.save_cursor)(self.ctx)
@@ -1910,7 +1910,7 @@ impl Deserializer {
     }
 
     /| Restores a saved cursor offset in $O(1)$.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn restore_cursor(&mut self, pos: usize, /) {
         unsafe {
             (self.vtable.*.restore_cursor)(self.ctx, pos);
@@ -1918,7 +1918,7 @@ impl Deserializer {
     }
 
     /| Allocates `layout` bytes inside the deserializer's backing `Arena`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn alloc_arena(&mut self, layout: Layout, /): *mut u8!SerdeError {
         return unsafe {
             (self.vtable.*.alloc_arena)(self.ctx, layout)
@@ -2254,7 +2254,7 @@ impl Deserialize for CivilTime {
     pub fn deserialize(de: &mut Deserializer, /): CivilTime!SerdeError {
         return match CivilTime.parse_iso(
             de.read_str()?,
-            allow_missing_seconds: de.format() == .Toml,
+            allow_missing_seconds=de.format() == .Toml,
         ) {
             .Ok(time_val) => .Ok(time_val),
             .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
@@ -2296,7 +2296,7 @@ impl Deserialize for DateTime {
             if DateTime.parse_rfc3339(raw) is .Ok(dt_rfc) {
                 return .Ok(dt_rfc);
             }
-            return match DateTime.parse_rfc3339(raw, format: .TomlV1_1) {
+            return match DateTime.parse_rfc3339(raw, format=.TomlV1_1) {
                 .Ok(dt_toml) => .Ok(dt_toml),
                 .Err(_) => .Err(SerdeError { kind: .InvalidNumber, .. }),
             };
@@ -2470,7 +2470,7 @@ impl[T: Deserialize] Deserialize for T? {
 
 impl[T: Serialize] Serialize for &[T] {
     /| Serializes `&[u8]` via `write_bytes` (in Binary) or element-by-element sequence for general `&[T]`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         let items: &[T] = self.*;
         comptime if @type_info[T]().kind is .Primitive(.U8) {
@@ -2494,7 +2494,7 @@ impl[T: Serialize] Serialize for &[T] {
 
 impl[T: Deserialize] Deserialize for &[T] {
     /| Deserializes `&[u8]` zero-copy (in Binary) or allocates `&[T]` inside the deserializer's `Arena`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn deserialize(de: &mut Deserializer, /): (&[T])!SerdeError {
         comptime if @type_info[T]().kind is .Primitive(.U8) {
             if de.format() == .Binary {
@@ -2533,7 +2533,7 @@ impl[T: Deserialize] Deserialize for &[T] {
 
 impl[T: Serialize, const N: usize] Serialize for [T; N] {
     /| Serializes fixed-size `[T; N]` as an `N`-element sequence.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn serialize(&self, ser: &mut Serializer, /): unit!SerdeError {
         ser.seq_begin(.Some(N))?;
         let base_ptr: *T = self.as_ptr();
@@ -2559,7 +2559,7 @@ impl[T: Serialize, const N: usize] Serialize for [T; N] {
 
 impl[T: Deserialize, const N: usize] Deserialize for [T; N] {
     /| Deserializes fixed-size `[T; N]`, rejecting length mismatches.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn deserialize(de: &mut Deserializer, /): [T; N]!SerdeError {
         _ = de.seq_begin()?;
         var out: [T; N] = @default_init[[T; N]]();
@@ -2834,36 +2834,36 @@ pub fn derive_deserialize[T](de: &mut Deserializer, /): T!SerdeError {
 
 // ---------------------------------------- TESTS ----------------------------------------
 // ------------- Derive & Codec Test Fixture Types --------------
-/| Nested metadata struct exercised via `@serde(flatten: true)`.
+/| Nested metadata struct exercised via `@serde(flatten=true)`.
 @derive(Equatable, Debug, Serialize, Deserialize)
 struct TestFlatMeta {
     /| Revision counter flattened into the enclosing map/table.
     rev_count: u32 = 1,
     /| Optional author tag omitted when `.None`.
-    @serde(skip_if_none: true, default_if_missing: true)
+    @serde(skip_if_none=true, default_if_missing=true)
     author: String? = .None,
 }
 
 /| Struct exercising `rename`, `rename_all`, `skip`, `skip_if_none`, `default_if_missing`, `deny_unknown_fields`, and `flatten`.
 @derive(Equatable, Debug, Serialize, Deserialize)
-@serde(rename_all: .KebabCase, deny_unknown_fields: true)
+@serde(rename_all=.KebabCase, deny_unknown_fields=true)
 struct TestPkgConfig {
     /| Explicit field rename overriding container `KebabCase`.
-    @serde(rename: "pkg_id")
+    @serde(rename="pkg_id")
     package_id: u64,
     /| Converted via `KebabCase` to `"build-target"`.
     build_target: String,
     /| Omitted on `None` and defaulted to `.None` when absent.
-    @serde(skip_if_none: true, default_if_missing: true)
+    @serde(skip_if_none=true, default_if_missing=true)
     opt_note: String? = .None,
     /| Defaulted to `0` (`@default_init`) when missing from input.
-    @serde(default_if_missing: true)
+    @serde(default_if_missing=true)
     max_jobs: u32 = 0,
     /| Transient runtime flag never serialized or deserialized (`0` after `@default_init`).
-    @serde(skip: true)
+    @serde(skip=true)
     cached_hash: u64 = 0,
     /| Flattened sibling metadata fields (`rev-count` / `rev_count` and `author`).
-    @serde(flatten: true)
+    @serde(flatten=true)
     meta: TestFlatMeta,
 }
 
@@ -2894,8 +2894,8 @@ enum TestExtEvent {
     },
 }
 
-/| Internally tagged enum (`@serde(tag: "kind")`).
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: "kind", rename_all: .SnakeCase)
+/| Internally tagged enum (`@serde(tag="kind")`).
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag="kind", rename_all=.SnakeCase)
 enum TestInternalCmd {
     /| Unit variant (`{"kind": "stop_all"}`).
     StopAll,
@@ -2908,8 +2908,8 @@ enum TestInternalCmd {
     },
 }
 
-/| Adjacently tagged enum (`@serde(tag: "t", content: "c")`).
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag: "t", content: "c")
+/| Adjacently tagged enum (`@serde(tag="t", content="c")`).
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(tag="t", content="c")
 enum TestAdjMsg {
     /| Unit variant (`{"t": "Heartbeat"}`).
     Heartbeat,
@@ -2922,8 +2922,8 @@ enum TestAdjMsg {
     },
 }
 
-/| Untagged enum (`@serde(untagged: true)`) dispatching by structural trial-and-rewind.
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(untagged: true)
+/| Untagged enum (`@serde(untagged=true)`) dispatching by structural trial-and-rewind.
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(untagged=true)
 enum TestUntaggedVal {
     /| Boolean branch tried first.
     Flag(bool),
@@ -3006,7 +3006,7 @@ struct TestLspEnvelope {
 }
 
 /| Case-conversion probe covering `CamelCase`, `ScreamingSnakeCase`, and `PascalCase`.
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(rename_all: .CamelCase)
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(rename_all=.CamelCase)
 struct TestCamelCaseStruct {
     /| Converted to `"httpStatusCode"`.
     http_status_code: u16,
@@ -3015,7 +3015,7 @@ struct TestCamelCaseStruct {
 }
 
 /| Untagged enum whose first variant allocates a heap `String` (`> 23 B`) before failing on `strict_port`.
-@derive(Equatable, Debug, Serialize, Deserialize) @serde(untagged: true)
+@derive(Equatable, Debug, Serialize, Deserialize) @serde(untagged=true)
 enum TestUntaggedDropProbe {
     /| First variant tried; allocates `banner` (`String`) before validating `strict_port` (`u16`).
     StrictEndpoint {
@@ -3239,7 +3239,7 @@ test "serde derive enum representations external, internal, adjacent, and untagg
         idx += 1_usize;
     }
 
-    // [2] Internal tagging (`@serde(tag: "kind")`) across JSON & TOML:
+    // [2] Internal tagging (`@serde(tag="kind")`) across JSON & TOML:
     let cmd1 = TestInternalCmd.StopAll;
     let cmd1_j: String = json.to_string(&cmd1) catch unreachable;
     assert(cmd1_j.as_str() == "{\"kind\":\"stop_all\"}");
@@ -3259,7 +3259,7 @@ test "serde derive enum representations external, internal, adjacent, and untagg
         catch unreachable;
     assert(cmd2_rt_t == cmd2);
 
-    // [3] Adjacent tagging (`@serde(tag: "t", content: "c")`) across JSON & TOML:
+    // [3] Adjacent tagging (`@serde(tag="t", content="c")`) across JSON & TOML:
     let adj1 = TestAdjMsg.Heartbeat;
     let adj1_j: String = json.to_string(&adj1) catch unreachable;
     assert(adj1_j.as_str() == "{\"t\":\"Heartbeat\"}");
@@ -3274,7 +3274,7 @@ test "serde derive enum representations external, internal, adjacent, and untagg
     let adj3_t: String = toml.to_string(&adj3) catch unreachable;
     assert((toml.from_str[TestAdjMsg](&mut arena, adj3_t.as_str()) catch unreachable) == adj3);
 
-    // [4] Untagged (`@serde(untagged: true)`):
+    // [4] Untagged (`@serde(untagged=true)`):
     let u_flag: TestUntaggedVal = json.from_str[TestUntaggedVal](&mut arena, "true")
         catch unreachable;
     assert(u_flag == .Flag(true));
@@ -3467,15 +3467,15 @@ test "json stage1 SIMD vs SWAR differential parity, UTF-16 surrogates, Eisel-Lem
 
     // Pretty printing + arena `to_str` / `to_slice`:
     let rec = TestOpenRecord { id: 7, enabled: false };
-    let pretty_s: String = json.to_string(&rec, pretty: true) catch unreachable;
+    let pretty_s: String = json.to_string(&rec, pretty=true) catch unreachable;
     assert(pretty_s.as_str().contains("\n  \"id\": 7"));
     let arena_s: str = json.to_str(&mut misc_arena, &rec) catch unreachable;
     assert(arena_s == "{\"id\":7,\"enabled\":false}");
-    let arena_pretty_s: str = json.to_str(&mut misc_arena, &rec, pretty: true) catch unreachable;
+    let arena_pretty_s: str = json.to_str(&mut misc_arena, &rec, pretty=true) catch unreachable;
     assert(arena_pretty_s.contains("\n  \"id\": 7"));
     let arena_b: &[u8] = json.to_slice(&mut misc_arena, &rec) catch unreachable;
     assert(arena_b == "{\"id\":7,\"enabled\":false}".as_bytes());
-    let arena_pretty_b: &[u8] = json.to_slice(&mut misc_arena, &rec, pretty: true) catch unreachable;
+    let arena_pretty_b: &[u8] = json.to_slice(&mut misc_arena, &rec, pretty=true) catch unreachable;
     assert(arena_pretty_b == pretty_s.as_str().as_bytes());
 }
 
@@ -3528,7 +3528,7 @@ test "json LSP Content-Length framing read_lsp_frame and write_lsp_frame" {
     var big_buf: [u8; 128] = [0_u8; 128];
     var big_br = BufReader.over_slice(big_rd.as_reader(), &mut big_buf);
     assert(
-        json.read_lsp_frame(&mut err_arena, &mut big_br, max_bytes: 1_024_usize) is .Err(
+        json.read_lsp_frame(&mut err_arena, &mut big_br, max_bytes=1_024_usize) is .Err(
             .FrameTooLarge,
         ),
     );
@@ -3553,7 +3553,7 @@ test "toml lossless @soa CST, v1.1 vs v1.0 spec gating, sealing rules, and two-p
     let v11_doc: str = v11_doc_buf.as_str();
 
     // [1] Lossless `@soa` token reconstruction invariant (`V1_1` succeeds):
-    let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, v11_doc, spec: .V1_1)
+    let cst: toml.TomlCstArena = toml.parse_cst(&mut cst_arena, v11_doc, spec=.V1_1)
         catch unreachable;
     let tok_len: usize = cst.tokens.tokens.len();
     assert(tok_len > 5_usize);
@@ -3587,23 +3587,23 @@ test "toml lossless @soa CST, v1.1 vs v1.0 spec gating, sealing rules, and two-p
 
     // [2] Strict `TomlSpec.V1_0` rejections (`V1_0ForbiddenConstruct`):
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "k = \"\\e\"\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "k = \"\\e\"\n", spec=.V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "k = \"\\x41\"\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "k = \"\\x41\"\n", spec=.V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "t = 07:32\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "t = 07:32\n", spec=.V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "x = { a = 1, }\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "x = { a = 1, }\n", spec=.V1_0),
         .V1_0ForbiddenConstruct,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "x = {\na = 1\n}\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "x = {\na = 1\n}\n", spec=.V1_0),
         .V1_0ForbiddenConstruct,
     );
 
@@ -3906,11 +3906,11 @@ test "serde red-team regressions checkpoints, partial-init drop, nested AOT, Tom
         .InvalidNumber,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "u = 9223372036854775808\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "u = 9223372036854775808\n", spec=.V1_0),
         .InvalidNumber,
     );
     assert_serde_err(
-        own toml.parse_cst(&mut arena, "n = -9223372036854775809\n", spec: .V1_0),
+        own toml.parse_cst(&mut arena, "n = -9223372036854775809\n", spec=.V1_0),
         .InvalidNumber,
     );
     let big_flt_map: Map[String, f64] = toml.from_str[Map[String, f64]](

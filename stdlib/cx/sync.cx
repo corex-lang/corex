@@ -3,7 +3,7 @@
 /# Implements 4-byte `AtomicU32`-backed `Mutex`, phase-fair `RwLock`, sequence `Condvar`, `Once`,
 /# `WaitGroup`, cross-platform `futex` wait/wake wrappers, and `hardware_concurrency` (`STD-03` §1.2, §2.3).
 /#
-/# Blocking paths carry `@std_cap_boundary(emits: [blocking_sync], …)` for compile-time `@no_block`
+/# Blocking paths carry `@std_cap_boundary(emits=[blocking_sync], …)` for compile-time `@no_block`
 /# verification (`E0322`) and route through `context.reactor` (`SIM_OP_FUTEX`) under `--sim`.
 
 use core/async.{
@@ -31,14 +31,14 @@ pub use ./sync/futex;
 
 // ---------------------------------------- TYPES ----------------------------------------
 /| 4-byte Ulrich Drepper 3-state OS-futex mutual exclusion lock (`0 = UNLOCKED`, `1 = LOCKED`, `2 = CONTENDED`).
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct Mutex {
     /| Backing 3-state atomic lock word.
     state: AtomicU32,
 }
 
 /| 8-byte writer-preferring OS-futex reader-writer lock (`Critique H-01` dual-word lost-wake-free design).
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct RwLock {
     /| Packed reader count (`bits 0..29`), `READERS_WAITING` (`bit 30`), and `WRITERS_WAITING` (`bit 31`).
     state: AtomicU32,
@@ -47,21 +47,21 @@ pub struct RwLock {
 }
 
 /| 4-byte sequence-counted OS-futex condition variable paired with `&Mutex`.
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct Condvar {
     /| Monotonic notification sequence counter incremented prior to each futex wake.
     seq: AtomicU32,
 }
 
 /| 4-byte one-time initialization gate (`0 = INCOMPLETE`, `1 = RUNNING`, `2 = COMPLETE`) with unwind reset.
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct Once {
     /| Backing initialization lifecycle state word.
     state: AtomicU32,
 }
 
 /| Multi-producer barrier counting active tasks (`packed_state`) paired with a race-free generation `futex_word`.
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct WaitGroup {
     /| Packed `(has_waiters: u64 << 32) | count: u32` state word.
     packed_state: AtomicU64,
@@ -183,36 +183,42 @@ fn try_submit_sim_futex(
 }
 
 /| Routes an unbounded 32-bit futex wait through `context.reactor` (`--sim`) or the host OS kernel.
-@std_cap_boundary(emits: [blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    clock,
-    indirect_opaque,
-],)
+@std_cap_boundary(
+    emits=[blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        clock,
+        indirect_opaque,
+    ],
+)
 @no_alloc @no_panic
 pub(super) fn futex_wait_impl(addr: &AtomicU32, expected: u32, /) {
     let uaddr = (&raw addr.*).cast[u32]();
     if try_submit_sim_futex(uaddr, expected, FUTEX_SIM_WAIT, u64.MAX) != SIM_UNHANDLED_SENTINEL {
         return;
     }
-    if addr.load(order: .Acquire) != expected {
+    if addr.load(order=.Acquire) != expected {
         return;
     }
     host_futex_wait_unbounded(uaddr, expected);
 }
 
 /| Routes a bounded-timeout 32-bit futex wait through `context.reactor` (`--sim`) or the host OS kernel.
-@expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
-@std_cap_boundary(emits: [blocking_sync], clears: [
-    ffi,
-    unsafe_op,
-    alloc,
-    may_panic,
-    clock,
-    indirect_opaque,
-],)
+@expect(bool-predicate-naming, reason="interior-mutable timed wait returns false on timeout")
+@std_cap_boundary(
+    emits=[blocking_sync],
+    clears=[
+        ffi,
+        unsafe_op,
+        alloc,
+        may_panic,
+        clock,
+        indirect_opaque,
+    ],
+)
 @no_alloc @no_panic
 pub(super) fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: Duration, /): bool {
     let uaddr = (&raw addr.*).cast[u32]();
@@ -225,7 +231,7 @@ pub(super) fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: 
     if sim_rc != SIM_UNHANDLED_SENTINEL {
         return sim_rc >= 0_i64;
     }
-    if addr.load(order: .Acquire) != expected {
+    if addr.load(order=.Acquire) != expected {
         return true;
     }
     if timeout.is_zero() {
@@ -235,7 +241,7 @@ pub(super) fn futex_wait_timeout_impl(addr: &AtomicU32, expected: u32, timeout: 
 }
 
 /| Routes a single-waiter 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
-@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
+@std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
 @inline @no_alloc @no_panic @no_block
 pub(super) fn futex_wake_one_impl(addr: &AtomicU32, /) {
     let uaddr = (&raw addr.*).cast[u32]();
@@ -246,7 +252,7 @@ pub(super) fn futex_wake_one_impl(addr: &AtomicU32, /) {
 }
 
 /| Routes a broadcast 32-bit futex wake through `context.reactor` (`--sim`) or the host OS kernel.
-@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
+@std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic, blocking_sync, indirect_opaque])
 @inline @no_alloc @no_panic @no_block
 pub(super) fn futex_wake_all_impl(addr: &AtomicU32, /) {
     let uaddr = (&raw addr.*).cast[u32]();
@@ -647,7 +653,7 @@ fn host_hardware_concurrency(): u32 => 1_u32;
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Emits a low-power speculative spin-wait hint for bounded contention loops.
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn spin_loop_hint() {
     unsafe {
         @atomic_fence(.Acquire);
@@ -655,7 +661,7 @@ pub fn spin_loop_hint() {
 }
 
 /| Returns the number of online logical processors available to the process (`>= 1`).
-@std_cap_boundary(clears: [ffi, unsafe_op, alloc, may_panic, blocking_sync])
+@std_cap_boundary(clears=[ffi, unsafe_op, alloc, may_panic, blocking_sync])
 @no_alloc @no_panic @no_block
 pub fn hardware_concurrency(): u32 {
     return host_hardware_concurrency();
@@ -673,20 +679,20 @@ impl Mutex {
         return self.state.compare_exchange(
             MUTEX_UNLOCKED,
             MUTEX_LOCKED,
-            success: .Acquire,
-            failure: .Relaxed,
+            success=.Acquire,
+            failure=.Relaxed,
         ) is .Ok(_);
     }
 
     /| Acquires `self`, spinning briefly before parking on the OS futex (`E0322` inside `@no_block`).
-    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    @std_cap_boundary(emits=[blocking_sync]) @no_alloc @no_panic
     pub fn lock(&self) {
         if self.try_lock() {
             return;
         }
         var spins: u32 = 0;
         while spins < MUTEX_SPIN_LIMIT {
-            let cur_state: u32 = self.state.load(order: .Relaxed);
+            let cur_state: u32 = self.state.load(order=.Relaxed);
             if cur_state == MUTEX_UNLOCKED {
                 if self.try_lock() {
                     return;
@@ -697,10 +703,10 @@ impl Mutex {
             spin_loop_hint();
             spins += 1_u32;
         }
-        if self.state.swap(MUTEX_CONTENDED, order: .Acquire) == MUTEX_UNLOCKED {
+        if self.state.swap(MUTEX_CONTENDED, order=.Acquire) == MUTEX_UNLOCKED {
             return;
         }
-        while self.state.swap(MUTEX_CONTENDED, order: .Acquire) != MUTEX_UNLOCKED {
+        while self.state.swap(MUTEX_CONTENDED, order=.Acquire) != MUTEX_UNLOCKED {
             futex_wait_impl(&self.state, MUTEX_CONTENDED);
         }
     }
@@ -708,7 +714,7 @@ impl Mutex {
     /| Releases `self` and wakes one parked waiter when contention was observed.
     @inline @no_alloc @no_panic @no_block
     pub fn unlock(&self) {
-        if self.state.swap(MUTEX_UNLOCKED, order: .Release) == MUTEX_CONTENDED {
+        if self.state.swap(MUTEX_UNLOCKED, order=.Release) == MUTEX_CONTENDED {
             futex_wake_one_impl(&self.state);
         }
     }
@@ -749,7 +755,7 @@ impl RwLock {
     /| Attempts to acquire a shared read lock without blocking (failing when writers hold or await `self`).
     @no_alloc @no_panic @no_block
     pub fn try_read_lock(&self): bool {
-        var cur_state: u32 = self.state.load(order: .Relaxed);
+        var cur_state: u32 = self.state.load(order=.Relaxed);
         loop {
             let readers: u32 = cur_state & RW_READER_MASK;
             if (cur_state & RW_WRITERS_WAITING) != 0_u32 or readers >= RW_WRITE_LOCKED - 1_u32 {
@@ -758,8 +764,8 @@ impl RwLock {
             match self.state.compare_exchange(
                 cur_state,
                 cur_state +% 1_u32,
-                success: .Acquire,
-                failure: .Relaxed,
+                success=.Acquire,
+                failure=.Relaxed,
             ) {
                 .Ok(_) => return true,
                 .Err(actual) => {
@@ -770,17 +776,17 @@ impl RwLock {
     }
 
     /| Acquires a shared read lock, parking on `self.state` while an active or queued writer has priority.
-    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    @std_cap_boundary(emits=[blocking_sync]) @no_alloc @no_panic
     pub fn read_lock(&self) {
-        var cur_state: u32 = self.state.load(order: .Relaxed);
+        var cur_state: u32 = self.state.load(order=.Relaxed);
         loop {
             let readers: u32 = cur_state & RW_READER_MASK;
             if (cur_state & RW_WRITERS_WAITING) == 0_u32 and readers < RW_WRITE_LOCKED - 1_u32 {
                 match self.state.compare_exchange(
                     cur_state,
                     cur_state +% 1_u32,
-                    success: .Acquire,
-                    failure: .Relaxed,
+                    success=.Acquire,
+                    failure=.Relaxed,
                 ) {
                     .Ok(_) => return,
                     .Err(actual) => {
@@ -794,8 +800,8 @@ impl RwLock {
                 match self.state.compare_exchange(
                     cur_state,
                     observed_with_flag,
-                    success: .Relaxed,
-                    failure: .Relaxed,
+                    success=.Relaxed,
+                    failure=.Relaxed,
                 ) {
                     .Ok(_) => {},
                     .Err(actual) => {
@@ -805,16 +811,16 @@ impl RwLock {
                 }
             }
             futex_wait_impl(&self.state, observed_with_flag);
-            cur_state = self.state.load(order: .Relaxed);
+            cur_state = self.state.load(order=.Relaxed);
         }
     }
 
     /| Releases a shared read lock and wakes queued writers when the final active reader exits.
     @inline @no_alloc @no_panic @no_block
     pub fn read_unlock(&self) {
-        let prev_state: u32 = self.state.fetch_sub(1_u32, order: .AcqRel);
+        let prev_state: u32 = self.state.fetch_sub(1_u32, order=.AcqRel);
         if (prev_state & RW_READER_MASK) == 1_u32 and (prev_state & RW_WRITERS_WAITING) != 0_u32 {
-            _ = self.writer_wake_seq.fetch_add(1_u32, order: .Release);
+            _ = self.writer_wake_seq.fetch_add(1_u32, order=.Release);
             futex_wake_all_impl(&self.writer_wake_seq);
         }
     }
@@ -825,26 +831,26 @@ impl RwLock {
         return self.state.compare_exchange(
             0_u32,
             RW_WRITE_LOCKED,
-            success: .Acquire,
-            failure: .Relaxed,
+            success=.Acquire,
+            failure=.Relaxed,
         ) is .Ok(_);
     }
 
     /| Acquires an exclusive write lock using `Critique H-01` sequence-rechecked writer parking.
-    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    @std_cap_boundary(emits=[blocking_sync]) @no_alloc @no_panic
     pub fn write_lock(&self) {
         if self.try_write_lock() {
             return;
         }
         loop {
-            let cur_state: u32 = self.state.load(order: .Acquire);
+            let cur_state: u32 = self.state.load(order=.Acquire);
             if (cur_state & RW_READER_MASK) == 0_u32 {
                 let desired_locked: u32 = (cur_state & ~RW_WRITERS_WAITING) | RW_WRITE_LOCKED;
                 if self.state.compare_exchange(
                     cur_state,
                     desired_locked,
-                    success: .Acquire,
-                    failure: .Relaxed,
+                    success=.Acquire,
+                    failure=.Relaxed,
                 ) is .Ok(_) {
                     return;
                 }
@@ -855,15 +861,15 @@ impl RwLock {
                 and self.state.compare_exchange(
                     cur_state,
                     cur_state | RW_WRITERS_WAITING,
-                    success: .AcqRel,
-                    failure: .Acquire,
+                    success=.AcqRel,
+                    failure=.Acquire,
                 ) is .Err(_) {
                 continue;
             }
             // [2] Snapshot `writer_wake_seq` strictly prior to re-reading `self.state`:
-            let observed_seq: u32 = self.writer_wake_seq.load(order: .Acquire);
+            let observed_seq: u32 = self.writer_wake_seq.load(order=.Acquire);
             // [3] Re-check `self.state` so a concurrent last-reader unlock is never missed:
-            let recheck_state: u32 = self.state.load(order: .Acquire);
+            let recheck_state: u32 = self.state.load(order=.Acquire);
             if (recheck_state & RW_READER_MASK) == 0_u32
                 or (recheck_state & RW_WRITERS_WAITING) == 0_u32 {
                 continue;
@@ -875,7 +881,7 @@ impl RwLock {
     /| Releases an exclusive write lock, prioritizing waiting writers before waking waiting readers.
     @no_alloc @no_panic @no_block
     pub fn write_unlock(&self) {
-        var cur_state: u32 = self.state.load(order: .Relaxed);
+        var cur_state: u32 = self.state.load(order=.Relaxed);
         loop {
             let has_writers: bool = (cur_state & RW_WRITERS_WAITING) != 0_u32;
             let has_readers: bool = (cur_state & RW_READERS_WAITING) != 0_u32;
@@ -883,12 +889,12 @@ impl RwLock {
             match self.state.compare_exchange(
                 cur_state,
                 next_state,
-                success: .Release,
-                failure: .Relaxed,
+                success=.Release,
+                failure=.Relaxed,
             ) {
                 .Ok(_) => {
                     if has_writers {
-                        _ = self.writer_wake_seq.fetch_add(1_u32, order: .Release);
+                        _ = self.writer_wake_seq.fetch_add(1_u32, order=.Release);
                         futex_wake_all_impl(&self.writer_wake_seq);
                     } else if has_readers {
                         futex_wake_all_impl(&self.state);
@@ -938,20 +944,20 @@ impl Condvar {
     pub fn new(): Condvar => Condvar { seq: AtomicU32.new(0_u32) };
 
     /| Atomically unlocks `mutex`, parks until notified, and re-acquires `mutex` before returning.
-    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    @std_cap_boundary(emits=[blocking_sync]) @no_alloc @no_panic
     pub fn wait(&self, mutex: &Mutex, /) {
-        let observed_seq: u32 = self.seq.load(order: .Acquire);
+        let observed_seq: u32 = self.seq.load(order=.Acquire);
         mutex.unlock();
         defer mutex.lock();
         futex_wait_impl(&self.seq, observed_seq);
     }
 
     /| Atomically unlocks `mutex`, parks up to `timeout` (`false` on timeout), and re-acquires `mutex`.
-    @expect(bool-predicate-naming, reason: "interior-mutable timed wait returns false on timeout")
-    @std_cap_boundary(emits: [blocking_sync])
+    @expect(bool-predicate-naming, reason="interior-mutable timed wait returns false on timeout")
+    @std_cap_boundary(emits=[blocking_sync])
     @no_alloc @no_panic
     pub fn wait_timeout(&self, mutex: &Mutex, timeout: Duration, /): bool {
-        let observed_seq: u32 = self.seq.load(order: .Acquire);
+        let observed_seq: u32 = self.seq.load(order=.Acquire);
         mutex.unlock();
         defer mutex.lock();
         return futex_wait_timeout_impl(&self.seq, observed_seq, timeout);
@@ -960,14 +966,14 @@ impl Condvar {
     /| Increments the notification sequence and wakes up to one waiting thread.
     @inline @no_alloc @no_panic @no_block
     pub fn notify_one(&self) {
-        _ = self.seq.fetch_add(1_u32, order: .Release);
+        _ = self.seq.fetch_add(1_u32, order=.Release);
         futex_wake_one_impl(&self.seq);
     }
 
     /| Increments the notification sequence and wakes all currently waiting threads.
     @inline @no_alloc @no_panic @no_block
     pub fn notify_all(&self) {
-        _ = self.seq.fetch_add(1_u32, order: .Release);
+        _ = self.seq.fetch_add(1_u32, order=.Release);
         futex_wake_all_impl(&self.seq);
     }
 }
@@ -994,10 +1000,10 @@ impl Once {
 
     /| Returns `true` once a `call_once` initializer has completed normally on `self`.
     @no_alloc @no_panic @no_block
-    pub fn is_completed(&self): bool => self.state.load(order: .Acquire) == ONCE_COMPLETE;
+    pub fn is_completed(&self): bool => self.state.load(order=.Acquire) == ONCE_COMPLETE;
 
     /| Executes `init_fn` at most once; resets `1 → 0` and wakes waiters if `init_fn` unwinds.
-    @std_cap_boundary(emits: [blocking_sync])
+    @std_cap_boundary(emits=[blocking_sync])
     pub fn call_once(&self, init_fn: ||, /) {
         if self.is_completed() {
             return;
@@ -1006,15 +1012,15 @@ impl Once {
             match self.state.compare_exchange(
                 ONCE_INCOMPLETE,
                 ONCE_RUNNING,
-                success: .Acquire,
-                failure: .Acquire,
+                success=.Acquire,
+                failure=.Acquire,
             ) {
                 .Ok(_) => {
                     var did_complete = false;
                     defer {
                         let terminal_state: u32 = if did_complete => ONCE_COMPLETE
                             else ONCE_INCOMPLETE;
-                        self.state.store(terminal_state, order: .Release);
+                        self.state.store(terminal_state, order=.Release);
                         futex_wake_all_impl(&self.state);
                     }
                     init_fn();
@@ -1063,7 +1069,7 @@ impl WaitGroup {
         if delta == 0_u32 {
             return;
         }
-        var cur_packed: u64 = self.packed_state.load(order: .Relaxed);
+        var cur_packed: u64 = self.packed_state.load(order=.Relaxed);
         loop {
             let cur_count = (cur_packed & WG_COUNT_MASK) as% u32;
             let next_count: u32 = cur_count +| delta;
@@ -1071,8 +1077,8 @@ impl WaitGroup {
             match self.packed_state.compare_exchange(
                 cur_packed,
                 next_packed,
-                success: .AcqRel,
-                failure: .Relaxed,
+                success=.AcqRel,
+                failure=.Relaxed,
             ) {
                 .Ok(_) => return,
                 .Err(actual) => {
@@ -1085,7 +1091,7 @@ impl WaitGroup {
     /| Decrements the active task counter by `1`, advancing `futex_word` and waking waiters when reaching `0`.
     @no_alloc @no_panic @no_block
     pub fn done(&self) {
-        var cur_packed: u64 = self.packed_state.load(order: .Relaxed);
+        var cur_packed: u64 = self.packed_state.load(order=.Relaxed);
         loop {
             let cur_count = (cur_packed & WG_COUNT_MASK) as% u32;
             debug_assert(cur_count > 0_u32, "WaitGroup.done called with zero active tasks");
@@ -1096,12 +1102,12 @@ impl WaitGroup {
             match self.packed_state.compare_exchange(
                 cur_packed,
                 next_packed,
-                success: .AcqRel,
-                failure: .Relaxed,
+                success=.AcqRel,
+                failure=.Relaxed,
             ) {
                 .Ok(_) => {
                     if cur_count == 1_u32 {
-                        _ = self.futex_word.fetch_add(1_u32, order: .Release);
+                        _ = self.futex_word.fetch_add(1_u32, order=.Release);
                         if (cur_packed & WG_HAS_WAITERS) != 0_u64 {
                             futex_wake_all_impl(&self.futex_word);
                         }
@@ -1116,12 +1122,12 @@ impl WaitGroup {
     }
 
     /| Blocks until the active task counter reaches `0` (`Critique H-01` pre-CAS generation load).
-    @std_cap_boundary(emits: [blocking_sync]) @no_alloc @no_panic
+    @std_cap_boundary(emits=[blocking_sync]) @no_alloc @no_panic
     pub fn wait(&self) {
         loop {
             // [1] Load `futex_word` generation strictly prior to inspecting or flagging `packed_state`:
-            let observed_gen: u32 = self.futex_word.load(order: .Acquire);
-            let cur_packed: u64 = self.packed_state.load(order: .Acquire);
+            let observed_gen: u32 = self.futex_word.load(order=.Acquire);
+            let cur_packed: u64 = self.packed_state.load(order=.Acquire);
             if (cur_packed & WG_COUNT_MASK) == 0_u64 {
                 return;
             }
@@ -1129,8 +1135,8 @@ impl WaitGroup {
                 and self.packed_state.compare_exchange(
                     cur_packed,
                     cur_packed | WG_HAS_WAITERS,
-                    success: .AcqRel,
-                    failure: .Acquire,
+                    success=.AcqRel,
+                    failure=.Acquire,
                 ) is .Err(_) {
                 continue;
             }

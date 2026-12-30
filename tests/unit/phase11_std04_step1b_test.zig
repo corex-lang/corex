@@ -569,8 +569,8 @@ test "test_step1b_alloc_telemetry_tls_bench_meter_sim_fault_and_exemptions" {
         \\    reset_alloc_telemetry();
         \\    configure_sim_fault_allocator(
         \\        0_u64,
-        \\        hook_ctx: &raw mut cap as *mut opaque,
-        \\        on_alloc_event: .Some(record_alloc_hook),
+        \\        hook_ctx=&raw mut cap as *mut opaque,
+        \\        on_alloc_event=.Some(record_alloc_hook),
         \\    );
         \\    let blk_layout = Layout.of[[u64; 8]]();
         \\    match System.handle().alloc(blk_layout) {
@@ -586,8 +586,8 @@ test "test_step1b_alloc_telemetry_tls_bench_meter_sim_fault_and_exemptions" {
         \\    reset_alloc_telemetry();
         \\    configure_sim_fault_allocator(
         \\        1_u64,
-        \\        hook_ctx: &raw mut cap as *mut opaque,
-        \\        on_alloc_event: .Some(record_alloc_hook),
+        \\        hook_ctx=&raw mut cap as *mut opaque,
+        \\        on_alloc_event=.Some(record_alloc_hook),
         \\    );
         \\    configure_sim_fault_allocator(1_u64);
         \\    match Arena.with_capacity(4096_usize) {
@@ -792,12 +792,12 @@ test "test_step1b_cli_test_and_bench_flags_help_and_synthesized_runners" {
         \\}
         \\
         \\@cfg(test)
-        \\@test(ignore: true)
+        \\@test(ignore=true)
         \\test "cfg_and_ignored_trap_test" {
         \\    unreachable
         \\}
         \\
-        \\@test(ignore: true)
+        \\@test(ignore=true)
         \\test "ignored trap test" {
         \\    unreachable
         \\}
@@ -967,7 +967,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\pub trait Arbitrary {
         \\    fn arbitrary(cursor: &mut ChoiceCursor, /): Self!ArbitraryError;
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_unit_test(
         \\    name: str,
         \\    test_fn: fn(),
@@ -985,7 +985,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    test_fn();
         \\    return true;
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_unit_test_fallible[E](
         \\    name: str,
         \\    test_fn: fn(): unit!E,
@@ -1005,14 +1005,14 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\        .Err(_) => false,
         \\    };
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_fuzz_bytes(name: str, target_fn: fn(&[u8]), /): bool {
         \\    if name.is_empty() { return false; }
         \\    let sample: [u8; 3] = [1_u8, 2_u8, 3_u8];
         \\    target_fn(&sample);
         \\    return true;
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_fuzz_bytes_fallible[E](name: str, target_fn: fn(&[u8]): unit!E, /): bool {
         \\    if name.is_empty() { return false; }
         \\    let sample: [u8; 2] = [9_u8, 8_u8];
@@ -1021,7 +1021,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\        .Err(_) => false,
         \\    };
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_prop_test[T: Arbitrary](name: str, target_fn: fn(T), /, *, prop_runs: u32 = 64): bool {
         \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 11 };
@@ -1034,7 +1034,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\        .Err(_) => false,
         \\    };
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_prop_test_fallible[T: Arbitrary, E](name: str, target_fn: fn(T): unit!E, /, *, prop_runs: u32 = 64): bool {
         \\    if name.is_empty() or prop_runs == 0_u32 { return false; }
         \\    var cur = ChoiceCursor { seed: 22 };
@@ -1053,7 +1053,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
     ;
 
     const mock_cx_bench_src =
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_bench_item(
         \\    name: str,
         \\    bench_fn: fn(&mut Bencher),
@@ -1078,7 +1078,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    }
         \\    return true;
         \\}
-        \\@expect(W0205, reason: "locked runner hook")
+        \\@expect(W0205, reason="locked runner hook")
         \\pub fn run_bench_item_fallible[E](
         \\    name: str,
         \\    bench_fn: fn(&mut Bencher): unit!E,
@@ -1124,7 +1124,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    }
         \\}
         \\
-        \\@test(should_panic: false, timeout_ms: 2_500, sim_liveness: true)
+        \\@test(should_panic=false, timeout_ms=2_500, sim_liveness=true)
         \\test r#"raw "quoted" unit & env"# {
         \\    var env_buf: [u8; 16] = [0_u8; 16];
         \\    match get_var_buf("COREX_UPDATE_SNAPSHOTS", &mut env_buf) {
@@ -1135,7 +1135,7 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\    }
         \\}
         \\
-        \\@test(timeout_ms: 1_500)
+        \\@test(timeout_ms=1_500)
         \\test "escaped \"quote\" fallible": unit!i32 {
         \\    .Ok(())
         \\}
@@ -1164,17 +1164,17 @@ test "test_step1b_mounted_cx_test_and_cx_bench_hooks_attr_forwarding_and_sim_env
         \\}
         \\
         \\@cfg(test)
-        \\@test(ignore: true)
+        \\@test(ignore=true)
         \\test "cfg_test_ignored" {
         \\    unreachable
         \\}
         \\
-        \\@bench(warmup_ms: 10, measurement_ms: 20, sample_count: 8, min_iters: 3, outlier_z_threshold: 2.5)
+        \\@bench(warmup_ms=10, measurement_ms=20, sample_count=8, min_iters=3, outlier_z_threshold=2.5)
         \\bench r#"raw "quoted" bench"# (bencher: &mut Bencher) {
         \\    if bencher.batch_iters != 3_usize { unreachable }
         \\}
         \\
-        \\@bench(min_iters: 5)
+        \\@bench(min_iters=5)
         \\bench "fallible bench item" (bencher: &mut Bencher): unit!i32 {
         \\    if bencher.batch_iters != 5_usize { return .Err(7); }
         \\    .Ok(())
@@ -1457,9 +1457,9 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
 
         const ffi_bypass_src =
             \\extern "C" {
-            \\    @link(name: "clock_gettime")
+            \\    @link(name="clock_gettime")
             \\    fn hidden_posix_clock(clk_id: i32, out_ts: *mut u8): i32;
-            \\    @link(name: "clock_gettime_nsec_np")
+            \\    @link(name="clock_gettime_nsec_np")
             \\    fn hidden_darwin_nsec(clk_id: i32): u64;
             \\}
             \\test "sim_ffi_link_name_bypass" {
@@ -1477,10 +1477,10 @@ test "test_step1b_f03_w0332_link_name_ptr_to_int_and_t2_01_generic_return_e0306"
 
         const boundary_cleared_src =
             \\extern "C" {
-            \\    @link(name: "clock_gettime_nsec_np")
+            \\    @link(name="clock_gettime_nsec_np")
             \\    fn raw_darwin_nsec(clk_id: i32): u64;
             \\}
-            \\@std_cap_boundary(clears: [ffi, unsafe_op])
+            \\@std_cap_boundary(clears=[ffi, unsafe_op])
             \\fn routed_clock(): u64 {
             \\    return unsafe { raw_darwin_nsec(0) };
             \\}
@@ -1798,18 +1798,18 @@ test "test_step1b_f04_bench_csv_update_snapshots_guard_inline_mod_sigs_and_const
             \\@cfg(false)
             \\test "item_cfg_must_not_run" { unreachable }
             \\
-            \\@test(ignore: SKIP_IT)
+            \\@test(ignore=SKIP_IT)
             \\test "const_ignored" { unreachable }
             \\
-            \\@test(should_panic: EXP_PANIC, timeout_ms: CUSTOM_TIMEOUT, sim_liveness: LIVE_FLAG)
+            \\@test(should_panic=EXP_PANIC, timeout_ms=CUSTOM_TIMEOUT, sim_liveness=LIVE_FLAG)
             \\test "const_should_panic_meta" { unreachable }
             \\
-            \\@test(prop_runs: PROP_ITERS)
+            \\@test(prop_runs=PROP_ITERS)
             \\test "const_prop_runs" (sample: i32) {
             \\    if sample != 7 { unreachable }
             \\}
             \\
-            \\@test(prop_runs: PROP_FALLIBLE_ITERS)
+            \\@test(prop_runs=PROP_FALLIBLE_ITERS)
             \\test "const_prop_runs_fallible" (sample: i32): unit!i32 {
             \\    if sample != 9 { return .Err(1); }
             \\    .Ok(())

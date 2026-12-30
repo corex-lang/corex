@@ -678,7 +678,7 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
         "/# Exercises hover, `F12` definition, references, completion, and `F2` rename on `@endpoint(key: …)`.\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Declarative HTTP endpoint schema.\n" ++
-        "@attribute_schema(targets: [.Fn])\n" ++
+        "@attribute_schema(targets=[.Fn])\n" ++
         "pub struct EndpointAttr {\n" ++
         "    /| Canonical route path mounted on the router.\n" ++
         "    pub route_path: str = \"/health\",\n" ++
@@ -689,10 +689,10 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
         "}\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| First annotated handler specifying `route_path` and `max_retries`.\n" ++
-        "@endpoint(route_path: \"/v1/items\", max_retries: 5_u32)\n" ++
+        "@endpoint(route_path=\"/v1/items\", max_retries=5_u32)\n" ++
         "pub fn list_items(): u32 => 1_u32;\n\n" ++
         "/| Second annotated handler leaving trailing completion slot after `route_path`.\n" ++
-        "@endpoint(route_path: \"/v1/ping\", )\n" ++
+        "@endpoint(route_path=\"/v1/ping\", )\n" ++
         "pub fn ping_health(): u32 => 2_u32;\n";
     try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", attr_cx);
 
@@ -708,9 +708,9 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
     session.bindInternalPointers();
 
     const field_decl_pos = locateUtf8Offset(attr_cx, "pub route_path: str", "pub ".len + 2);
-    const key_site_1_pos = locateUtf8Offset(attr_cx, "route_path: \"/v1/items\"", 3);
-    const retries_key_pos = locateUtf8Offset(attr_cx, "max_retries: 5_u32", 4);
-    const comp_slot_pos = locateUtf8Offset(attr_cx, "route_path: \"/v1/ping\", )", "route_path: \"/v1/ping\", ".len);
+    const key_site_1_pos = locateUtf8Offset(attr_cx, "route_path=\"/v1/items\"", 3);
+    const retries_key_pos = locateUtf8Offset(attr_cx, "max_retries=5_u32", 4);
+    const comp_slot_pos = locateUtf8Offset(attr_cx, "route_path=\"/v1/ping\", )", "route_path=\"/v1/ping\", ".len);
 
     var inbound: std.ArrayListUnmanaged(u8) = .empty;
     defer inbound.deinit(allocator);
@@ -807,11 +807,11 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
     const refs_frame = findFrameByIdFragment(out.frames, "\"id\":23").?;
     try std.testing.expectEqual(@as(usize, 3), countOccurrences(refs_frame, "\"uri\":"));
 
-    // Verify `Ctrl+Space` `textDocument/completion` suggests remaining keys (`max_retries: `, `auth_required: `) and omits `route_path`:
+    // Verify `Ctrl+Space` `textDocument/completion` suggests remaining keys (`max_retries=$0`, `auth_required=$0`) and omits `route_path`:
     const comp_frame = findFrameByIdFragment(out.frames, "\"id\":24").?;
-    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"max_retries: \"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"auth_required: \"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"route_path: \"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"max_retries=$0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"auth_required=$0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"route_path=$0\"") == null);
 
     // Verify `F2` `prepareRename` + `rename` updates schema field + both `@endpoint(route_path: …)` sites (`3` edits):
     const prep_frame = findFrameByIdFragment(out.frames, "\"id\":25").?;
@@ -970,8 +970,8 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
         "/#\n" ++
         "/# Exercises `with`, `mod Name { … }`, `@compile_assert`, and `@attr(key: …)` under ranged edits.\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
-        "/| Schema used to test incremental `@tag_cfg(weight: …)` edits.\n" ++
-        "@attribute_schema(targets: [.Fn])\n" ++
+        "/| Schema used to test incremental `@tag_cfg(weight=…)` edits.\n" ++
+        "@attribute_schema(targets=[.Fn])\n" ++
         "pub struct TagCfgAttr {\n" ++
         "    /| Positive weight value.\n" ++
         "    pub weight: u32 = 1_u32,\n" ++
@@ -998,8 +998,8 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
         "    pub const FACTOR: u32 = 4_u32;\n" ++
         "}\n\n" ++
         "@compile_assert(@size_of[u32]() == 4_usize, \"u32 size invariant\");\n\n" ++
-        "/| Scoped `with` + `@tag_cfg(weight: …)` function.\n" ++
-        "@tag_cfg(weight: 10_u32)\n" ++
+        "/| Scoped `with` + `@tag_cfg(weight=…)` function.\n" ++
+        "@tag_cfg(weight=10_u32)\n" ++
         "pub fn compute_scoped(): u32 {\n" ++
         "    with guard := LocalGuard.new(SubMod.FACTOR) {\n" ++
         "        return guard.val;\n" ++
@@ -1077,8 +1077,8 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
             .probe_needle = "u32 size invariant",
         },
         .{
-            .needle = "weight: 10_u32",
-            .broken_replacement = "unknown_key: 10_u32",
+            .needle = "weight=10_u32",
+            .broken_replacement = "unknown_key=10_u32",
             .probe_needle = "TagCfgAttr",
         },
     };
@@ -1248,7 +1248,7 @@ test "test_lsp_phase114g_inline_mod_lexical_scopes_with_guard_and_spaced_dual_us
         "/| Outer inline sub-module (`SW-047`).\n" ++
         "pub mod Outer {\n" ++
         "    /| Private `@attribute_schema` visible inside `Outer` and nested `Inner`.\n" ++
-        "    @attribute_schema(targets: [.Fn])\n" ++
+        "    @attribute_schema(targets=[.Fn])\n" ++
         "    struct InOuterAttr {\n" ++
         "        /| Per-invocation quota inside `Outer`.\n" ++
         "        pub quota: u32 = 5_u32,\n" ++
@@ -1274,8 +1274,8 @@ test "test_lsp_phase114g_inline_mod_lexical_scopes_with_guard_and_spaced_dual_us
         "            .Fast => 1_u32,\n" ++
         "            .Safe => 2_u32,\n" ++
         "        };\n\n" ++
-        "        /| Exercises `@in_outer(quota: …)`, `with guard := …`, and `Inner` lexical completions.\n" ++
-        "        @in_outer(quota: 9_u32)\n" ++
+        "        /| Exercises `@in_outer(quota=…)`, `with guard := …`, and `Inner` lexical completions.\n" ++
+        "        @in_outer(quota=9_u32)\n" ++
         "        pub(super) fn run_inner(seed: Item, /): u32 {\n" ++
         "            let boxed = InnerPrivBox { tag: seed.count +% (sub.Item { count: 2_u32 }).count };\n" ++
         "            with guard := LocalGuard.new(boxed.tag) {\n" ++
@@ -1304,7 +1304,7 @@ test "test_lsp_phase114g_inline_mod_lexical_scopes_with_guard_and_spaced_dual_us
     const outer_decl_pos = locateUtf8Offset(mod_cx, "pub mod Outer", "pub mod ".len + 1);
     const guard_decl_pos = locateUtf8Offset(mod_cx, "with guard := LocalGuard", "with ".len);
     const guard_use_pos = locateUtf8Offset(mod_cx, "return guard.val", "return ".len + 2);
-    const in_mod_attr_key_pos = locateUtf8Offset(mod_cx, "@in_outer(quota: 9_u32)", "@in_outer(".len + 2);
+    const in_mod_attr_key_pos = locateUtf8Offset(mod_cx, "@in_outer(quota=9_u32)", "@in_outer(".len + 2);
     const outer_comp_pos = locateUtf8Offset(mod_cx, "return outer_secret_fn() +% Inner", "return ".len);
     const inner_comp_pos = locateUtf8Offset(mod_cx, "return guard.val +%", "return ".len);
     const inner_call_dot_pos = locateUtf8Offset(mod_cx, "inner_pick(.Fast)", "inner_pick(.".len);
@@ -1587,7 +1587,7 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
         "/# Exports `WorkerJobAttr` (`field_key`) imported selectively by `src/handlers.cx`.\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Worker job routing schema.\n" ++
-        "@attribute_schema(targets: [.Fn])\n" ++
+        "@attribute_schema(targets=[.Fn])\n" ++
         "pub struct WorkerJobAttr {\n" ++
         "    /| Logical queue routing key.\n" ++
         "    pub field_key: str = \"default\",\n" ++
@@ -1595,16 +1595,16 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
         "    pub retries: u32 = 2_u32,\n" ++
         "}\n";
     const handlers_cx =
-        "/# Cross-Module `@worker_job(field_key: …)` Consumer Fixture\n" ++
+        "/# Cross-Module `@worker_job(field_key=…)` Consumer Fixture\n" ++
         "/#\n" ++
         "/# Exercises bidirectional `F2` rename and cross-file `references` across `schema.cx` and `handlers.cx`.\n\n" ++
         "use ./schema.worker_job;\n\n" ++
         "// ------------------------------------- PUBLIC API --------------------------------------\n" ++
         "/| First worker handler.\n" ++
-        "@worker_job(field_key: \"alpha\", retries: 4_u32)\n" ++
+        "@worker_job(field_key=\"alpha\", retries=4_u32)\n" ++
         "pub fn first_job(): u32 => 1_u32;\n\n" ++
         "/| Second worker handler.\n" ++
-        "@worker_job(field_key: \"beta\")\n" ++
+        "@worker_job(field_key=\"beta\")\n" ++
         "pub fn second_job(): u32 => 2_u32;\n";
 
     try writeWorkspaceFile(allocator, io, ws_dir, "src/schema.cx", schema_cx);
@@ -1626,7 +1626,7 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
     session.bindInternalPointers();
 
     const decl_key_pos = locateUtf8Offset(schema_cx, "pub field_key: str", "pub ".len + 2);
-    const use_key_pos = locateUtf8Offset(handlers_cx, "field_key: \"alpha\"", 3);
+    const use_key_pos = locateUtf8Offset(handlers_cx, "field_key=\"alpha\"", 3);
 
     var inbound: std.ArrayListUnmanaged(u8) = .empty;
     defer inbound.deinit(allocator);

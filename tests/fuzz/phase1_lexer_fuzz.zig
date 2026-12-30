@@ -120,8 +120,8 @@ const LEXICAL_SEED_FRAGMENTS = [_][]const u8{
     "\"\n  under_indented\n    \"",
     "\"\n    shared_close\"",
     "\"bad \\{ escape \\}\"",
-    "@repr(C, packed: true, align: .CacheLine, zero_pad: true) ",
-    "@link(name: \"sym\", section: \".text\") ",
+    "@repr(C, packed=true, align=.CacheLine, zero_pad=true) ",
+    "@link(name=\"sym\", section=\".text\") ",
     "if ok => 1 else 0 ",
     "&& ",
     "... ",
@@ -388,14 +388,14 @@ test "test_fuzz_lexer_dr24_comments_fmt_strings_and_multiline_dedent" {
         "///# Commented-out module banner scanned as line_comment.\n" ++
         "///| Commented-out item docstring scanned as line_comment.\n" ++
         "/| Aligned packet header.\n" ++
-        "@repr(C, align: .CacheLine, zero_pad: true)\n" ++
+        "@repr(C, align=.CacheLine, zero_pad=true)\n" ++
         "pub struct AlignedHeader {\n" ++
         "    /| Sequence counter.\n" ++
         "    pub seq_id: u64,\n" ++
         "}\n" ++
         "\n" ++
         "/| Formats plain and interpolated strings across all dedented multiline prefixes.\n" ++
-        "@link(name: \"cx_format_probe\", section: \".text\")\n" ++
+        "@link(name=\"cx_format_probe\", section=\".text\")\n" ++
         "pub fn format_probe(port: u16, healthy: bool): str {\n" ++
         "    let plain_sql = \"SELECT id FROM nodes WHERE meta != '{}'\";\n" ++
         "    let fmt_line = f\"port={port:04} status={if healthy => \"UP\" else \"DOWN\":>6}\";\n" ++

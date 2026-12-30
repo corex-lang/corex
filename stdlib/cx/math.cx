@@ -41,7 +41,7 @@ pub const SQRT_2: f64 = 1.41421356237309504880;
 
 // --------- Payne-Hanek 19-Word 2/pi & Split Constants ---------
 /| Exact 19-word (`1,152`-bit fractional + leading `0_u64` guard word) expansion of `2 / pi` (`152 B`).
-const TWO_OVER_PI_WORDS: [u64; 19] = [
+const TWO_OVER_PI_WORDS: [u64; _] = [
     0x0000_0000_0000_0000_u64, 0xA2F9_836E_4E44_1529_u64, 0xFC27_57D1_F534_DDC0_u64,
     0xDB62_9599_3C43_9041_u64, 0xFE51_63AB_DEBB_C561_u64, 0xB724_6E3A_424D_D2E0_u64,
     0x0649_2EEA_09D1_921C_u64, 0xFE1D_EB1C_B129_A73E_u64, 0xE882_35F5_2EBB_4484_u64,
@@ -52,7 +52,7 @@ const TWO_OVER_PI_WORDS: [u64; 19] = [
 ];
 
 /| Anchor angles `atan(0.5)`, `atan(1.0)`, `atan(1.5)`, `atan(inf)` high words (`32 B`).
-const ATAN_ANCHOR_HI: [f64; 4] = [
+const ATAN_ANCHOR_HI: [f64; _] = [
     4.63647609000806093515e-01,
     7.85398163397448278999e-01,
     9.82793723247329054082e-01,
@@ -60,7 +60,7 @@ const ATAN_ANCHOR_HI: [f64; 4] = [
 ];
 
 /| Anchor angles `atan(0.5)`, `atan(1.0)`, `atan(1.5)`, `atan(inf)` low words (`32 B`).
-const ATAN_ANCHOR_LO: [f64; 4] = [
+const ATAN_ANCHOR_LO: [f64; _] = [
     2.26987774529616870924e-17,
     3.06161699786838301793e-17,
     1.39033110312309984516e-17,
@@ -276,7 +276,7 @@ fn scale_triple_to_f64(u_hi: f64, v_hi: f64, v_lo: f64, scale_exp: i32, /): f64 
 }
 
 /| Converts an already-integral `f64` in `[-2_147_483_648.0, +2_147_483_647.0]` to `i32` via pure bit extraction (`@no_panic`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn exact_f64_to_i32(int_val: f64, /): i32 {
     let bits: u64 = @bit_cast[u64](int_val);
     let biased_exp = ((bits >> 52_u64) & 0x7FF_u64) as% i32;
@@ -375,7 +375,7 @@ fn next_down_f64(x: f64, /): f64 => -next_up_f64(-x);
 fn next_down_f32(x: f32, /): f32 => -next_up_f32(-x);
 
 /| Returns `1` unit in the last place at `x`'s `f64` binade (`NaN` for `NaN` or `+-Inf`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn ulp_f64(x: f64, /): f64 {
     let abs_bits: u64 = @bit_cast[u64](x) & 0x7FFF_FFFF_FFFF_FFFF_u64;
     let biased_exp: u64 = abs_bits >> 52_u64;
@@ -389,7 +389,7 @@ fn ulp_f64(x: f64, /): f64 {
 }
 
 /| Returns `1` unit in the last place at `x`'s `f32` binade (`NaN` for `NaN` or `+-Inf`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn ulp_f32(x: f32, /): f32 {
     let abs_bits: u32 = @bit_cast[u32](x) & 0x7FFF_FFFF_u32;
     let biased_exp: u32 = abs_bits >> 23_u32;
@@ -435,7 +435,7 @@ fn total_cmp_f32(lhs: f32, rhs: f32, /): Ordering {
 }
 
 /| Rounds `f64` toward `0.0` preserving `-0.0` (`trunc_f64(-0.9) == -0.0`, `0.0000 ULP`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn trunc_f64(x: f64, /): f64 {
     let bits: u64 = @bit_cast[u64](x);
     let unbiased_exp: i32 = (((bits >> 52_u64) & 0x7FF_u64) as% i32) -% 1023;
@@ -451,7 +451,7 @@ fn trunc_f64(x: f64, /): f64 {
 }
 
 /| Rounds `f32` toward `0.0` preserving `-0.0` (`0.0000 ULP`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 fn trunc_f32(x: f32, /): f32 {
     let bits: u32 = @bit_cast[u32](x);
     let unbiased_exp: i32 = (((bits >> 23_u32) & 0xFF_u32) as% i32) -% 127;
@@ -573,7 +573,7 @@ fn frexp_f32(x: f32, /): (f32, i32) {
 }
 
 /| Scales `f64` `x * 2^exp2` safely across `i32.MIN..=i32.MAX` (`[-2100, 2100]` clamped, gradual underflow).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn ldexp_f64(x: f64, exp2: i32, /): f64 {
     if x == 0.0 or is_nan_f64(x) or not is_finite_f64(x) {
         return x;
@@ -679,7 +679,7 @@ fn mul_add_f32(x: f32, y: f32, z: f32, /): f32 {
 }
 
 /| Pure-software correctly-rounded IEEE-754 `f64` `sqrt` (`0.0000 ULP`, zero `libm`).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn sqrt_f64(x: f64, /): f64 {
     if is_nan_f64(x) or x == 0.0 or x == @bit_cast[f64](0x7FF0_0000_0000_0000_u64) {
         return x;
@@ -714,7 +714,7 @@ fn sqrt_f32(x: f32, /): f32 {
 }
 
 /| Reduces `abs_x >= 2^20` modulo `pi / 2` via the 19-word Payne–Hanek `TWO_OVER_PI_WORDS` expansion (`> 115` bits).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn payne_hanek_reduce_f64(abs_x: f64, /): (i32, f64, f64) {
     let bits: u64 = @bit_cast[u64](abs_x);
     let unbiased_exp: i32 = (((bits >> 52_u64) & 0x7FF_u64) as% i32) -% 1023;
@@ -913,7 +913,7 @@ fn sin_cos_dd_f64(r_hi: f64, r_lo: f64, /): (f64, f64, f64, f64) {
 }
 
 /| Double-double `atan(x_hi + x_lo)` for `x_hi >= 0`, shared across `atan`, `atan2`, `asin`, and `acos`.
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn atan_pos_ext_f64(x_hi: f64, x_lo: f64, /): (f64, f64) {
     if x_hi >= 7.3786976294838206e19 {
         return (@bit_cast[f64](0x3FF9_21FB_5444_2D18_u64), @bit_cast[f64](0x3C91_A626_3314_5C07_u64));
@@ -1095,7 +1095,7 @@ fn float_int_parity_f64(exp: f64, /): i32 {
 }
 
 /| Real `f64` cube root `cbrt` (`max 0.5000 ULP`; odd-symmetric, `frexp`-scaled to prevent `> MAX/2` overflow).
-@std_cap_boundary(clears: [may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @no_alloc @no_panic
 fn cbrt_f64(x: f64, /): f64 {
     if x == 0.0 or is_nan_f64(x) or not is_finite_f64(x) {
         return x;
@@ -1655,7 +1655,7 @@ pub fn clamp[T: Comparable & Copy](value: T, low: T, high: T, /): T {
 }
 
 /| Overflow-free unsigned ceiling division `ceil(lhs / rhs)` for `rhs >= 1`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn div_ceil[T: Unsigned](lhs: T, rhs: T, /): T {
     if rhs == (0 as T) or lhs == (0 as T) {
         return 0 as T;
@@ -1664,7 +1664,7 @@ pub fn div_ceil[T: Unsigned](lhs: T, rhs: T, /): T {
 }
 
 /| Euclidean floor division `floor(lhs / rhs)`, returning `.None` when `rhs == 0` or signed `T.MIN / -1`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn div_floor[T: Integer](lhs: T, rhs: T, /): T? {
     if rhs == (0 as T) {
         return .None;
@@ -1689,7 +1689,7 @@ pub fn is_power_of_two[T: Unsigned](x: T, /): bool {
 }
 
 /| Returns the smallest power of two `>= x`, or `.None` if the result overflows `T`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn next_power_of_two[T: Unsigned](x: T, /): T? {
     if x <= (1 as T) {
         return .Some(1 as T);
@@ -1711,7 +1711,7 @@ pub fn ilog2[T: Unsigned](x: T, /): u32 {
 }
 
 /| Returns `floor(log10(x))` for positive `x >= 1` (`0 B` `.rodata`, supports `u8..u128`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn ilog10[T: Unsigned](x: T, /): u32 {
     var rem_val = x as u128;
     var digits = 0_u32;
@@ -1739,7 +1739,7 @@ pub fn checked_sub[T: Integer](lhs: T, rhs: T, /): T? => lhs.checked_sub(rhs);
 pub fn checked_mul[T: Integer](lhs: T, rhs: T, /): T? => lhs.checked_mul(rhs);
 
 /| Checked truncating integer division returning `.None` when `rhs == 0` or signed `T.MIN / -1`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn checked_div[T: Integer](lhs: T, rhs: T, /): T? {
     if rhs == (0 as T) {
         return .None;
@@ -1753,7 +1753,7 @@ pub fn checked_div[T: Integer](lhs: T, rhs: T, /): T? {
 }
 
 /| Checked left shift returning `.None` when `shift >= T.BITS`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn checked_shl[T: Integer](lhs: T, shift: u32, /): T? {
     if shift >= T.BITS {
         return .None;
@@ -1762,7 +1762,7 @@ pub fn checked_shl[T: Integer](lhs: T, shift: u32, /): T? {
 }
 
 /| Checked right shift returning `.None` when `shift >= T.BITS`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn checked_shr[T: Integer](lhs: T, shift: u32, /): T? {
     if shift >= T.BITS {
         return .None;
@@ -1771,13 +1771,13 @@ pub fn checked_shr[T: Integer](lhs: T, shift: u32, /): T? {
 }
 
 /| Bit-width-masked wrapping left shift `lhs << (shift & (T.BITS - 1))`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn wrapping_shl[T: Integer](lhs: T, shift: u32, /): T {
     return lhs << ((shift & (T.BITS -% 1_u32)) as% T);
 }
 
 /| Bit-width-masked wrapping right shift `lhs >> (shift & (T.BITS - 1))`.
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn wrapping_shr[T: Integer](lhs: T, shift: u32, /): T {
     return lhs >> ((shift & (T.BITS -% 1_u32)) as% T);
 }
@@ -1795,7 +1795,7 @@ pub fn saturating_sub[T: Integer](lhs: T, rhs: T, /): T => lhs -| rhs;
 pub fn saturating_mul[T: Integer](lhs: T, rhs: T, /): T => lhs *| rhs;
 
 /| Pure `u64` 128-bit unsigned product `lhs * rhs = (low_64, high_64)` (zero `__multi3` on `wasm32`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn widening_mul_u64(lhs: u64, rhs: u64, /): (u64, u64) {
     let lhs_lo: u64 = lhs & 0xFFFF_FFFF_u64;
     let lhs_hi: u64 = lhs >> 32_u64;
@@ -1936,7 +1936,7 @@ pub fn radians_to_degrees[T: Float](rad: T, /): T {
 }
 
 /| Returns `true` when `|lhs - rhs| <= tol` (`false` if any argument is `NaN` or `tol < 0`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn approx_eq_abs[T: Float](lhs: T, rhs: T, /, *, tol: T): bool {
     if is_nan(lhs) or is_nan(rhs) or is_nan(tol) or tol < (0.0 as T) {
         return false;
@@ -1957,7 +1957,7 @@ pub fn approx_eq_abs[T: Float](lhs: T, rhs: T, /, *, tol: T): bool {
 }
 
 /| Returns `true` when `|lhs - rhs| <= rel_tol * max(|lhs|, |rhs|)` (`default rel_tol = 1.0e-12`).
-@std_cap_boundary(clears: [may_panic]) @inline @no_alloc @no_panic
+@std_cap_boundary(clears=[may_panic]) @inline @no_alloc @no_panic
 pub fn approx_eq_rel[T: Float](lhs: T, rhs: T, /, *, rel_tol: T = 1.0e-12): bool {
     if is_nan(lhs) or is_nan(rhs) or is_nan(rel_tol) or rel_tol < (0.0 as T) {
         return false;

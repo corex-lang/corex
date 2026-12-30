@@ -7,7 +7,7 @@ use ../crypto.{CryptoError, constant_time_eq, zeroize};
 
 // --------------------------------------- CONSTS ----------------------------------------
 /| AES-128 key-expansion round constants `Rcon[0..10]`.
-const RCON: [u8; 10] = [
+const RCON: [u8; _] = [
     0x01_u8, 0x02_u8, 0x04_u8, 0x08_u8, 0x10_u8, 0x20_u8, 0x40_u8, 0x80_u8,
     0x1B_u8, 0x36_u8,
 ];
@@ -59,7 +59,7 @@ fn aes_sbox_ct(byte_in: u8, /): u8 {
 
 /| Expands a 16-byte AES-128 key into 11 round keys (`176` bytes) without table lookups.
 fn expand_key_128(key: &[u8; 16], /): [u8; 176] {
-    var round_keys: [u8; 176] = [0; 176];
+    var round_keys: [u8; 176] = [0_u8; _];
     var i: usize = 0;
     while i < 16 {
         round_keys[i] = key[i];
@@ -317,9 +317,9 @@ fn compute_gcm_tag(
     ciphertext: &[u8],
     /,
 ): [u8; 16] {
-    let zero_blk: [u8; 16] = [0; 16];
+    let zero_blk: [u8; 16] = [0_u8; _];
     var subkey_h: [u8; 16] = aes128_encrypt_block(round_keys, &zero_blk);
-    var ghash_acc: [u8; 16] = [0; 16];
+    var ghash_acc: [u8; 16] = [0_u8; _];
     ghash_update_padded(&mut ghash_acc, &subkey_h, aad);
     ghash_update_padded(&mut ghash_acc, &subkey_h, ciphertext);
 
@@ -338,7 +338,7 @@ fn compute_gcm_tag(
     zeroize(&mut subkey_h);
 
     var tag_mask: [u8; 16] = aes128_encrypt_block(round_keys, j0);
-    var out_tag: [u8; 16] = [0; 16];
+    var out_tag: [u8; 16] = [0_u8; _];
     var t_i: usize = 0;
     while t_i < 16 {
         out_tag[t_i] = ghash_acc[t_i] ^ tag_mask[t_i];
@@ -379,7 +379,7 @@ pub fn seal_in_place(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], buf: &mut [u8
         "aes128_gcm.seal_in_place exceeds NIST SP 800-38D length bounds",
     );
     var round_keys: [u8; 176] = expand_key_128(key);
-    var j0: [u8; 16] = [0; 16];
+    var j0: [u8; 16] = [0_u8; _];
     var i: usize = 0;
     while i < 12 {
         j0[i] = nonce[i];
@@ -407,7 +407,7 @@ pub fn open_in_place(
         return .Err(.OutputTooLong);
     }
     var round_keys: [u8; 176] = expand_key_128(key);
-    var j0: [u8; 16] = [0; 16];
+    var j0: [u8; 16] = [0_u8; _];
     var i: usize = 0;
     while i < 12 {
         j0[i] = nonce[i];

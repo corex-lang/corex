@@ -32,14 +32,14 @@ pub const ELLIPSIS_V: str = "⋮";
 pub const FAIL: str = "✗";
 
 /| Canonical ten-frame monochrome Braille throbber sequence (`80 ms` cadence in `ThrobberGuard`).
-pub const FRAMES_STANDARD: [str; 10] = [
+pub const FRAMES_STANDARD: [str; _] = [
     "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧",
     "⠇", "⠏",
 ];
 
 /| Sixteen-frame monochrome Braille windmill throbber sequence (`FRAMES_WINDMILL`).
-pub const FRAMES_WINDMILL: [str; 16] = [
-    "⠓⠆", "⠳⠄", "⠹⠄",   "⠽ ", "⠼⠁", "⠞⠁", "⠖⠃", "⠓⠃",
+pub const FRAMES_WINDMILL: [str; _] = [
+    "⠓⠆", "⠳⠄", "⠹⠄", "⠽ ", "⠼⠁", "⠞⠁", "⠖⠃", "⠓⠃",
     "⠓⠆", "⠙⠆", "⠹⠄", "⠸⠅", "⠼⠁", "⠴⠃", "⠖⠃", "⠖⠆",
 ];
 
@@ -62,13 +62,13 @@ pub const PASS: str = "✓";
 pub const POINTER: str = "▸";
 
 /| Nine-step smooth sub-cell progress bar glyphs (`0/8` space through `8/8` full block).
-pub const PROGRESS_BLOCKS_8: [str; 9] = [
-      " ", "▏", "▎", "▍", "▌", "▋", "▊", "▉",
+pub const PROGRESS_BLOCKS_8: [str; _] = [
+    " ", "▏", "▎", "▍", "▌", "▋", "▊", "▉",
     "█",
 ];
 
 /| Eight-level vertical sparkline bar glyphs (`1/8` bottom bar through full block).
-pub const SPARK_BARS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+pub const SPARK_BARS: [str; _] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 /| Box-drawing top T-junction (`U+252C`).
 pub const TEE_DOWN: str = "┬";

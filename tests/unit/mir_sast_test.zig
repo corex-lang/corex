@@ -353,7 +353,7 @@ test "test_phase6_ownership_tiers_trivial_arena_drop_secret_context_and_wire_e03
         \\    pub used: usize,
         \\}
         \\pub struct Context {}
-        \\@repr(C, zero_pad: true)
+        \\@repr(C, zero_pad=true)
         \\pub struct WireHeader {
         \\    pub kind: u8,
         \\    pub length: u32,
@@ -1615,13 +1615,13 @@ test "test_phase6_max_stack_e0316_malformed_attr_and_contracts_e0320_to_e0323" {
 test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" {
     const allocator = std.testing.allocator;
 
-    // [1] `Fix-17` Gate B/C: `@link(section: ".init_array")` & user `@std_cap_boundary` emit `E0327`:
+    // [1] `Fix-17` Gate B/C: `@link(section=".init_array")` & user `@std_cap_boundary` emit `E0327`:
     try std.testing.expect(symbol_resolver.isForbiddenExecutableSection(".init_array"));
     try std.testing.expect(symbol_resolver.isForbiddenExecutableSection(".CRT$XCU"));
     const bypass_attr_src =
-        \\@link(section: ".init_array")
+        \\@link(section=".init_array")
         \\pub fn ctor_hook() {}
-        \\@std_cap_boundary(emits: [fs])
+        \\@std_cap_boundary(emits=[fs])
         \\pub fn spoofed_boundary() {}
     ;
     var bypass_bundle = try corex.lowerAndVerifySourceMirSast(
@@ -1636,13 +1636,13 @@ test "test_phase6_fix17_gates_a_to_f_sandbox_policies_and_fix06b_vacated_w0329" 
         countDiagnosticCode(&bypass_bundle.diagnostics, .e0327_forbidden_sandbox_bypass_attribute) >= 2,
     );
 
-    // Inside `std` (`Durability.high`), `@std_cap_boundary(clears: [ffi_unsafe], emits: [fs])` firewalls FFI:
+    // Inside `std` (`Durability.high`), `@std_cap_boundary(clears=[ffi_unsafe], emits=[fs])` firewalls FFI:
     var db = try CompilerDb.init(allocator);
     defer db.deinit();
     const std_file = FileId.fromInt(321);
     const std_firewall_src =
         \\extern "C" fn sys_open_raw(): i32;
-        \\@std_cap_boundary(clears: [ffi_unsafe], emits: [fs])
+        \\@std_cap_boundary(clears=[ffi_unsafe], emits=[fs])
         \\pub fn std_fs_open(): i32 {
         \\    return unsafe { sys_open_raw() };
         \\}
@@ -2479,7 +2479,7 @@ test "test_phase6_audit_regressions_overflow_params_drops_and_cross_file_caps" {
     const std_env_file = FileId.fromInt(437);
     const std_env_src =
         \\extern "C" fn host_getenv_raw(): i32;
-        \\@std_cap_boundary(clears: [ffi, unsafe_op], emits: [env])
+        \\@std_cap_boundary(clears=[ffi, unsafe_op], emits=[env])
         \\pub fn read_env_flag(): i32 {
         \\    return unsafe { host_getenv_raw() };
         \\}
@@ -3574,7 +3574,7 @@ test "test_mir_sast_dr24_w0333_redundant_private_contracts_and_inline_if_loans" 
     const allocator = std.testing.allocator;
 
     const dr24_sast_src =
-        \\@repr(C, packed: true, align: .CacheLine, zero_pad: true)
+        \\@repr(C, packed=true, align=.CacheLine, zero_pad=true)
         \\pub struct AlignedPackedSlot {
         \\    pub aligned_word: u64,
         \\    pub flag: u8,

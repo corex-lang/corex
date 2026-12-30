@@ -33,7 +33,7 @@ pub enum DiffOpKind: u8 {
 }
 
 /| Compact 16-byte run-length-encoded edit operation (`FromBytes` and `IntoBytes`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct DiffOp {
     /| Operation classification (`Equal`, `Delete`, or `Insert`).
     pub kind: DiffOpKind,
@@ -192,7 +192,7 @@ impl[T] TrivialDrop for TokenKey[T] {}
 
 impl[T: Equatable] Equatable for TokenKey[T] {
     /| Compares cached 64-bit hashes first, then dereferences `ptr` for collision-free `T` equality.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn eq(&self, other: &Self, /): bool {
         if self.hash_val != other.hash_val {
             return false;
@@ -1044,8 +1044,8 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
     let mid_a: usize = old_n -% prefix_len -% suffix_len;
     let mid_b: usize = new_n -% prefix_len -% suffix_len;
     var intern_map = Map[TokenKey[T], u32].in_arena(scratch, mid_a);
-    let old_ids: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed: false);
-    let new_ids: &mut [u32] = scratch.alloc_slice[u32](mid_b, zeroed: false);
+    let old_ids: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed=false);
+    let new_ids: &mut [u32] = scratch.alloc_slice[u32](mid_b, zeroed=false);
 
     var distinct_old = 0_u32;
     var ia = 0_usize;
@@ -1077,17 +1077,17 @@ fn diff_slices_with_scratch[T: Equatable & Hash](
     }
 
     let distinct_cap = distinct_old as usize;
-    let counts: &mut [u32] = scratch.alloc_slice[u32](distinct_cap, zeroed: true);
-    let first_pos: &mut [u32] = scratch.alloc_slice[u32](distinct_cap, zeroed: false);
+    let counts: &mut [u32] = scratch.alloc_slice[u32](distinct_cap, zeroed=true);
+    let first_pos: &mut [u32] = scratch.alloc_slice[u32](distinct_cap, zeroed=false);
     var fp_i = 0_usize;
     while fp_i < first_pos.len() {
         _ = first_pos.set(fp_i, u32.MAX);
         fp_i += 1_usize;
     }
-    let next_chain: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed: false);
+    let next_chain: &mut [u32] = scratch.alloc_slice[u32](mid_a, zeroed=false);
     let diag_buf_len: usize = mid_a +% mid_b +% 4_usize;
-    let vf: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed: false);
-    let vb: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed: false);
+    let vf: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed=false);
+    let vb: &mut [isize] = scratch.alloc_slice[isize](diag_buf_len, zeroed=false);
 
     var matches = Vec[(u32, u32)].in_arena(scratch, if mid_a < mid_b => mid_a else mid_b);
     collect_lcs_matches(
@@ -1311,7 +1311,7 @@ pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool)
         count += 1_usize;
     }
 
-    let out_lines: &mut [str] = arena.alloc_slice[str](count, zeroed: false);
+    let out_lines: &mut [str] = arena.alloc_slice[str](count, zeroed=false);
     var out_idx = 0_usize;
     var line_start = 0_usize;
     var idx = 0_usize;
@@ -1338,7 +1338,7 @@ pub(pkg) fn split_diff_lines_in(arena: &mut Arena, text: str, /): (&[str], bool)
 }
 
 /| Expands `body_ops` and unterminated-EOF newline adjustments into arena-backed [HunkLineStep] items (`&[]` when unchanged).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub(pkg) fn expand_hunk_line_steps_in(
     arena: &mut Arena,
     old_lines: &[str],
@@ -1541,13 +1541,12 @@ impl TrivialDrop for DiffOp {}
 impl TrivialDrop for UnifiedDiffOptions {}
 
 /| Computes a coalesced edit script comparing `old_items` and `new_items` inside `arena`.
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque]) @must_use
 pub fn diff_slices_in[T: Equatable & Hash](
     arena: &mut Arena,
     old_items: &[T],
     new_items: &[T],
-    /,
-    *,
+    /, *,
     algorithm: DiffAlgorithm = .Histogram,
     max_myers_d: u16 = 4_096_u16,
 ): &[DiffOp] {
@@ -1563,7 +1562,7 @@ pub fn diff_slices_in[T: Equatable & Hash](
         return &[];
     }
     if old_n == 0_usize {
-        let single_ins: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
+        let single_ins: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed=false);
         _ = single_ins.set(
             0_usize,
             DiffOp { kind: .Insert, old_idx: 0_u32, new_idx: 0_u32, len: new_n as% u32, .. },
@@ -1571,7 +1570,7 @@ pub fn diff_slices_in[T: Equatable & Hash](
         return single_ins;
     }
     if new_n == 0_usize {
-        let single_del: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
+        let single_del: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed=false);
         _ = single_del.set(
             0_usize,
             DiffOp { kind: .Delete, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. },
@@ -1590,7 +1589,7 @@ pub fn diff_slices_in[T: Equatable & Hash](
         break;
     }
     if prefix_len == old_n and prefix_len == new_n {
-        let single_eq: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed: false);
+        let single_eq: &mut [DiffOp] = arena.alloc_slice[DiffOp](1_usize, zeroed=false);
         _ = single_eq.set(
             0_usize,
             DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: old_n as% u32, .. },
@@ -1613,7 +1612,7 @@ pub fn diff_slices_in[T: Equatable & Hash](
         let op_count: usize = (if prefix_len > 0_usize => 1_usize else 0_usize)
             +% 1_usize
             +% (if suffix_len > 0_usize => 1_usize else 0_usize);
-        let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed: false);
+        let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed=false);
         var w_i = 0_usize;
         if prefix_len > 0_usize {
             _ = fast_ops.set(
@@ -1653,7 +1652,7 @@ pub fn diff_slices_in[T: Equatable & Hash](
         let op_count: usize = (if prefix_len > 0_usize => 1_usize else 0_usize)
             +% 1_usize
             +% (if suffix_len > 0_usize => 1_usize else 0_usize);
-        let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed: false);
+        let fast_ops: &mut [DiffOp] = arena.alloc_slice[DiffOp](op_count, zeroed=false);
         var w_i = 0_usize;
         if prefix_len > 0_usize {
             _ = fast_ops.set(
@@ -1716,13 +1715,12 @@ pub fn diff_slices_in[T: Equatable & Hash](
 }
 
 /| Splits `old_text` and `new_text` on `\n` / `\r\n`, runs Histogram+Myers + indent slider, and streams unified hunks to `out`.
-@std_cap_boundary(clears: [indirect_opaque])
+@std_cap_boundary(clears=[indirect_opaque])
 pub fn write_unified_diff(
     out: &mut Writer,
     old_text: str,
     new_text: str,
-    /,
-    *,
+    /, *,
     old_label: str = "a",
     new_label: str = "b",
     options: UnifiedDiffOptions = UnifiedDiffOptions { .. },
@@ -1815,13 +1813,12 @@ pub fn write_unified_diff(
 }
 
 /| Formats a unified diff string directly into `arena` (`""` when no logical diff hunks exist).
-@std_cap_boundary(clears: [indirect_opaque]) @must_use
+@std_cap_boundary(clears=[indirect_opaque]) @must_use
 pub fn unified_diff_in(
     arena: &mut Arena,
     old_text: str,
     new_text: str,
-    /,
-    *,
+    /, *,
     old_label: str = "a",
     new_label: str = "b",
     options: UnifiedDiffOptions = UnifiedDiffOptions { .. },
@@ -1835,9 +1832,9 @@ pub fn unified_diff_in(
         &mut writer,
         old_text,
         new_text,
-        old_label: old_label,
-        new_label: new_label,
-        options: options,
+        old_label=,
+        new_label=,
+        options=,
     ) catch {
         return "";
     };
@@ -2023,19 +2020,19 @@ test "diff_slices_in MyersMinimal DP-LCS optimality, max_myers_d: 0 termination,
         let seq_b: &[u8] = buf_b.get_range(0_usize, len_b) orelse b"";
         let expected_lcs: usize = exact_dp_lcs_len(seq_a, seq_b);
 
-        let myers_ops = diff_slices_in(&mut arena, seq_a, seq_b, algorithm: .MyersMinimal);
+        let myers_ops = diff_slices_in(&mut arena, seq_a, seq_b, algorithm=.MyersMinimal);
         let myers_lcs: usize = verify_edit_script_and_count_lcs(seq_a, seq_b, myers_ops);
         assert(myers_lcs == expected_lcs);
 
-        let hist_ops = diff_slices_in(&mut arena, seq_a, seq_b, algorithm: .Histogram);
+        let hist_ops = diff_slices_in(&mut arena, seq_a, seq_b, algorithm=.Histogram);
         _ = verify_edit_script_and_count_lcs(seq_a, seq_b, hist_ops);
 
         let cap0_ops = diff_slices_in(
             &mut arena,
             seq_a,
             seq_b,
-            algorithm: .MyersMinimal,
-            max_myers_d: 0_u16,
+            algorithm=.MyersMinimal,
+            max_myers_d=0_u16,
         );
         _ = verify_edit_script_and_count_lcs(seq_a, seq_b, cap0_ops);
         trial += 1_usize;
@@ -2074,8 +2071,8 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
         &mut arena,
         old_code,
         new_code,
-        old_label: "a/mod.cx",
-        new_label: "b/mod.cx",
+        old_label="a/mod.cx",
+        new_label="b/mod.cx",
     );
     assert(ins_diff.contains("--- a/mod.cx\n+++ b/mod.cx\n"));
     assert(ins_diff.contains("+\n+fn beta() {\n+    step_two();\n+}\n"));
@@ -2084,8 +2081,8 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
         &mut arena,
         new_code,
         old_code,
-        old_label: "a/mod.cx",
-        new_label: "b/mod.cx",
+        old_label="a/mod.cx",
+        new_label="b/mod.cx",
     );
     assert(del_diff.contains("-\n-fn beta() {\n-    step_two();\n-}\n"));
 
@@ -2109,7 +2106,7 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
         &mut arena,
         "a\nb\nc\n",
         "x\ny\nc\n",
-        options: UnifiedDiffOptions { context_lines: 0_u16, .. },
+        options=UnifiedDiffOptions { context_lines: 0_u16, .. },
     );
     assert(ctx0_diff == "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n-b\n+x\n+y\n");
 
@@ -2117,7 +2114,7 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
         &mut arena,
         "e0_old\nk1\nk2\nk3\nk4\nk5\nk6\ne1_old\n",
         "e0_new\nk1\nk2\nk3\nk4\nk5\nk6\ne1_new\n",
-        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+        options=UnifiedDiffOptions { context_lines: 3_u16, .. },
     );
     assert(gap6_diff.contains("@@ -1,8 +1,8 @@\n"));
     assert(not gap6_diff.contains("@@ -6,"));
@@ -2126,7 +2123,7 @@ test "unified_diff_in Histogram brace alignment, bidirectional Haggerty slider, 
         &mut arena,
         "e0_old\nk1\nk2\nk3\nk4\nk5\nk6\nk7\ne1_old\n",
         "e0_new\nk1\nk2\nk3\nk4\nk5\nk6\nk7\ne1_new\n",
-        options: UnifiedDiffOptions { context_lines: 3_u16, .. },
+        options=UnifiedDiffOptions { context_lines: 3_u16, .. },
     );
     assert(gap7_diff.contains("@@ -1,4 +1,4 @@\n"));
     assert(gap7_diff.contains("@@ -6,4 +6,4 @@\n"));
@@ -2143,8 +2140,8 @@ test "diff_slices_in bounds adversarial K = 2048 unbalanced freq == 1 Histogram 
 
     let k_anchors = 2_048_usize;
     let seq_len: usize = 2_usize *% k_anchors +% 1_usize;
-    let old_seq: &mut [u32] = old_arena.alloc_slice[u32](seq_len, zeroed: false);
-    let new_seq: &mut [u32] = new_arena.alloc_slice[u32](seq_len, zeroed: false);
+    let old_seq: &mut [u32] = old_arena.alloc_slice[u32](seq_len, zeroed=false);
+    let new_seq: &mut [u32] = new_arena.alloc_slice[u32](seq_len, zeroed=false);
 
     var i = 0_usize;
     while i < seq_len {
@@ -2159,15 +2156,15 @@ test "diff_slices_in bounds adversarial K = 2048 unbalanced freq == 1 Histogram 
         i += 1_usize;
     }
 
-    let ops = diff_slices_in(&mut arena, old_seq, new_seq, algorithm: .Histogram);
+    let ops = diff_slices_in(&mut arena, old_seq, new_seq, algorithm=.Histogram);
     assert(verify_edit_script_and_count_lcs(old_seq, new_seq, ops) == k_anchors);
 
     let low_d_ops = diff_slices_in(
         &mut arena,
         old_seq,
         new_seq,
-        algorithm: .Histogram,
-        max_myers_d: 16_u16,
+        algorithm=.Histogram,
+        max_myers_d=16_u16,
     );
     assert(verify_edit_script_and_count_lcs(old_seq, new_seq, low_d_ops) >= MAX_HISTOGRAM_DEPTH);
 }

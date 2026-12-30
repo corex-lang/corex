@@ -86,7 +86,7 @@ struct BinDeserializerState {
     depth: u32 = 0,
     /| Fixed 64-entry remaining-count scope stack (`0` heap allocations).
     scopes: [BinReadScope; 64],
-    /| Bounded 64-entry checkpoint ring for `@serde(untagged: true)` rewind.
+    /| Bounded 64-entry checkpoint ring for `@serde(untagged=true)` rewind.
     checkpoints: [BinCheckpoint; 64],
     /| Number of checkpoints pushed (`ring-indexed via & 63`).
     checkpoint_len: u32 = 0,
@@ -103,7 +103,7 @@ pub const DEFAULT_MAX_BIN_BYTES: usize = 67_108_864_usize;
 
 // -------------------------------------- INTERNALS --------------------------------------
 /| Casts `ctx` to `&mut BinSerializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_bin_ser(ctx: *mut opaque, /): (&mut BinSerializerState)!SerdeError {
     let ptr = ctx.cast[BinSerializerState]();
     if ptr.is_null() {
@@ -117,7 +117,7 @@ fn as_bin_ser(ctx: *mut opaque, /): (&mut BinSerializerState)!SerdeError {
 }
 
 /| Casts `ctx` to `&mut BinDeserializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_bin_de(ctx: *mut opaque, /): (&mut BinDeserializerState)!SerdeError {
     let ptr = ctx.cast[BinDeserializerState]();
     if ptr.is_null() {
@@ -131,7 +131,7 @@ fn as_bin_de(ctx: *mut opaque, /): (&mut BinDeserializerState)!SerdeError {
 }
 
 /| Appends `chunk` into `state`'s active sink (`FixedSlice`, `GrowVec`, or `StreamWriter`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_emit_bytes(state: &mut BinSerializerState, chunk: &[u8], /): unit!SerdeError {
     let len: usize = chunk.len();
     if len == 0_usize {
@@ -191,7 +191,7 @@ fn bin_emit_bytes(state: &mut BinSerializerState, chunk: &[u8], /): unit!SerdeEr
 }
 
 /| Encodes `val` (`u64`) as canonical 1..=10-byte unsigned LEB128.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_emit_leb_u64(state: &mut BinSerializerState, var val: u64, /): unit!SerdeError {
     var buf: [u8; 16] = [0_u8; 16];
     var len = 0_usize;
@@ -213,7 +213,7 @@ fn bin_emit_leb_u64(state: &mut BinSerializerState, var val: u64, /): unit!Serde
 }
 
 /| Encodes `val` (`u128`) as canonical 1..=19-byte unsigned LEB128.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_emit_leb_u128(state: &mut BinSerializerState, var val: u128, /): unit!SerdeError {
     var buf: [u8; 32] = [0_u8; 32];
     var len = 0_usize;
@@ -439,7 +439,7 @@ fn bin_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
 }
 
 /| Takes `count` contiguous bytes from `state`, failing with `UnexpectedToken` on truncated wire input.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_take_bytes(state: &mut BinDeserializerState, count: usize, /): (&[u8])!SerdeError {
     let rem: usize = state.bytes.len() -| state.pos;
     if count > rem {
@@ -651,7 +651,7 @@ fn bin_de_read_char(ctx: *mut opaque, /): char!SerdeError {
 }
 
 /| Reads a zero-copy UTF-8-validated `str` slice directly from `state.bytes`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_de_read_str(ctx: *mut opaque, /): str!SerdeError {
     let state = as_bin_de(ctx)?;
     let len_off: usize = state.pos;
@@ -851,7 +851,7 @@ fn bin_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     );
 }
 
-/| Saves `(pos, depth, top_scope_remaining)` in $O(1)$ for `@serde(untagged: true)` rewind.
+/| Saves `(pos, depth, top_scope_remaining)` in $O(1)$ for `@serde(untagged=true)` rewind.
 fn bin_de_save_cursor(ctx: *mut opaque, /): usize {
     if as_bin_de(ctx) is .Ok(state) {
         let top_rem: usize = if state.depth > 0_u32 {
@@ -902,7 +902,7 @@ fn bin_de_restore_cursor(ctx: *mut opaque, pos: usize, /) {
 }
 
 /| Allocates `layout` inside `state.arena_ptr` for `&[T]` slice deserialization.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn bin_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError {
     let state = as_bin_de(ctx)?;
     let arena_ptr: *mut Arena = state.arena_ptr;
@@ -984,7 +984,7 @@ fn make_bin_de_vtable(): DeserializerVTable {
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Encodes `val` (`&T`) into caller-supplied `dst` with zero heap allocations (`BufferTooSmall` on overflow).
-@std_cap_boundary(clears: [alloc, unsafe_op]) @no_alloc
+@std_cap_boundary(clears=[alloc, unsafe_op]) @no_alloc
 pub fn to_slice[T: Serialize](dst: &mut [u8], val: &T, /): (&[u8])!SerdeError {
     var state = BinSerializerState {
         mode: .FixedSlice,
@@ -1048,7 +1048,7 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
         if state.sticky_io_err is .Some(io_err) {
             return .Err(io_err);
         }
-        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+        return .Err(IoError.from_kind(.InvalidData, op=.Write));
     };
     return .Ok(());
 }
@@ -1057,8 +1057,7 @@ pub fn to_writer[T: Serialize](out: &mut Writer, val: &T, /): unit!IoError {
 pub fn from_slice[T: Deserialize](
     arena: &mut Arena,
     bytes: &[u8],
-    /,
-    *,
+    /, *,
     max_bytes: usize = DEFAULT_MAX_BIN_BYTES,
 ): T!SerdeError {
     if bytes.len() > max_bytes {

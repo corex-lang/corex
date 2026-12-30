@@ -16562,7 +16562,7 @@ pub fn checkAndRecordExportedLinkerSymbol(
             .message = msg,
             .labels = labels_buf[0..label_len],
             .notes = &[_][]const u8{
-                "help: rename one of the `@export` / `@link(name: …)` / `@wasm_export` symbols to avoid linker collision",
+                "help: rename one of the `@export` / `@link(name=…)` / `@wasm_export` symbols to avoid linker collision",
             },
         });
     }
@@ -17053,7 +17053,7 @@ test "test_codegen_c_freestanding_wasm_and_sdkless_aarch64_msvc_obj" {
     // [2] SDK-less `aarch64-windows-msvc` `.obj` and `.lib` static archive emission:
     const arm64_src =
         \\@export
-        \\@link(name: "cx_arm64_add")
+        \\@link(name="cx_arm64_add")
         \\pub fn arm64_add(lhs_val: i32, rhs_val: i32): i32 {
         \\    return lhs_val +% rhs_val;
         \\}
@@ -17113,9 +17113,9 @@ test "test_codegen_c_freestanding_wasm_and_sdkless_aarch64_msvc_obj" {
 test "test_phase9_duplicate_link_name_main_emits_e0011" {
     const allocator = std.testing.allocator;
     const dup_main_src =
-        \\@link(name: "main")
+        \\@link(name="main")
         \\pub fn entry_one(): i32 => 0;
-        \\@link(name: "main")
+        \\@link(name="main")
         \\pub fn entry_two(): i32 => 1;
     ;
     var dup_bundle = try mir.lowerSourceToMir(
@@ -17154,12 +17154,12 @@ test "test_phase9_duplicate_link_name_main_emits_e0011" {
 test "test_dr24_codegen_c_packed_cap_align_and_inline_modes" {
     const allocator = std.testing.allocator;
     const dr24_src =
-        \\@repr(C, packed: true, align: 64)
+        \\@repr(C, packed=true, align=64)
         \\pub struct PackedAligned64 {
         \\    pub a: u8,
         \\    pub b: u32,
         \\}
-        \\@repr(C, packed: 2)
+        \\@repr(C, packed=2)
         \\pub struct PackedCap2 {
         \\    pub a: u8,
         \\    pub b: u32,

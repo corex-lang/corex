@@ -93,23 +93,23 @@ const FUZZ_STD08_SRC =
     \\// ---------------------------------------- TYPES ----------------------------------------
     \\/| `@cli_command` v2 fuzz target exercising `short_alias`, `default_missing`, `choices`, and `-vvv`.
     \\@derive(Copy, Equatable)
-    \\@cli_command(name: "fuzz-v2", version: "0.1.0", about: "Fuzz {cmd}")
+    \\@cli_command(name="fuzz-v2", version="0.1.0", about="Fuzz {cmd}")
     \\struct FuzzV2Cli {
     \\    /| Optional-value color flag (`--color[=WHEN]`).
-    \\    @arg(long: "color", value_name: "WHEN", help: "Color", default_missing: "always", choices: &[
+    \\    @arg(long="color", value_name="WHEN", help="Color", default_missing="always", choices=&[
     \\        "auto",
     \\        "always",
     \\        "never",
     \\    ],)
     \\    color: ColorChoice = .Auto,
     \\    /| Multi-char short alias (`-nt`, `--no-trace`).
-    \\    @flag(short_alias: "nt", long: "no-trace", help: "No trace")
+    \\    @flag(short_alias="nt", long="no-trace", help="No trace")
     \\    no_trace: bool = false,
     \\    /| Counted verbosity (`-v`).
-    \\    @flag(short: 'v', long: "verbose", help: "Verbosity")
+    \\    @flag(short='v', long="verbose", help="Verbosity")
     \\    verbose: u8 = 0,
     \\    /| Optional positional token.
-    \\    @arg(value_name: "TARGET", help: "Target", positional: true)
+    \\    @arg(value_name="TARGET", help="Target", positional=true)
     \\    target: str = "",
     \\}
     \\
@@ -555,10 +555,10 @@ const FUZZ_STD08_SRC =
     \\        let cand_view: &[u8] = &cand_buf;
     \\        if (cand_view.get_range(0_usize, c_len) is .Some(cand_bytes))
     \\            and from_utf8(cand_bytes) is .Ok(cand_str) {
-    \\            let r_9557 = DateTime.parse_rfc3339(cand_str, format: .Rfc9557);
-    \\            let r_strict = DateTime.parse_rfc3339(cand_str, format: .Rfc9557Strict);
-    \\            let r_v11 = DateTime.parse_rfc3339(cand_str, format: .TomlV1_1);
-    \\            let r_v10 = DateTime.parse_rfc3339(cand_str, format: .TomlV1_0);
+    \\            let r_9557 = DateTime.parse_rfc3339(cand_str, format=.Rfc9557);
+    \\            let r_strict = DateTime.parse_rfc3339(cand_str, format=.Rfc9557Strict);
+    \\            let r_v11 = DateTime.parse_rfc3339(cand_str, format=.TomlV1_1);
+    \\            let r_v10 = DateTime.parse_rfc3339(cand_str, format=.TomlV1_0);
     \\
     \\            // Strict dialects must be sound subsets of their permissive counterparts:
     \\            if r_strict is .Ok(dt_strict) {
@@ -575,8 +575,8 @@ const FUZZ_STD08_SRC =
     \\                    return false;
     \\                }
     \\            }
-    \\            _ = parse_toml_temporal(cand_str, allow_omitted_seconds: true).ok();
-    \\            _ = parse_toml_temporal(cand_str, allow_omitted_seconds: false).ok();
+    \\            _ = parse_toml_temporal(cand_str, allow_omitted_seconds=true).ok();
+    \\            _ = parse_toml_temporal(cand_str, allow_omitted_seconds=false).ok();
     \\
     \\            var toml_line_buf: [u8; 112] = [0_u8; 112];
     \\            var t_pos: usize = append_bytes_clamped(&mut toml_line_buf, 0_usize, b"ts = ");
@@ -586,8 +586,8 @@ const FUZZ_STD08_SRC =
     \\            if (t_view.get_range(0_usize, t_pos) is .Some(t_bytes))
     \\                and from_utf8(t_bytes) is .Ok(toml_doc) {
     \\                var arena = Arena.new();
-    \\                _ = toml.parse_cst(&mut arena, toml_doc, spec: .V1_1).ok();
-    \\                _ = toml.parse_cst(&mut arena, toml_doc, spec: .V1_0).ok();
+    \\                _ = toml.parse_cst(&mut arena, toml_doc, spec=.V1_1).ok();
+    \\                _ = toml.parse_cst(&mut arena, toml_doc, spec=.V1_0).ok();
     \\                (own arena).release();
     \\            }
     \\        }

@@ -227,7 +227,7 @@ struct JsonDeserializerState {
     depth: u32 = 0,
     /| Fixed 64-entry container boundary stack.
     scopes: [JsonDeScope; 64],
-    /| Bounded 64-entry checkpoint ring for `@serde(tag: …)` and `@serde(untagged: true)` rewind.
+    /| Bounded 64-entry checkpoint ring for `@serde(tag=…)` and `@serde(untagged=true)` rewind.
     checkpoints: [JsonCheckpoint; 64],
     /| Number of checkpoints pushed (`ring-indexed via & 63`).
     checkpoint_len: u32 = 0,
@@ -264,19 +264,19 @@ const SWAR_ONES: u64 = 0x0101_0101_0101_0101_u64;
 const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080_u64;
 
 /| Low-nibble (`b & 0x0F`) 16-byte SIMD classification LUT (`bit0=' '`, `bit1=\t\n\r`, `bit2=','`, `bit3=':'`, `bit4=[]{}`).
-const LO_NIBBLE_LUT: [u8; 16] = [
+const LO_NIBBLE_LUT: [u8; _] = [
     0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
     0x00_u8, 0x02_u8, 0x0A_u8, 0x10_u8, 0x04_u8, 0x12_u8, 0x00_u8, 0x00_u8,
 ];
 
 /| High-nibble (`b >> 4`) 16-byte SIMD classification LUT paired with `LO_NIBBLE_LUT` (`zero false positives`).
-const HI_NIBBLE_LUT: [u8; 16] = [
+const HI_NIBBLE_LUT: [u8; _] = [
     0x02_u8, 0x00_u8, 0x05_u8, 0x08_u8, 0x00_u8, 0x10_u8, 0x00_u8, 0x10_u8,
     0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8,
 ];
 
 /| Uppercase hex digits used for `\u00XX` control character escaping.
-const HEX_DIGITS_UPPER: [u8; 16] = [
+const HEX_DIGITS_UPPER: [u8; _] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
     b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
 ];
@@ -305,7 +305,7 @@ fn swar_eq_byte8(word: u64, target: u8, /): u64 {
 }
 
 /| Portable 64-bit SWAR classifier for an aligned/unaligned 64-byte block `block_ptr` (`0` SIMD required).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn classify_block64_swar(block_ptr: *u8, /): Stage1Masks64 {
     if block_ptr.is_null() {
         return Stage1Masks64 {
@@ -396,7 +396,7 @@ fn classify_vec16_simd(vec: [u8; 16], /): (u16, u16, u16, u16, u16) {
 }
 
 /| `4 x Simd[u8, 16]` 2-LUT nibble classifier on `x86_64` and `aarch64` (`STD-04` §2.3).
-@cfg(target.arch == "x86_64" or target.arch == "aarch64") @std_cap_boundary(clears: [unsafe_op])
+@cfg(target.arch == "x86_64" or target.arch == "aarch64") @std_cap_boundary(clears=[unsafe_op])
 fn classify_block64_fast(block_ptr: *u8, /): Stage1Masks64 {
     if block_ptr.is_null() {
         return Stage1Masks64 {
@@ -517,7 +517,7 @@ fn make_json_err(
 }
 
 /| Stage-1 structural index extractor (`force_swar == true` forces portable SWAR for differential parity tests).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn extract_stage1_indices(
     raw_utf8: &[u8],
     out_indices: &mut Vec[u32],
@@ -691,7 +691,7 @@ fn push_string_tape_word(words: &mut Vec[TapeWord], tag: TapeTag, off: usize, le
 }
 
 /| Decodes JSON string `[open_q + 1 .. close_q]` zero-copy when unescaped or into `str_buf` with surrogate handling.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn parse_json_string_into_tape(
     raw_utf8: &[u8],
     open_q: usize,
@@ -855,7 +855,7 @@ fn is_json_value_delimiter(raw_utf8: &[u8], pos: usize, /): bool {
 }
 
 /| Parses an RFC 8259 numeric token at `raw_utf8[start_off..]` into `Int64`, `Uint64`, or `Float64` on `words`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn parse_json_number_into_tape(
     raw_utf8: &[u8],
     start_off: usize,
@@ -1305,7 +1305,7 @@ fn read_tape_word_at(words: &[TapeWord], idx: usize, /): TapeWord {
 }
 
 /| Reads `(str_view, is_borrowed)` from `cur` and advances `cur.idx`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn cursor_read_str_pair(cur: &mut TapeCursor, /): (str, bool)!SerdeError {
     if cur.idx >= cur.tape.words.len() {
         return .Err(SerdeError { kind: .UnexpectedToken, .. });
@@ -1425,7 +1425,7 @@ fn parse_rfc6901_array_index(seg: &[u8], /): usize? {
 
 // ------------- Streaming JsonSerializer Callbacks -------------
 /| Casts `ctx` to `&mut JsonSerializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_json_ser(ctx: *mut opaque, /): (&mut JsonSerializerState)!SerdeError {
     let ptr = ctx.cast[JsonSerializerState]();
     if ptr.is_null() {
@@ -1439,7 +1439,7 @@ fn as_json_ser(ctx: *mut opaque, /): (&mut JsonSerializerState)!SerdeError {
 }
 
 /| Flushes `state.scratch[0..state.filled]` into `state.writer_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_flush_scratch(state: &mut JsonSerializerState, /): unit!SerdeError {
     if state.filled == 0_usize {
         return .Ok(());
@@ -1463,7 +1463,7 @@ fn json_ser_flush_scratch(state: &mut JsonSerializerState, /): unit!SerdeError {
 }
 
 /| Appends `chunk` into `state.scratch` (coalescing up to `512 B` before writing to `Writer`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_emit_bytes(state: &mut JsonSerializerState, chunk: &[u8], /): unit!SerdeError {
     let len: usize = chunk.len();
     if len == 0_usize {
@@ -1506,7 +1506,7 @@ fn json_ser_emit_bytes(state: &mut JsonSerializerState, chunk: &[u8], /): unit!S
 }
 
 /| Emits `\n` + `2 * depth` spaces when `state.is_pretty` is enabled.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_emit_newline_indent(state: &mut JsonSerializerState, depth: u32, /): unit!SerdeError {
     json_ser_emit_bytes(state, b"\n")?;
     var rem_spaces: usize = (depth as usize) * 2_usize;
@@ -1525,7 +1525,7 @@ fn json_ser_emit_newline_indent(state: &mut JsonSerializerState, depth: u32, /):
 }
 
 /| Emits RFC 8259 quoted & escaped UTF-8 string `"…"` (flushing unescaped runs in bulk).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_emit_quoted_str(state: &mut JsonSerializerState, val: str, /): unit!SerdeError {
     json_ser_emit_bytes(state, b"\"")?;
     let raw: &[u8] = val.as_bytes();
@@ -1597,7 +1597,7 @@ fn json_ser_write_i128(ctx: *mut opaque, val: i128, /): unit!SerdeError {
 }
 
 /| Writes unsigned 64-bit integer via `cx.str.format_u64_jeaiii`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_write_u64(ctx: *mut opaque, val: u64, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
     var buf: [u8; 24] = [0_u8; 24];
@@ -1661,7 +1661,7 @@ fn json_ser_write_f64(ctx: *mut opaque, val: f64, /): unit!SerdeError {
 }
 
 /| Writes `char` as a 1-scalar quoted UTF-8 JSON string.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_ser_write_char(ctx: *mut opaque, val: char, /): unit!SerdeError {
     let state = as_json_ser(ctx)?;
     let cp = val as u32;
@@ -1856,7 +1856,7 @@ fn json_ser_enum_struct_end(ctx: *mut opaque, /): unit!SerdeError {
 
 // ----------- Tape-Backed JsonDeserializer Callbacks -----------
 /| Casts `ctx` to `&mut JsonDeserializerState` after non-null check.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn as_json_de(ctx: *mut opaque, /): (&mut JsonDeserializerState)!SerdeError {
     let ptr = ctx.cast[JsonDeserializerState]();
     if ptr.is_null() {
@@ -1900,7 +1900,7 @@ fn parse_exact_u128_ascii(slice: &[u8], /): u128? {
 }
 
 /| Reads exact `i128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_de_read_i128(ctx: *mut opaque, /): i128!SerdeError {
     let state = as_json_de(ctx)?;
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
@@ -1958,7 +1958,7 @@ fn json_de_read_u64(ctx: *mut opaque, /): u64!SerdeError {
 }
 
 /| Reads exact `u128` from `JsonTape` (using raw ASCII span when `> 64`-bit integer was stored as `Float64`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_de_read_u128(ctx: *mut opaque, /): u128!SerdeError {
     let state = as_json_de(ctx)?;
     let word: TapeWord = read_tape_word_at(state.cursor.tape.words, state.cursor.idx);
@@ -2033,7 +2033,7 @@ fn json_de_read_str_borrowed_flag(ctx: *mut opaque, /): (str, bool)!SerdeError {
 }
 
 /| Reads `&[u8]` from a JSON array of `u8` numbers into `arena`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_de_read_bytes(ctx: *mut opaque, /): (&[u8])!SerdeError {
     let opt_len: usize? = json_de_seq_begin(ctx)?;
     var temp = Vec[u8].with_capacity(opt_len orelse 0_usize);
@@ -2190,7 +2190,7 @@ fn json_de_skip_value(ctx: *mut opaque, /): unit!SerdeError {
     return .Ok(());
 }
 
-/| Saves `(cursor.idx, depth, active_top_scope)` in $O(1)$ for `@serde(tag: …)` / `@serde(untagged: true)` rewind.
+/| Saves `(cursor.idx, depth, active_top_scope)` in $O(1)$ for `@serde(tag=…)` / `@serde(untagged=true)` rewind.
 fn json_de_save_cursor(ctx: *mut opaque, /): usize {
     if as_json_de(ctx) is .Ok(state) {
         let top_scope: JsonDeScope = if state.depth > 0_u32 {
@@ -2239,7 +2239,7 @@ fn json_de_restore_cursor(ctx: *mut opaque, pos: usize, /) {
 }
 
 /| Allocates `layout` inside `state.arena_ptr`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError {
     let state = as_json_de(ctx)?;
     let arena_ptr: *mut Arena = state.arena_ptr;
@@ -2257,7 +2257,7 @@ fn json_de_alloc_arena(ctx: *mut opaque, layout: Layout, /): *mut u8!SerdeError 
 
 // ----------------- LSP Header Parsing Helpers -----------------
 /| Trims leading and trailing ASCII `' '` / `'\t'` horizontal whitespace from `slice`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn trim_ascii_hws(slice: &[u8], /): &[u8] {
     var start = 0_usize;
     var end: usize = slice.len();
@@ -2356,7 +2356,7 @@ fn serialize_json_to_vec[T: Serialize](val: &T, pretty: bool, /): Vec[u8]!SerdeE
     var writer: Writer = vec_buf.as_writer();
     var state = JsonSerializerState {
         writer_ptr: &raw mut writer,
-        scratch: [0_u8; 512],
+        scratch: [0_u8; _],
         is_pretty: pretty,
         ..
     };
@@ -2576,7 +2576,7 @@ impl TapeCursor {
     }
 
     /| Resolves an RFC 6901 JSON Pointer (`""`, `"/a/b/0"`, `"~0"` → `"~"`, `"~1"` → `"/"`) with `@no_alloc`.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc
     pub fn at_pointer(&self, rfc6901_ptr: str, /): TapeCursor? {
         let tape_ref: &JsonTape = self.tape;
         if rfc6901_ptr.is_empty() {
@@ -2689,7 +2689,7 @@ impl LspJsonError {
 }
 
 /| Parses `raw_num` (`RFC 8259` number bytes) via `cx.str.eisel_lemire_f64` + `cx.str.parse_float[f64]` fallback (`0` table duplication).
-@std_cap_boundary(clears: [unsafe_op, may_panic]) @no_alloc @no_panic
+@std_cap_boundary(clears=[unsafe_op, may_panic]) @no_alloc @no_panic
 pub fn parse_f64_eisel_lemire(raw_num: &[u8], /): f64!SerdeError {
     let len: usize = raw_num.len();
     if len == 0_usize {
@@ -2832,8 +2832,7 @@ pub fn parse_f64_eisel_lemire(raw_num: &[u8], /): f64!SerdeError {
 pub fn parse_tape(
     arena: &mut Arena,
     raw_utf8: &[u8],
-    /,
-    *,
+    /, *,
     limits: JsonLimits = JsonLimits { .. },
 ): JsonTape!SerdeError {
     return parse_tape_impl(arena, raw_utf8, limits, false);
@@ -2843,8 +2842,7 @@ pub fn parse_tape(
 pub fn parse_tape_swar(
     arena: &mut Arena,
     raw_utf8: &[u8],
-    /,
-    *,
+    /, *,
     limits: JsonLimits = JsonLimits { .. },
 ): JsonTape!SerdeError {
     return parse_tape_impl(arena, raw_utf8, limits, true);
@@ -2854,11 +2852,10 @@ pub fn parse_tape_swar(
 pub fn from_slice[T: Deserialize](
     arena: &mut Arena,
     raw_utf8: &[u8],
-    /,
-    *,
+    /, *,
     limits: JsonLimits = JsonLimits { .. },
 ): T!SerdeError {
-    let tape: JsonTape = parse_tape(arena, raw_utf8, limits: limits)?;
+    let tape: JsonTape = parse_tape(arena, raw_utf8, limits=)?;
     var state = JsonDeserializerState {
         cursor: tape.root(),
         depth: 0_u32,
@@ -2879,24 +2876,22 @@ pub fn from_slice[T: Deserialize](
 pub fn from_str[T: Deserialize](
     arena: &mut Arena,
     source: str,
-    /,
-    *,
+    /, *,
     limits: JsonLimits = JsonLimits { .. },
 ): T!SerdeError {
-    return from_slice[T](arena, source.as_bytes(), limits: limits);
+    return from_slice[T](arena, source.as_bytes(), limits=);
 }
 
 /| Streams `val` (`&T`) as RFC 8259 JSON directly into `out` (`&mut Writer`).
 pub fn to_writer[T: Serialize](
     out: &mut Writer,
     val: &T,
-    /,
-    *,
+    /, *,
     pretty: bool = false,
 ): unit!IoError {
     var state = JsonSerializerState {
         writer_ptr: &raw mut out.*,
-        scratch: [0_u8; 512],
+        scratch: [0_u8; _],
         is_pretty: pretty,
         ..
     };
@@ -2909,13 +2904,13 @@ pub fn to_writer[T: Serialize](
         if state.sticky_io_err is .Some(io_err) {
             return .Err(io_err);
         }
-        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+        return .Err(IoError.from_kind(.InvalidData, op=.Write));
     };
     json_ser_flush_scratch(&mut state) catch {
         if state.sticky_io_err is .Some(io_err) {
             return .Err(io_err);
         }
-        return .Err(IoError.from_kind(.Other, op: .Write));
+        return .Err(IoError.from_kind(.Other, op=.Write));
     };
     return .Ok(());
 }
@@ -2924,8 +2919,7 @@ pub fn to_writer[T: Serialize](
 pub fn to_slice[T: Serialize](
     arena: &mut Arena,
     val: &T,
-    /,
-    *,
+    /, *,
     pretty: bool = false,
 ): (&[u8])!SerdeError {
     let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, pretty)?;
@@ -2936,15 +2930,14 @@ pub fn to_slice[T: Serialize](
 }
 
 /| Serializes `val` (`&T`) as a compact or 2-space pretty-printed UTF-8 JSON `str` inside `arena`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn to_str[T: Serialize](
     arena: &mut Arena,
     val: &T,
-    /,
-    *,
+    /, *,
     pretty: bool = false,
 ): str!SerdeError {
-    let bytes: &[u8] = to_slice[T](arena, val, pretty: pretty)?;
+    let bytes: &[u8] = to_slice[T](arena, val, pretty=)?;
     return .Ok(
         unsafe {
             @str_from_utf8_unchecked(bytes)
@@ -2962,12 +2955,11 @@ pub fn to_string[T: Serialize](val: &T, /, *, pretty: bool = false): String!Serd
 }
 
 /| Reads a single LSP JSON-RPC 2.0 `Content-Length` frame from `reader` and parses its `JsonTape` in `arena`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn read_lsp_frame(
     arena: &mut Arena,
     reader: &mut BufReader,
-    /,
-    *,
+    /, *,
     max_bytes: usize = MAX_LSP_FRAME_BYTES,
 ): JsonTape!LspFrameError {
     var total_header_bytes = 0_usize;
@@ -2984,7 +2976,7 @@ pub fn read_lsp_frame(
         let read_n: usize = reader.read_until_into(
             b'\n',
             &mut line_buf,
-            max_bytes: remaining_hdr_budget,
+            max_bytes=remaining_hdr_budget,
         ) catch |io_err| {
             if io_err.kind() == .StreamTooLong {
                 return .Err(.MalformedHeader);
@@ -3080,7 +3072,7 @@ pub fn read_lsp_frame(
         );
     }
 
-    let payload_buf: &mut [u8] = arena.alloc_slice[u8](exact_len, zeroed: false);
+    let payload_buf: &mut [u8] = arena.alloc_slice[u8](exact_len, zeroed=false);
     if exact_len > 0_usize {
         var stream: Reader = reader.as_reader();
         stream.read_exact(payload_buf) catch |io_err| {
@@ -3094,7 +3086,7 @@ pub fn read_lsp_frame(
     let tape: JsonTape = parse_tape(
         arena,
         payload_buf,
-        limits: JsonLimits { max_depth: MAX_JSON_DEPTH, max_bytes },
+        limits=JsonLimits { max_depth: MAX_JSON_DEPTH, max_bytes },
     ) catch |json_err| {
         return .Err(.Json(LspJsonError.from_serde_error(json_err)));
     };
@@ -3102,10 +3094,10 @@ pub fn read_lsp_frame(
 }
 
 /| Serializes `payload` (`&T`) and writes a complete `Content-Length: <N>\r\n\r\n<json>` LSP frame to `out`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub fn write_lsp_frame[T: Serialize](out: &mut Writer, payload: &T, /): unit!IoError {
     let json_bytes: Vec[u8] = serialize_json_to_vec[T](payload, false) catch {
-        return .Err(IoError.from_kind(.InvalidData, op: .Write));
+        return .Err(IoError.from_kind(.InvalidData, op=.Write));
     };
     let payload_len: usize = json_bytes.len();
 

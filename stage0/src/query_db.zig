@@ -1041,6 +1041,14 @@ const SavedSigAstEntry = struct {
     type_id: TypeId = .err_ty,
 };
 
+/// Saved signature-level `BodyKwArgBindRecord` anchored to a non-body `sig_ast_entries` ordinal.
+const SavedSigKwArgBind = struct {
+    /// Zero-based index into `FileSigSyncState.sig_ast_entries`.
+    sig_ordinal: u32,
+    /// Captured keyword-argument binding record at `sig_ordinal`.
+    record: type_system.BodyKwArgBindRecord,
+};
+
 /// Symbol-table watermark and AST fingerprint state for `resolveSignatures` Early Cutoff rebasing (`SE-07`).
 const FileSigSyncState = struct {
     /// Inclusive `SymbolIndex` watermark recorded before `collectFileModuleItems`.
@@ -1055,10 +1063,13 @@ const FileSigSyncState = struct {
     sig_diag_content_fingerprint: Fingerprint128 = .ZERO,
     /// Ordered signature AST side-table entries outside `.block`/`.fn_expr_body` subtrees.
     sig_ast_entries: []SavedSigAstEntry = &.{},
+    /// Sparse signature-level keyword-argument bindings anchored to `sig_ast_entries` ordinals.
+    sig_kw_arg_binds: []SavedSigKwArgBind = &.{},
 
-    /// Releases `sig_ast_entries` back to `allocator`.
+    /// Releases `sig_ast_entries` and `sig_kw_arg_binds` back to `allocator`.
     pub fn deinit(self: *FileSigSyncState, allocator: std.mem.Allocator) void {
         if (self.sig_ast_entries.len > 0) allocator.free(self.sig_ast_entries);
+        if (self.sig_kw_arg_binds.len > 0) allocator.free(self.sig_kw_arg_binds);
         self.* = undefined;
     }
 };
@@ -3955,13 +3966,33 @@ fn computeModDeclSigFingerprint(
                     child_cst
                 else
                     CompilerDb.resolveNestedAstItemBodyCst(parsed, child_kind, child_ast, child_cst);
-                hasher.updateFingerprint(computeItemSignatureFingerprint(
+                const base_child_sig_fp = computeItemSignatureFingerprint(
                     source,
                     &parsed.token_buffer,
                     &parsed.cst_arena,
                     child_cst,
                     child_body_cst,
-                ));
+                );
+                if (child_kind == .const_decl and
+                    (child_ast.lhs.tag != .node or
+                        type_system.astTypeContainsInferenceHole(
+                            &parsed.ast_arena,
+                            NodeIndex.fromInt(child_ast.lhs.payload),
+                            0,
+                        )))
+                {
+                    hasher.updateU8(0xC1);
+                    hasher.updateFingerprint(base_child_sig_fp);
+                    hasher.updateFingerprint(computeItemBodyFingerprint(
+                        source,
+                        &parsed.token_buffer,
+                        &parsed.cst_arena,
+                        child_cst,
+                        child_body_cst,
+                    ));
+                } else {
+                    hasher.updateFingerprint(base_child_sig_fp);
+                }
             }
         }
     }
@@ -4171,6 +4202,25 @@ fn appendExtractedAstItemEntry(
         visibility = enclosing_ctx.?.visibility;
     }
 
+    const body_fp = if (item_kind == .extern_static)
+        Fingerprint128.ZERO
+    else if (item_kind == .mod_decl)
+        computeModDeclBodyFingerprint(
+            source,
+            parsed,
+            is_including_tests,
+            item_ast_node,
+            0,
+        )
+    else
+        computeItemBodyFingerprint(
+            source,
+            &parsed.token_buffer,
+            &parsed.cst_arena,
+            item_cst_node,
+            body_cst_node,
+        );
+
     const sig_fp: Fingerprint128 = if (item_kind == .extern_static)
         computeExternStaticSigFingerprint(
             source,
@@ -4193,13 +4243,27 @@ fn appendExtractedAstItemEntry(
             0,
         )
     else blk_sig: {
-        const base_sig_fp = computeItemSignatureFingerprint(
+        var base_sig_fp = computeItemSignatureFingerprint(
             source,
             &parsed.token_buffer,
             &parsed.cst_arena,
             item_cst_node,
             body_cst_node,
         );
+        if (item_kind == .const_decl and
+            (ast_node.lhs.tag != .node or
+                type_system.astTypeContainsInferenceHole(
+                    &parsed.ast_arena,
+                    NodeIndex.fromInt(ast_node.lhs.payload),
+                    0,
+                )))
+        {
+            var const_mixed = StructuralHasher.init();
+            const_mixed.updateU8(0xC1);
+            const_mixed.updateFingerprint(base_sig_fp);
+            const_mixed.updateFingerprint(body_fp);
+            base_sig_fp = const_mixed.final();
+        }
         if (enclosing_ctx) |ctx| {
             var mixed = StructuralHasher.init();
             mixed.updateU8(0xEC);
@@ -4209,25 +4273,6 @@ fn appendExtractedAstItemEntry(
         }
         break :blk_sig base_sig_fp;
     };
-
-    const body_fp = if (item_kind == .extern_static)
-        Fingerprint128.ZERO
-    else if (item_kind == .mod_decl)
-        computeModDeclBodyFingerprint(
-            source,
-            parsed,
-            is_including_tests,
-            item_ast_node,
-            0,
-        )
-    else
-        computeItemBodyFingerprint(
-            source,
-            &parsed.token_buffer,
-            &parsed.cst_arena,
-            item_cst_node,
-            body_cst_node,
-        );
 
     const doc_span = extractItemOuterDocSpan(
         source,
@@ -15323,12 +15368,26 @@ pub const CompilerDb = struct {
                 const saved_sig_entries = self.allocator.alloc(SavedSigAstEntry, sig_ast_nodes.len) catch
                     return error.OutOfMemory;
                 errdefer if (saved_sig_entries.len > 0) self.allocator.free(saved_sig_entries);
+                var saved_kw_list: std.ArrayListUnmanaged(SavedSigKwArgBind) = .empty;
+                errdefer saved_kw_list.deinit(self.allocator);
                 for (sig_ast_nodes, 0..) |sig_ast_id, idx| {
                     saved_sig_entries[idx] = .{
                         .sym_idx = file_st.getNodeSymbol(sig_ast_id),
                         .type_id = file_st.getNodeType(sig_ast_id),
                     };
+                    if (file_st.kw_arg_binds.len > 0 and
+                        post_parsed_ptr.ast_arena.getNode(sig_ast_id).tag == .named_arg)
+                    {
+                        if (file_st.findKwArgBind(sig_ast_id)) |kw_rec| {
+                            saved_kw_list.append(self.allocator, .{
+                                .sig_ordinal = @intCast(idx),
+                                .record = kw_rec,
+                            }) catch return error.OutOfMemory;
+                        }
+                    }
                 }
+                const saved_sig_kw_binds = saved_kw_list.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+                errdefer if (saved_sig_kw_binds.len > 0) self.allocator.free(saved_sig_kw_binds);
 
                 if (try self.file_side_tables.fetchPut(self.allocator, file_id.asInt(), file_st)) |prev_kv| {
                     var old_st = prev_kv.value;
@@ -15343,6 +15402,7 @@ pub const CompilerDb = struct {
                     .content_fingerprint = post_input_ptr.content_fingerprint,
                     .sig_diag_content_fingerprint = post_input_ptr.content_fingerprint,
                     .sig_ast_entries = saved_sig_entries,
+                    .sig_kw_arg_binds = saved_sig_kw_binds,
                 })) |prev_sync| {
                     var old_sync = prev_sync.value;
                     old_sync.deinit(self.allocator);
@@ -15992,6 +16052,35 @@ pub const CompilerDb = struct {
                 }
                 if (file_st_ptr.node_symbols.len > 0) file_st_ptr.allocator.free(file_st_ptr.node_symbols);
                 if (file_st_ptr.node_types.len > 0) file_st_ptr.allocator.free(file_st_ptr.node_types);
+                if (file_st_ptr.kw_arg_binds.len > 0) {
+                    file_st_ptr.allocator.free(file_st_ptr.kw_arg_binds);
+                    file_st_ptr.kw_arg_binds = &.{};
+                }
+                if (sync_ptr.sig_kw_arg_binds.len > 0) {
+                    var rebased_kw: std.ArrayListUnmanaged(type_system.BodyKwArgBindRecord) = .empty;
+                    errdefer rebased_kw.deinit(file_st_ptr.allocator);
+                    for (sync_ptr.sig_kw_arg_binds) |saved_kw| {
+                        if (saved_kw.sig_ordinal < live_sig_nodes.len) {
+                            const live_aid = live_sig_nodes[saved_kw.sig_ordinal];
+                            if (live_aid.asInt() < live_ast_count) {
+                                var upd_rec = saved_kw.record;
+                                upd_rec.rel_named_arg_node = live_aid.asInt();
+                                rebased_kw.append(file_st_ptr.allocator, upd_rec) catch return error.OutOfMemory;
+                            }
+                        }
+                    }
+                    std.mem.sort(type_system.BodyKwArgBindRecord, rebased_kw.items, {}, struct {
+                        fn lessThan(
+                            _: void,
+                            lhs: type_system.BodyKwArgBindRecord,
+                            rhs: type_system.BodyKwArgBindRecord,
+                        ) bool {
+                            return lhs.rel_named_arg_node < rhs.rel_named_arg_node;
+                        }
+                    }.lessThan);
+                    file_st_ptr.kw_arg_binds = rebased_kw.toOwnedSlice(file_st_ptr.allocator) catch
+                        return error.OutOfMemory;
+                }
                 file_st_ptr.node_symbols = new_syms;
                 file_st_ptr.node_types = new_tys;
                 file_st_ptr.ast_start = 0;
@@ -16057,6 +16146,48 @@ pub const CompilerDb = struct {
                 if (prev_st_ptr.attr_instances.len > 0 and new_file_st.attr_instances.len == 0) {
                     new_file_st.attr_instances = prev_st_ptr.attr_instances;
                     prev_st_ptr.attr_instances = &.{};
+                }
+                if (prev_st_ptr.attr_key_tokens.len > 0 and new_file_st.attr_key_tokens.len == 0) {
+                    new_file_st.attr_key_tokens = prev_st_ptr.attr_key_tokens;
+                    prev_st_ptr.attr_key_tokens = &.{};
+                }
+                if (prev_st_ptr.kw_arg_binds.len > 0) {
+                    if (new_file_st.kw_arg_binds.len == 0) {
+                        new_file_st.kw_arg_binds = prev_st_ptr.kw_arg_binds;
+                        prev_st_ptr.kw_arg_binds = &.{};
+                    } else {
+                        var merged_kw: std.ArrayListUnmanaged(type_system.BodyKwArgBindRecord) = .empty;
+                        errdefer merged_kw.deinit(new_file_st.allocator);
+                        var prev_idx: usize = 0;
+                        var fresh_idx: usize = 0;
+                        while (prev_idx < prev_st_ptr.kw_arg_binds.len and fresh_idx < new_file_st.kw_arg_binds.len) {
+                            const prev_kw = prev_st_ptr.kw_arg_binds[prev_idx];
+                            const fresh_kw = new_file_st.kw_arg_binds[fresh_idx];
+                            if (fresh_kw.rel_named_arg_node <= prev_kw.rel_named_arg_node) {
+                                merged_kw.append(new_file_st.allocator, fresh_kw) catch return error.OutOfMemory;
+                                if (fresh_kw.rel_named_arg_node == prev_kw.rel_named_arg_node) prev_idx += 1;
+                                fresh_idx += 1;
+                            } else {
+                                merged_kw.append(new_file_st.allocator, prev_kw) catch return error.OutOfMemory;
+                                prev_idx += 1;
+                            }
+                        }
+                        if (fresh_idx < new_file_st.kw_arg_binds.len) {
+                            merged_kw.appendSlice(
+                                new_file_st.allocator,
+                                new_file_st.kw_arg_binds[fresh_idx..],
+                            ) catch return error.OutOfMemory;
+                        }
+                        if (prev_idx < prev_st_ptr.kw_arg_binds.len) {
+                            merged_kw.appendSlice(
+                                new_file_st.allocator,
+                                prev_st_ptr.kw_arg_binds[prev_idx..],
+                            ) catch return error.OutOfMemory;
+                        }
+                        new_file_st.allocator.free(new_file_st.kw_arg_binds);
+                        new_file_st.kw_arg_binds = merged_kw.toOwnedSlice(new_file_st.allocator) catch
+                            return error.OutOfMemory;
+                    }
                 }
             }
             new_file_st.ast_fingerprint = parsed_ptr.ast_fingerprint;
@@ -19200,9 +19331,65 @@ pub const CompilerDb = struct {
                                                 if (!focal_tok.isNone()) {
                                                     const sp = scan_parsed.token_buffer.getTokenSpan(scan_fid, focal_tok);
                                                     if (!(sp.file_id == decl_file_id and sp.start_byte == cand.start_byte)) {
+                                                        const edit_start = sp.start_byte;
+                                                        var edit_end = sp.end_byte;
                                                         var ref_repl_id = new_name_id;
-                                                        // Check struct literal shorthand `Point { badVar }` where `badVar` is a local variable:
-                                                        if (ast_node.tag == .ident_expr and target_sym.kind != .field_sym) {
+                                                        const next_ast_id = NodeIndex.fromInt(ast_id.asInt() + 1);
+                                                        const is_punned_val = ast_node.tag == .ident_expr and
+                                                            next_ast_id.asInt() < ast_lim and
+                                                            scan_parsed.ast_arena.isPunnedNamedArg(next_ast_id) and
+                                                            scan_parsed.ast_arena.getNode(next_ast_id).lhs.payload ==
+                                                                ast_id.asInt();
+                                                        if (is_punned_val) {
+                                                            var is_param_also_renaming = false;
+                                                            if (st_ptr.findKwArgBind(next_ast_id)) |kb| {
+                                                                if (!kb.callee_param_sym.isNone()) {
+                                                                    const canon_callee_p = unwrapToCanonicalRenameTarget(
+                                                                        &self.symbol_table,
+                                                                        kb.callee_param_sym,
+                                                                    );
+                                                                    if (canon_callee_p == canonical_sym_idx) {
+                                                                        is_param_also_renaming = true;
+                                                                    } else if (canon_callee_p.asInt() <
+                                                                        self.symbol_table.countSymbols())
+                                                                    {
+                                                                        const cp_sp = self.symbol_table.getSymbol(
+                                                                            canon_callee_p,
+                                                                        ).decl_span;
+                                                                        for (surviving_cands) |oc| {
+                                                                            if (oc.rule_id == .non_canonical_case and
+                                                                                cp_sp.file_id == decl_file_id and
+                                                                                oc.start_byte == cp_sp.start_byte)
+                                                                            {
+                                                                                is_param_also_renaming = true;
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if (!is_param_also_renaming) {
+                                                                const pun_node = scan_parsed.ast_arena.getNode(next_ast_id);
+                                                                if (pun_node.rhs.tag == .token and
+                                                                    pun_node.rhs.payload < tok_count)
+                                                                {
+                                                                    const eq_sp = scan_parsed.token_buffer.getTokenSpan(
+                                                                        scan_fid,
+                                                                        TokenIndex.fromInt(pun_node.rhs.payload),
+                                                                    );
+                                                                    edit_end = eq_sp.end_byte;
+                                                                    const exp_pun = try std.fmt.allocPrint(
+                                                                        arena_alloc,
+                                                                        "{s}={s}",
+                                                                        .{ old_name, converted },
+                                                                    );
+                                                                    ref_repl_id = try self.interner.intern(exp_pun);
+                                                                }
+                                                            }
+                                                        } else if (ast_node.tag == .ident_expr and
+                                                            target_sym.kind != .field_sym)
+                                                        {
+                                                            // Check struct literal shorthand `Point { badVar }` where `badVar` is a local variable:
                                                             const expr_cst = scan_parsed.ast_arena.getCstOrigin(ast_id);
                                                             if (!expr_cst.isNone() and expr_cst.asInt() > 0) {
                                                                 const prev_cst = CstNodeIndex.fromInt(expr_cst.asInt() - 1);
@@ -19240,8 +19427,8 @@ pub const CompilerDb = struct {
                                                         }
                                                         if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
                                                             .file_id = scan_fid,
-                                                            .start_byte = sp.start_byte,
-                                                            .end_byte = sp.end_byte,
+                                                            .start_byte = edit_start,
+                                                            .end_byte = edit_end,
                                                             .replacement_id = ref_repl_id,
                                                         }))) {
                                                             is_edit_set_clean = false;
@@ -19352,7 +19539,7 @@ pub const CompilerDb = struct {
                                             }
                                         }
 
-                                        // Named call argument `foo(badParam: val)` when renaming parameter `badParam`:
+                                        // Named call argument `foo(badParam=val)` or punned `foo(badParam=)` when renaming parameter `badParam`:
                                         if (target_sym.kind == .param_sym and
                                             (ast_node.tag == .call_expr or ast_node.tag == .generic_call or
                                                 ast_node.tag == .method_call or ast_node.tag == .pipe_expr))
@@ -19393,7 +19580,7 @@ pub const CompilerDb = struct {
                                                         if (!pending_lbl_tok.isNone()) {
                                                             const lbl_tok = pending_lbl_tok;
                                                             pending_lbl_tok = .none;
-                                                            if (ckind == .colon and std.mem.eql(
+                                                            if ((ckind == .eq or ckind == .colon) and std.mem.eql(
                                                                 u8,
                                                                 symbol_resolver.extractTokenSlice(
                                                                     scan_src,
@@ -19403,11 +19590,73 @@ pub const CompilerDb = struct {
                                                                 old_name,
                                                             )) {
                                                                 const arg_sp = scan_parsed.token_buffer.getTokenSpan(scan_fid, lbl_tok);
+                                                                var edit_end = arg_sp.end_byte;
+                                                                var kw_repl_id = new_name_id;
+                                                                if (ckind == .eq) {
+                                                                    const next_real_idx = clf.token.asInt() + 1;
+                                                                    const is_punned_kw = next_real_idx < tok_count and blk_pun_kw: {
+                                                                        const next_kind = scan_parsed.token_buffer.getToken(
+                                                                            TokenIndex.fromInt(next_real_idx),
+                                                                        ).kind;
+                                                                        break :blk_pun_kw (next_kind == .comma or next_kind == .rparen);
+                                                                    };
+                                                                    if (is_punned_kw) {
+                                                                        var is_local_also_renaming = false;
+                                                                        for (st_ptr.kw_arg_binds) |kb| {
+                                                                            const abs_kw = st_ptr.ast_start +
+                                                                                kb.rel_named_arg_node;
+                                                                            if (abs_kw < ast_lim and
+                                                                                scan_parsed.ast_arena.getNode(
+                                                                                    NodeIndex.fromInt(abs_kw),
+                                                                                ).main_token == lbl_tok)
+                                                                            {
+                                                                                if (!kb.caller_value_sym.isNone()) {
+                                                                                    const canon_val = unwrapToCanonicalRenameTarget(
+                                                                                        &self.symbol_table,
+                                                                                        kb.caller_value_sym,
+                                                                                    );
+                                                                                    if (canon_val == canonical_sym_idx) {
+                                                                                        is_local_also_renaming = true;
+                                                                                    } else if (canon_val.asInt() <
+                                                                                        self.symbol_table.countSymbols())
+                                                                                    {
+                                                                                        const cv_sp = self.symbol_table.getSymbol(
+                                                                                            canon_val,
+                                                                                        ).decl_span;
+                                                                                        for (surviving_cands) |oc| {
+                                                                                            if (oc.rule_id == .non_canonical_case and
+                                                                                                cv_sp.file_id == decl_file_id and
+                                                                                                oc.start_byte == cv_sp.start_byte)
+                                                                                            {
+                                                                                                is_local_also_renaming = true;
+                                                                                                break;
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                break;
+                                                                            }
+                                                                        }
+                                                                        if (!is_local_also_renaming) {
+                                                                            const eq_sp = scan_parsed.token_buffer.getTokenSpan(
+                                                                                scan_fid,
+                                                                                clf.token,
+                                                                            );
+                                                                            edit_end = eq_sp.end_byte;
+                                                                            const exp_kw = try std.fmt.allocPrint(
+                                                                                arena_alloc,
+                                                                                "{s}={s}",
+                                                                                .{ converted, old_name },
+                                                                            );
+                                                                            kw_repl_id = try self.interner.intern(exp_kw);
+                                                                        }
+                                                                    }
+                                                                }
                                                                 if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
                                                                     .file_id = scan_fid,
                                                                     .start_byte = arg_sp.start_byte,
-                                                                    .end_byte = arg_sp.end_byte,
-                                                                    .replacement_id = new_name_id,
+                                                                    .end_byte = edit_end,
+                                                                    .replacement_id = kw_repl_id,
                                                                 }))) {
                                                                     is_edit_set_clean = false;
                                                                     break;
@@ -19468,7 +19717,7 @@ pub const CompilerDb = struct {
                                         if (fmt_tok.isNone() or fmt_tok.asInt() >= tok_count) continue;
                                         const fmt_base = scan_parsed.token_buffer.getToken(fmt_tok).byte_offset;
                                         for (interp_kv.value_ptr.holes) |hole| {
-                                            for (hole.tokens) |htok| {
+                                            for (hole.tokens, 0..) |htok, htok_idx| {
                                                 if (htok.byte_len == 0 or htok.symbol_index.isNone()) continue;
                                                 const matched = if (is_explicit_use_alias)
                                                     htok.symbol_index == canonical_sym_idx
@@ -19479,7 +19728,118 @@ pub const CompilerDb = struct {
                                                 const he = hs +| @as(u32, htok.byte_len);
                                                 const hs_u: usize = @min(@as(usize, hs), scan_src.len);
                                                 const he_u: usize = @min(@max(@as(usize, he), hs_u), scan_src.len);
+                                                if (htok.kw_flags.is_punned_kw and htok.kw_flags.is_kw_arg_eq) {
+                                                    if (!std.mem.eql(u8, scan_src[hs_u..he_u], "=") or htok_idx == 0) continue;
+                                                    const prev_htok = hole.tokens[htok_idx - 1];
+                                                    const key_hs = fmt_base +| prev_htok.rel_byte;
+                                                    const key_he = key_hs +| @as(u32, prev_htok.byte_len);
+                                                    const key_hs_u: usize = @min(@as(usize, key_hs), scan_src.len);
+                                                    const key_he_u: usize = @min(@max(@as(usize, key_he), key_hs_u), scan_src.len);
+                                                    if (!std.mem.eql(u8, scan_src[key_hs_u..key_he_u], old_name)) continue;
+                                                    var is_hole_local_corenamed = false;
+                                                    if (!prev_htok.symbol_index.isNone()) {
+                                                        const canon_prev = unwrapToCanonicalRenameTarget(
+                                                            &self.symbol_table,
+                                                            prev_htok.symbol_index,
+                                                        );
+                                                        if (canon_prev == canonical_sym_idx) {
+                                                            is_hole_local_corenamed = true;
+                                                        } else if (canon_prev.asInt() < self.symbol_table.countSymbols()) {
+                                                            const cp_sp = self.symbol_table.getSymbol(canon_prev).decl_span;
+                                                            for (surviving_cands) |oc| {
+                                                                if (oc.rule_id == .non_canonical_case and
+                                                                    cp_sp.file_id == decl_file_id and
+                                                                    oc.start_byte == cp_sp.start_byte)
+                                                                {
+                                                                    is_hole_local_corenamed = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if (is_hole_local_corenamed) {
+                                                        if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
+                                                            .file_id = scan_fid,
+                                                            .start_byte = key_hs,
+                                                            .end_byte = key_he,
+                                                            .replacement_id = new_name_id,
+                                                        }))) {
+                                                            is_edit_set_clean = false;
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    const exp_hole_kw = try std.fmt.allocPrint(
+                                                        arena_alloc,
+                                                        "{s}={s}",
+                                                        .{ converted, old_name },
+                                                    );
+                                                    if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
+                                                        .file_id = scan_fid,
+                                                        .start_byte = key_hs,
+                                                        .end_byte = he,
+                                                        .replacement_id = try self.interner.intern(exp_hole_kw),
+                                                    }))) {
+                                                        is_edit_set_clean = false;
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
                                                 if (!std.mem.eql(u8, scan_src[hs_u..he_u], old_name)) continue;
+                                                if (htok.kw_flags.is_punned_kw) {
+                                                    if (htok_idx + 1 >= hole.tokens.len) continue;
+                                                    const next_htok = hole.tokens[htok_idx + 1];
+                                                    if (!next_htok.kw_flags.is_kw_arg_eq) continue;
+                                                    var is_hole_param_corenamed = false;
+                                                    if (!next_htok.symbol_index.isNone()) {
+                                                        const canon_next = unwrapToCanonicalRenameTarget(
+                                                            &self.symbol_table,
+                                                            next_htok.symbol_index,
+                                                        );
+                                                        if (canon_next == canonical_sym_idx) {
+                                                            is_hole_param_corenamed = true;
+                                                        } else if (canon_next.asInt() < self.symbol_table.countSymbols()) {
+                                                            const cn_sp = self.symbol_table.getSymbol(canon_next).decl_span;
+                                                            for (surviving_cands) |oc| {
+                                                                if (oc.rule_id == .non_canonical_case and
+                                                                    cn_sp.file_id == decl_file_id and
+                                                                    oc.start_byte == cn_sp.start_byte)
+                                                                {
+                                                                    is_hole_param_corenamed = true;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if (is_hole_param_corenamed) {
+                                                        if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
+                                                            .file_id = scan_fid,
+                                                            .start_byte = hs,
+                                                            .end_byte = he,
+                                                            .replacement_id = new_name_id,
+                                                        }))) {
+                                                            is_edit_set_clean = false;
+                                                            break;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    const eq_he = fmt_base +| next_htok.rel_byte +| @as(u32, next_htok.byte_len);
+                                                    const exp_hole_val = try std.fmt.allocPrint(
+                                                        arena_alloc,
+                                                        "{s}={s}",
+                                                        .{ old_name, converted },
+                                                    );
+                                                    if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
+                                                        .file_id = scan_fid,
+                                                        .start_byte = hs,
+                                                        .end_byte = eq_he,
+                                                        .replacement_id = try self.interner.intern(exp_hole_val),
+                                                    }))) {
+                                                        is_edit_set_clean = false;
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
                                                 if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
                                                     .file_id = scan_fid,
                                                     .start_byte = hs,
@@ -19784,9 +20144,43 @@ pub const CompilerDb = struct {
     ) !bool {
         var val_ast_id = raw_slot_arg_id;
         if (val_ast_id.isNone() or val_ast_id.asInt() >= scan_parsed.ast_arena.countNodes()) return true;
+        var named_arg_id: NodeIndex = .none;
         const raw_arg_node = scan_parsed.ast_arena.getNode(val_ast_id);
-        if (raw_arg_node.tag == .named_arg and raw_arg_node.rhs.tag == .node) {
-            val_ast_id = NodeIndex.fromInt(raw_arg_node.rhs.payload);
+        if (raw_arg_node.tag == .named_arg and raw_arg_node.lhs.tag == .node) {
+            named_arg_id = val_ast_id;
+            val_ast_id = NodeIndex.fromInt(raw_arg_node.lhs.payload);
+        } else if (val_ast_id.asInt() + 1 < scan_parsed.ast_arena.countNodes()) {
+            const cand_named = NodeIndex.fromInt(val_ast_id.asInt() + 1);
+            if (scan_parsed.ast_arena.isPunnedNamedArg(cand_named) and
+                scan_parsed.ast_arena.getNode(cand_named).lhs.payload == val_ast_id.asInt())
+            {
+                named_arg_id = cand_named;
+            }
+        }
+        if (!named_arg_id.isNone() and scan_parsed.ast_arena.isPunnedNamedArg(named_arg_id)) {
+            const pun_node = scan_parsed.ast_arena.getNode(named_arg_id);
+            if (pun_node.rhs.tag == .token and
+                pun_node.rhs.payload < scan_parsed.token_buffer.countTokens() and
+                !pun_node.main_token.isNone() and
+                pun_node.main_token.asInt() < scan_parsed.token_buffer.countTokens())
+            {
+                const key_lex = symbol_resolver.extractTokenSlice(
+                    scan_src,
+                    &scan_parsed.token_buffer,
+                    pun_node.main_token,
+                );
+                const eq_sp = scan_parsed.token_buffer.getTokenSpan(
+                    scan_fid,
+                    TokenIndex.fromInt(pun_node.rhs.payload),
+                );
+                const expanded_deref = try std.fmt.allocPrint(arena_alloc, "{s}.*", .{key_lex});
+                return appendUniqueRenameEdit(arena_alloc, edits, .{
+                    .file_id = scan_fid,
+                    .start_byte = eq_sp.end_byte,
+                    .end_byte = eq_sp.end_byte,
+                    .replacement_id = try self.interner.intern(expanded_deref),
+                });
+            }
         }
         if (val_ast_id.isNone() or val_ast_id.asInt() >= scan_parsed.ast_arena.countNodes()) return true;
         const val_node = scan_parsed.ast_arena.getNode(val_ast_id);
@@ -20114,7 +20508,66 @@ pub const CompilerDb = struct {
                                 is_clean = false;
                             }
                         } else if (!is_recv_by_rel[rel]) {
-                            const ref_repl = try std.fmt.allocPrint(arena_alloc, "&{s}", .{param_name});
+                            const next_aid = NodeIndex.fromInt(c_raw + 1);
+                            const is_punned_kw_val = next_aid.asInt() < decl_parsed.ast_arena.countNodes() and
+                                decl_parsed.ast_arena.isPunnedNamedArg(next_aid) and
+                                decl_parsed.ast_arena.getNode(next_aid).lhs.payload == c_raw;
+                            if (is_punned_kw_val) {
+                                const pun_node = decl_parsed.ast_arena.getNode(next_aid);
+                                if (pun_node.rhs.tag == .token and
+                                    pun_node.rhs.payload < decl_parsed.token_buffer.countTokens())
+                                {
+                                    const eq_tok_rec = decl_parsed.token_buffer.getToken(
+                                        TokenIndex.fromInt(pun_node.rhs.payload),
+                                    );
+                                    const eq_end = eq_tok_rec.byte_offset + eq_tok_rec.byte_len;
+                                    const ref_repl = try std.fmt.allocPrint(arena_alloc, "&{s}", .{param_name});
+                                    if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
+                                        .file_id = decl_file_id,
+                                        .start_byte = eq_end,
+                                        .end_byte = eq_end,
+                                        .replacement_id = try self.interner.intern(ref_repl),
+                                    }))) {
+                                        is_clean = false;
+                                    }
+                                    continue;
+                                }
+                            }
+                            var is_shorthand_field = false;
+                            const expr_cst = decl_parsed.ast_arena.getCstOrigin(aid);
+                            if (!expr_cst.isNone() and expr_cst.asInt() < decl_parsed.cst_arena.countNodes()) {
+                                const fi_cst: CstNodeIndex = if (decl_parsed.cst_arena.getNode(expr_cst).kind == .field_init)
+                                    expr_cst
+                                else if (expr_cst.asInt() > 0 and
+                                    decl_parsed.cst_arena.getNode(CstNodeIndex.fromInt(expr_cst.asInt() - 1)).kind == .field_init)
+                                    CstNodeIndex.fromInt(expr_cst.asInt() - 1)
+                                else
+                                    .none;
+                                if (!fi_cst.isNone()) {
+                                    const fi_end = @min(
+                                        @as(usize, fi_cst.asInt()) +
+                                            @max(@as(usize, decl_parsed.cst_arena.getNode(fi_cst).subtree_size), 1),
+                                        decl_parsed.cst_arena.countNodes(),
+                                    );
+                                    var has_colon = false;
+                                    var fc: usize = fi_cst.asInt() + 1;
+                                    while (fc < fi_end) : (fc += 1) {
+                                        const fl = decl_parsed.cst_arena.getNode(CstNodeIndex.fromInt(@intCast(fc)));
+                                        if (fl.subtree_size <= 1 and !fl.token.isNone() and
+                                            fl.token.asInt() < decl_parsed.token_buffer.countTokens() and
+                                            decl_parsed.token_buffer.getToken(fl.token).kind == .colon)
+                                        {
+                                            has_colon = true;
+                                            break;
+                                        }
+                                    }
+                                    is_shorthand_field = !has_colon;
+                                }
+                            }
+                            const ref_repl = if (is_shorthand_field)
+                                try std.fmt.allocPrint(arena_alloc, "{s}: &{s}", .{ param_name, param_name })
+                            else
+                                try std.fmt.allocPrint(arena_alloc, "&{s}", .{param_name});
                             if (!(try appendUniqueRenameEdit(arena_alloc, &edits, .{
                                 .file_id = decl_file_id,
                                 .start_byte = id_tok.byte_offset,
@@ -20553,15 +21006,20 @@ pub const CompilerDb = struct {
         has_w0201_cand: bool,
     ) bool {
         if (has_w0201_cand) return true;
+        const has_child_mods = self.hasChildModuleFiles(file_id);
         const check_w0406 = eff_rules.isEnabled(.unused_pkg_visibility);
         const check_w0333 = eff_rules.isEnabled(.redundant_private_contract);
-        const check_child_w0402 = eff_rules.isEnabled(.unused_binding) and self.hasChildModuleFiles(file_id);
+        const check_child_w0402 = eff_rules.isEnabled(.unused_binding) and has_child_mods;
         if (!check_w0406 and !check_w0333 and !check_child_w0402) return false;
 
         const is_under_non_pub = if (check_w0406) self.isFileUnderNonPubModule(file_id, pkg_id) else false;
         const sym_total = self.symbol_table.countSymbols();
-        var s_i: u32 = 0;
-        while (s_i < sym_total) : (s_i += 1) {
+        var s_i: u32 = @min(self.getFilePass1SymStart(file_id), sym_total);
+        const s_end: u32 = if (self.getFileLiveSymbolBounds(file_id)) |bounds|
+            @min(bounds.sym_end, sym_total)
+        else
+            sym_total;
+        while (s_i < s_end) : (s_i += 1) {
             const sym_idx = SymbolIndex.fromInt(s_i);
             const srec = self.symbol_table.getSymbol(sym_idx).*;
             if (srec.flags.is_builtin or srec.flags.is_imported or srec.decl_span.file_id != file_id) continue;
@@ -20572,7 +21030,14 @@ pub const CompilerDb = struct {
                 if (srec.kind == .module_sym and srec.visibility != .public) return true;
                 if (is_under_non_pub and srec.visibility == .public) return true;
             }
-            if (check_w0333 and srec.kind == .fn_sym and !self.symbol_table.isEffectivePubBoundary(sym_idx)) {
+            if (check_w0333 and srec.kind == .fn_sym and
+                (srec.visibility != .private or has_child_mods) and
+                !srec.contract_flags.is_std_cap_boundary and
+                !srec.contract_flags.is_export and
+                !srec.isFnValueReified() and
+                !self.symbol_table.impl_method_trait.contains(sym_idx.asInt()) and
+                !self.symbol_table.isEffectivePubBoundary(sym_idx))
+            {
                 if (srec.contract_flags.is_no_alloc or
                     srec.contract_flags.is_no_panic or
                     srec.contract_flags.is_no_block)
@@ -20869,7 +21334,7 @@ pub const CompilerDb = struct {
     /// Resets mutable `is_used`, `has_pkg_wide_ref`, and `has_parent_mod_ref` flags on symbols declared in `file_id`.
     fn resetFileOwnedSymbolUsageFlags(self: *CompilerDb, file_id: FileId) void {
         const sym_total = self.symbol_table.countSymbols();
-        var s_i: u32 = 0;
+        var s_i: u32 = @min(self.getFilePass1SymStart(file_id), sym_total);
         while (s_i < sym_total) : (s_i += 1) {
             const sym_idx = SymbolIndex.fromInt(s_i);
             const srec = self.symbol_table.getSymbol(sym_idx).*;
@@ -21239,7 +21704,7 @@ pub const CompilerDb = struct {
         var recorded_flags: std.ArrayListUnmanaged(SiblingSymUsageItem) = .empty;
         defer recorded_flags.deinit(self.allocator);
         const sym_total = self.symbol_table.countSymbols();
-        var s_i: u32 = 0;
+        var s_i: u32 = @min(self.getFilePass1SymStart(file_id), sym_total);
         while (s_i < sym_total) : (s_i += 1) {
             const srec = self.symbol_table.getSymbol(SymbolIndex.fromInt(s_i)).*;
             if (srec.flags.is_builtin or srec.decl_span.file_id != file_id) continue;
@@ -21385,7 +21850,9 @@ pub const CompilerDb = struct {
                     }
                 }
             }
-            if (self.fileNeedsSiblingLintSweep(file_id, pkg_id, eff_rules, has_w0201_cand)) {
+            if ((!has_parse_errs or has_w0201_cand) and
+                self.fileNeedsSiblingLintSweep(file_id, pkg_id, eff_rules, has_w0201_cand))
+            {
                 const file_is_core = pkg_id == .std_core and self.symbol_table.isCoreKernelFile(file_id);
                 var src_it = self.source_inputs.keyIterator();
                 while (src_it.next()) |raw_fid_ptr| {

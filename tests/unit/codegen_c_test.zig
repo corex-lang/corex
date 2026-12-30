@@ -202,18 +202,18 @@ fn runSourceInMirVmOracle(
 
 test "test_codegen_c_determinism_layouts_dev_got_and_7_targets" {
     const showcase_src =
-        \\@repr(zero_pad: true)
+        \\@repr(zero_pad=true)
         \\pub struct PaddedHeader {
         \\    pub tag: u8,
         \\    pub count: u64,
         \\    pub flags: u16,
         \\}
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct WirePacket {
         \\    pub magic: u8,
         \\    pub seq: u32,
         \\}
-        \\@repr(align: .CacheLine)
+        \\@repr(align=.CacheLine)
         \\pub struct HotCounter {
         \\    pub hits: u64,
         \\}
@@ -351,7 +351,7 @@ test "test_codegen_c_cross_target_object_compilation_linux_macos_wasm" {
 test "test_codegen_c_native_executable_execution_and_oracle_trace_parity" {
     const host_spec = TargetSpec.host();
     const exec_src =
-        \\@repr(C, zero_pad: true)
+        \\@repr(C, zero_pad=true)
         \\pub struct ZeroPadProbe {
         \\    pub head: u8,
         \\    pub tail: u64,
@@ -587,13 +587,13 @@ test "test_regression_codegen_c_extern_write_exit_dedup_and_trigraph_escape" {
         \\    pub val: i32,
         \\}
         \\@extern("C")
-        \\@link(name: "write")
+        \\@link(name="write")
         \\pub fn posix_write_a(fd: i32, buf: *u8, count: usize): isize;
         \\@extern("C")
-        \\@link(name: "write")
+        \\@link(name="write")
         \\pub fn posix_write_b(fd: i32, buf: *u8, count: usize): isize;
         \\@extern("C")
-        \\@link(name: "_exit")
+        \\@link(name="_exit")
         \\pub fn posix_exit_now(status: i32): never;
         \\pub fn probe_entry(val: i32): i32 {
         \\    if val == -999 {
@@ -714,7 +714,7 @@ test "test_dr24_codegen_c_transparent_packed_cap_inline_fmt_and_inline_if" {
         \\    pub inner: f64,
         \\    pub marker: (),
         \\}
-        \\@repr(C, packed: 2, align: 16, zero_pad: true)
+        \\@repr(C, packed=2, align=16, zero_pad=true)
         \\pub struct WireHdr16 {
         \\    pub tag: u8,
         \\    pub seq: u32,

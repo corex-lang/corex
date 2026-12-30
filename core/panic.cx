@@ -40,7 +40,7 @@ const TEST_SLAB_MAGIC: u64 = 0x4358_5445_5354_4831_u64;
 /| Dispatches and clears any armed one-shot `cx/test` panic hook before aborting via `@panic`.
 @cfg(target.os != "freestanding")
 @no_fuzz_instrument
-@std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque, blocking_sync])
+@std_cap_boundary(clears=[unsafe_op, alloc, may_panic, indirect_opaque, blocking_sync])
 @noinline @cold @no_alloc
 pub fn notify_test_panic_hook(message: FmtArgs, loc: SourceLoc, is_assert: bool, /) {
     let tls_addr = @tls_alloc_state().addr();

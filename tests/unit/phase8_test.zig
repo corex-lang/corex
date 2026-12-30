@@ -291,7 +291,7 @@ test "test_phase8_eleven_target_cross_compile_headers_archives_coff_def_and_sub_
     const kernel_src =
         "/# Portable Cross-Target Arithmetic Kernel\n" ++
         "@export\n" ++
-        "@link(name: \"cx_cross_dot2\")\n" ++
+        "@link(name=\"cx_cross_dot2\")\n" ++
         "pub fn cross_dot2(lhs_a: i32, lhs_b: i32, rhs_a: i32, rhs_b: i32): i32 {\n" ++
         "    return (lhs_a *% rhs_a) +% (lhs_b *% rhs_b);\n" ++
         "}\n";
@@ -518,7 +518,7 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
     try std.testing.expectEqual(TypeId.i64_ty, arm_view.ret_ty);
     try std.testing.expectEqual(TypeId.u8_ty, arm_view.getParamType(1));
 
-    // Verify `c_translate.translateHeaderSource` emits canonical `DR-24` `/#`, `@repr(C, packed: …, align: …)`, and `@link(name: …)`:
+    // Verify `c_translate.translateHeaderSource` emits canonical `DR-34` `/#`, `@repr(C, packed=…, align=…)`, and `@link(name=…)`:
     {
         const dr24_c_hdr =
             "#include <stdint.h>\n" ++
@@ -546,8 +546,8 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         try std.testing.expect(std.mem.startsWith(u8, translated_cx, "/# Auto-Translated"));
         try std.testing.expect(std.mem.indexOf(u8, translated_cx, "//!") == null);
         try std.testing.expect(std.mem.indexOf(u8, translated_cx, "///") == null);
-        try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@repr(C, packed: 2, align: 8)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@link(name: \"fn\")") != null);
+        try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@repr(C, packed=2, align=8)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@link(name=\"fn\")") != null);
         try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@packed") == null);
         try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@align(") == null);
         try std.testing.expect(std.mem.indexOf(u8, translated_cx, "@link_name") == null);
@@ -656,7 +656,7 @@ test "test_phase8_translate_c_c_import_bitfields_and_live_native_c_ffi_roundtrip
         "    }\n" ++
         "}\n\n" ++
         "@export\n" ++
-        "@link(name: \"cx_exported_scale_cb\")\n" ++
+        "@link(name=\"cx_exported_scale_cb\")\n" ++
         "pub fn exported_scale_cb(raw_val: i32, factor: i32): i32 {\n" ++
         "    return raw_val *% factor;\n" ++
         "}\n\n" ++
@@ -970,7 +970,7 @@ test "test_phase8_four_tier_async_await_frame_pinned_task_group_cancel_and_conte
         "    pub ctx: *mut opaque,\n" ++
         "    pub write_fn: fn(*mut opaque, &[u8]): unit!FmtError,\n" ++
         "}\n\n" ++
-        "@repr(align: 64)\n" ++
+        "@repr(align=64)\n" ++
         "pub struct AlignedBlock64 {\n" ++
         "    pub lanes: [u64; 8],\n" ++
         "}\n\n" ++

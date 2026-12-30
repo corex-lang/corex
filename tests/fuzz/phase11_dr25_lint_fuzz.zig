@@ -85,7 +85,7 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\    return tag_value(&item) + c;
     \\}
     ++ "\n",
-    \\@attribute_schema(targets: .Field)
+    \\@attribute_schema(targets=.Field)
     \\pub struct wire_meta {
     \\    pub label: str? = .None,
     \\}
@@ -100,7 +100,7 @@ const SEED_CX_PROGRAMS = [_][]const u8{
     \\}
     \\
     \\pub struct MetaRow {
-    \\    @wire_meta(label: .Some("id"))
+    \\    @wire_meta(label=.Some("id"))
     \\    pub slot: u32,
     \\}
     \\
@@ -135,13 +135,13 @@ const PREAMBLE_INJECTIONS = [_][]const u8{
 /// Valid and adversarial Scope-3 attribute / above-line directive prefixes injected before `pub fn`.
 const ITEM_ATTR_INJECTIONS = [_][]const u8{
     "",
-    "@expect(W0123, W0209, reason: \"fuzz item expect\")\n",
-    "@allow(W0203, reason: \"fuzz item allow\")\n",
-    "@expect(single-use-temp, collapsible-if, reason: \"todo\")\n",
+    "@expect(W0123, W0209, reason=\"fuzz item expect\")\n",
+    "@allow(W0203, reason=\"fuzz item allow\")\n",
+    "@expect(single-use-temp, collapsible-if, reason=\"todo\")\n",
     "// corex check: expect(W0202, W0405) -- above-line hoist candidate\n",
     "@allow\n",
     "@expect(all)\n",
-    "@expect(collapsible - if, reason: \"spaced hyphen error\")\n",
+    "@expect(collapsible - if, reason=\"spaced hyphen error\")\n",
 };
 
 /// Valid and adversarial Scope-4 trailing comment suffixes appended to interior lines.

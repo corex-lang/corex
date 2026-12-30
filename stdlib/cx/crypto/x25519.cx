@@ -85,7 +85,7 @@ fn x25519_ladder(secret: &[u8; 32], u_bytes: &[u8; 32], /): [u8; 32] {
 /| Derives the 32-byte X25519 public key `[clamp(secret)] * 9`.
 @no_alloc @no_panic @no_block
 pub fn public_from_secret(secret: &[u8; 32], /): [u8; 32] {
-    let base_nine: [u8; 32] = [
+    let base_nine: [u8; _] = [
         9_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
         0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
         0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8,
@@ -98,7 +98,7 @@ pub fn public_from_secret(secret: &[u8; 32], /): [u8; 32] {
 @no_alloc @no_panic @no_block
 pub fn diffie_hellman(secret: &[u8; 32], peer_pub: &[u8; 32], /): [u8; 32]!CryptoError {
     var shared: [u8; 32] = x25519_ladder(secret, peer_pub);
-    let zeros32: [u8; 32] = [0; 32];
+    let zeros32: [u8; 32] = [0_u8; _];
     if constant_time_eq(&shared, &zeros32) {
         zeroize(&mut shared);
         return .Err(.InvalidPublicKey);

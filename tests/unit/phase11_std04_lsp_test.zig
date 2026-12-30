@@ -445,25 +445,25 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "use cx/serde;\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Declarative CLI options parsed in zero heap allocations.\n" ++
-        "@cli_command(name: \"std04-probe\", version: \"0.1.0\", about: \"STD-04 LSP probe\")\n" ++
+        "@cli_command(name=\"std04-probe\", version=\"0.1.0\", about=\"STD-04 LSP probe\")\n" ++
         "@derive(Copy, Equatable, Clone, Debug, Default)\n" ++
         "pub struct AppCli {\n" ++
         "    /| Target manifest path argument.\n" ++
-        "    @arg(short: 'm', long: \"manifest\", value_name: \"FILE\")\n" ++
+        "    @arg(short='m', long=\"manifest\", value_name=\"FILE\")\n" ++
         "    pub manifest_path: str = \"corex.toml\",\n" ++
         "    /| Enables verbose diagnostic tracing.\n" ++
-        "    @flag(short: 'v', long: \"verbose\", negatable: true)\n" ++
+        "    @flag(short='v', long=\"verbose\", negatable=true)\n" ++
         "    pub is_verbose: bool = false,\n" ++
         "}\n\n" ++
         "/| Serializable wire payload for JSON and TOML codecs.\n" ++
-        "@serde(rename_all: .SnakeCase, deny_unknown_fields: true)\n" ++
+        "@serde(rename_all=.SnakeCase, deny_unknown_fields=true)\n" ++
         "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
         "pub struct AppPayload {\n" ++
         "    /| Retry limit persisted in wire payloads.\n" ++
-        "    @serde(rename: \"retry_budget\")\n" ++
+        "    @serde(rename=\"retry_budget\")\n" ++
         "    pub retry_limit: u32 = 2_u32,\n" ++
         "    /| Optional label elided when `.None`.\n" ++
-        "    @serde(skip_if_none: true)\n" ++
+        "    @serde(skip_if_none=true)\n" ++
         "    pub tag_label: str? = .None,\n" ++
         "}\n\n" ++
         "// -------------------------------------- INTERNALS --------------------------------------\n" ++
@@ -507,7 +507,7 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         "            let kept = @black_box(7_u64);\n" ++
         "            assert(kept == 7_u64);\n" ++
         "        },\n" ++
-        "        config: cx.test.sim.SimConfig { seed: 0x1234_u64, oom_mode: .Off, .. },\n" ++
+        "        config=cx.test.sim.SimConfig { seed: 0x1234_u64, oom_mode: .Off, .. },\n" ++
         "    );\n" ++
         "    assert(sim_res is .Ok(_));\n" ++
         "}\n\n" ++
@@ -817,22 +817,22 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
         expected_def_uri: []const u8,
     }{
         .{
-            .position = locateOffset(app_cx, "@cli_command(name:", 2),
+            .position = locateOffset(app_cx, "@cli_command(name=", 2),
             .expected_hover = "pub struct CliCommandAttr",
             .expected_def_uri = std04_uris[0],
         },
         .{
-            .position = locateOffset(app_cx, "@arg(short:", 2),
+            .position = locateOffset(app_cx, "@arg(short=", 2),
             .expected_hover = "pub struct ArgAttr",
             .expected_def_uri = std04_uris[0],
         },
         .{
-            .position = locateOffset(app_cx, "@flag(short:", 2),
+            .position = locateOffset(app_cx, "@flag(short=", 2),
             .expected_hover = "pub struct FlagAttr",
             .expected_def_uri = std04_uris[0],
         },
         .{
-            .position = locateOffset(app_cx, "@serde(rename_all:", 2),
+            .position = locateOffset(app_cx, "@serde(rename_all=", 2),
             .expected_hover = "pub struct SerdeAttr",
             .expected_def_uri = std04_uris[1],
         },
@@ -931,10 +931,13 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     const h_bencher = findFrameByIdFragment(out_2.frames, "\"id\":27").?;
     try std.testing.expect(std.mem.indexOf(u8, h_bencher, "pub struct Bencher") != null);
 
-    // Assert `codeLens` (`3` `▸ Run test` + `1` `▸ Run bench`) and `documentSymbol` outline coverage:
+    // Assert `codeLens` (`1` `$(play) Run all tests` + `3` `$(play) Run test` = `4`, plus `1` `$(play) Run bench`) and `documentSymbol`:
     const lens_frame = findFrameByIdFragment(out_2.frames, "\"id\":28").?;
-    try std.testing.expectEqual(@as(usize, 3), countOccurrences(lens_frame, "\"command\":\"corex.runTest\""));
+    try std.testing.expectEqual(@as(usize, 4), countOccurrences(lens_frame, "\"command\":\"corex.runTest\""));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(lens_frame, "\"command\":\"corex.runBench\""));
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run all tests") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run bench") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 unit and deterministic sim probe") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 structured property probe") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 async yield probe") != null);
@@ -1274,26 +1277,26 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
         "/# Verifies `@cli_command`, `@cli_subcommand`, `@arg`, `@flag`, `@serde`, `@my_schema`,\n" ++
         "/# un-imported `@derive(Default, Serialize, Deserialize, Arbitrary, From)`, and `Type.<cursor>`.\n\n" ++
         "/| Custom user-defined schema exercised via snake_case `@my_schema`.\n" ++
-        "@attribute_schema(targets: .Struct)\n" ++
+        "@attribute_schema(targets=.Struct)\n" ++
         "pub struct MySchemaAttr {\n" ++
         "    /| Schema tag label.\n" ++
         "    pub tag: str = \"default\",\n" ++
         "}\n\n" ++
         "/| Unit-like struct with empty `target_scope` deriving static constructors.\n" ++
-        "@my_schema(tag: \"unit\")\n" ++
+        "@my_schema(tag=\"unit\")\n" ++
         "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
         "pub struct EmptyDerived {}\n\n" ++
         "/| Wire DTO using `@serde`, `@cli_command`, `@arg`, and `@flag` without `use` imports.\n" ++
-        "@cli_command(name: \"unimp\", version: \"0.1.0\")\n" ++
-        "@serde(rename_all: .KebabCase)\n" ++
+        "@cli_command(name=\"unimp\", version=\"0.1.0\")\n" ++
+        "@serde(rename_all=.KebabCase)\n" ++
         "@derive(Copy, Equatable, Clone, Debug, Default, Serialize, Deserialize, Arbitrary)\n" ++
         "pub struct WireDto {\n" ++
         "    /| Positional input path.\n" ++
-        "    @arg(positional: true)\n" ++
+        "    @arg(positional=true)\n" ++
         "    pub input_path: str = \"in.toml\",\n" ++
         "    /| Quiet output flag.\n" ++
-        "    @flag(short: 'q', long: \"quiet\")\n" ++
-        "    @serde(skip: true)\n" ++
+        "    @flag(short='q', long=\"quiet\")\n" ++
+        "    @serde(skip=true)\n" ++
         "    pub is_quiet: bool = false,\n" ++
         "}\n\n" ++
         "impl WireDto {\n" ++
@@ -1350,38 +1353,38 @@ test "test_lsp_phase11_std04_unimported_schema_derive_and_type_dot_completion" {
     }{
         // Cursor directly on leading `@` of `@my_schema` and on `my_schema`:
         .{
-            .position = locateOffset(main_cx, "@my_schema(tag:", 0),
+            .position = locateOffset(main_cx, "@my_schema(tag=", 0),
             .expected_hover = "pub struct MySchemaAttr",
             .expected_def_uri = main_uri,
         },
         .{
-            .position = locateOffset(main_cx, "@my_schema(tag:", 3),
+            .position = locateOffset(main_cx, "@my_schema(tag=", 3),
             .expected_hover = "pub struct MySchemaAttr",
             .expected_def_uri = main_uri,
         },
         // Un-imported `@cli_command`, `@arg`, `@flag`, and `@serde` (container & field):
         .{
-            .position = locateOffset(main_cx, "@cli_command(name:", 0),
+            .position = locateOffset(main_cx, "@cli_command(name=", 0),
             .expected_hover = "pub struct CliCommandAttr",
             .expected_def_uri = cli_uri,
         },
         .{
-            .position = locateOffset(main_cx, "@arg(positional:", 2),
+            .position = locateOffset(main_cx, "@arg(positional=", 2),
             .expected_hover = "pub struct ArgAttr",
             .expected_def_uri = cli_uri,
         },
         .{
-            .position = locateOffset(main_cx, "@flag(short:", 2),
+            .position = locateOffset(main_cx, "@flag(short=", 2),
             .expected_hover = "pub struct FlagAttr",
             .expected_def_uri = cli_uri,
         },
         .{
-            .position = locateOffset(main_cx, "@serde(rename_all:", 2),
+            .position = locateOffset(main_cx, "@serde(rename_all=", 2),
             .expected_hover = "pub struct SerdeAttr",
             .expected_def_uri = serde_uri,
         },
         .{
-            .position = locateOffset(main_cx, "@serde(skip:", 0),
+            .position = locateOffset(main_cx, "@serde(skip=", 0),
             .expected_hover = "pub struct SerdeAttr",
             .expected_def_uri = serde_uri,
         },

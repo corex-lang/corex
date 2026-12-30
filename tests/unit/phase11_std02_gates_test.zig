@@ -512,7 +512,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    let sink: &mut SmallChunkSink = unsafe { &mut sink_ptr.* };\n" ++
         "    sink.flush_calls += 1_usize;\n" ++
         "    if sink.fail_flush {\n" ++
-        "        return .Err(IoError.from_kind(.StorageFull, op: .Flush));\n" ++
+        "        return .Err(IoError.from_kind(.StorageFull, op=.Flush));\n" ++
         "    }\n" ++
         "    return .Ok(());\n" ++
         "}\n\n" ++
@@ -561,7 +561,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    var heap_rd = BufReader.new(delim_src.as_reader());\n" ++
         "    let seg_a_ok: bool = (heap_rd.read_until(b'|') catch return -6) == .Some(\"segA\".as_bytes());\n" ++
         "    var into_vec = Vec[u8].new();\n" ++
-        "    let cap_err: usize!IoError = heap_rd.read_until_into(b'|', &mut into_vec, max_bytes: 6_usize);\n" ++
+        "    let cap_err: usize!IoError = heap_rd.read_until_into(b'|', &mut into_vec, max_bytes=6_usize);\n" ++
         "    var lim_src = ByteReader.new(b\"0123456789\");\n" ++
         "    var lim_rd = LimitReader.new(lim_src.as_reader(), 4_u64);\n" ++
         "    var lim_out = Vec[u8].new();\n" ++
@@ -581,18 +581,18 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    {\n" ++
         "        score += 8;\n" ++
         "    }\n\n" ++
-        "    // [3] `@linear BufWriter`: `over_uninit`, `new(line_buffered: true)`, `write_vectored` /\n" ++
+        "    // [3] `@linear BufWriter`: `over_uninit`, `new(line_buffered=true)`, `write_vectored` /\n" ++
         "    //     `write_all_vectored` after partial fill (`written == buf_len` never returning `Ok(0)`),\n" ++
         "    //     `.print(f\"…\")`, `close(own self)` on failing flush, and `discard(own self)`:\n" ++
         "    var line_dst = [0_u8; 64];\n" ++
         "    var line_sw = SliceWriter.new(&mut line_dst);\n" ++
-        "    var line_bw = BufWriter.new(line_sw.as_writer(), line_buffered: true);\n" ++
+        "    var line_bw = BufWriter.new(line_sw.as_writer(), line_buffered=true);\n" ++
         "    line_bw.write_all(b\"pre\") catch { line_bw.discard(); return -11; };\n" ++
         "    line_bw.print(f\"-{42_u32}\\ntail\") catch { line_bw.discard(); return -12; };\n" ++
         "    line_bw.discard();\n" ++
         "    var full_dst = [0_u8; 64];\n" ++
         "    var full_sw = SliceWriter.new(&mut full_dst);\n" ++
-        "    var full_bw = BufWriter.new(full_sw.as_writer(), line_buffered: true);\n" ++
+        "    var full_bw = BufWriter.new(full_sw.as_writer(), line_buffered=true);\n" ++
         "    full_bw.print(f\"pre-{42_u32}\\ntail\") catch { full_bw.discard(); return -13; };\n" ++
         "    full_bw.close() catch return -13;\n" ++
         "    if line_sw.written() == \"pre-42\\n\".as_bytes() and full_sw.written() == \"pre-42\\ntail\".as_bytes() {\n" ++
@@ -678,7 +678,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    let cp_ok_n: u64 = {\n" ++
         "        var cp_rd_h: Reader = cp_src.as_reader();\n" ++
         "        var cp_wr_h: Writer = cp_sw.as_writer();\n" ++
-        "        copy_stream(&mut cp_rd_h, &mut cp_wr_h, max_bytes: 32_u64) catch return -28\n" ++
+        "        copy_stream(&mut cp_rd_h, &mut cp_wr_h, max_bytes=32_u64) catch return -28\n" ++
         "    };\n" ++
         "    cp_src.as_seeker().rewind() catch return -29;\n" ++
         "    var cp_cap_arr = [0_u8; 32];\n" ++
@@ -686,7 +686,7 @@ test "test_std02_gate1_io_zero_copy_streams_outbuf_bufwriter_seek_and_copy" {
         "    let cp_cap_res: u64!IoError = {\n" ++
         "        var cp_rd_cap: Reader = cp_src.as_reader();\n" ++
         "        var cp_wr_cap: Writer = cp_cap_sw.as_writer();\n" ++
-        "        copy_stream(&mut cp_rd_cap, &mut cp_wr_cap, max_bytes: 5_u64)\n" ++
+        "        copy_stream(&mut cp_rd_cap, &mut cp_wr_cap, max_bytes=5_u64)\n" ++
         "    };\n" ++
         "    if pos_a == 4_u64 and pos_b == 7_u64 and pos_c == 8_u64 and pos_rew == 0_u64 and\n" ++
         "        wpos_a == 6_u64 and seek_wr.written() == \"hello_COREX\".as_bytes() and\n" ++
@@ -824,9 +824,9 @@ test "test_std02_gate2_path_24b_sso_flavors_dos_stems_and_wtf8_surrogates" {
         "    pb = pb.as_path().with_suffix(\".cxi\");\n" ++
         "    let replaced_pb: PathBuf = pb.as_path().with_name(\"alt.cx\");\n" ++
         "    let joined_pb: PathBuf = pb.as_path() / \"nested\";\n" ++
-        "    var arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
+        "    var arena = Arena.new(slab_bytes=4_096_usize);\n" ++
         "    let arena_leaf_ok: bool = {\n" ++
-        "        var arena_pb = PathBuf.in_arena(&mut arena, cap: 64_usize);\n" ++
+        "        var arena_pb = PathBuf.in_arena(&mut arena, cap=64_usize);\n" ++
         "        arena_pb.push(\"arena_root\");\n" ++
         "        arena_pb.push(\"leaf.cx\");\n" ++
         "        arena_pb.as_path().name() == .Some(\"leaf.cx\")\n" ++
@@ -1175,13 +1175,13 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "}}\n\n" ++
             "pub fn run_gate4(): i32 {{\n" ++
             "    let work_root: PathBuf = Path(TMP_ROOT) / \"work\";\n" ++
-            "    work_root.remove_tree(missing_ok: true) catch {{}};\n" ++
-            "    work_root.mkdir(parents: true) catch return -1;\n" ++
+            "    work_root.remove_tree(missing_ok=true) catch {{}};\n" ++
+            "    work_root.mkdir(parents=true) catch return -1;\n" ++
             "    var score = 0;\n\n" ++
             "    // [1] `File`/`Dir` CRUD, `as_reader`/`as_writer`/`as_seeker` sentinels, `DirIter` (no `.`/`..`),\n" ++
             "    //     `resolve_path`, & `resolve_or_create_path`:\n" ++
             "    let nested_file_pb: PathBuf = join_work(\"tree/leaf/hello.txt\").resolve_or_create_path(\n" ++
-            "        kind: .File,\n" ++
+            "        kind=.File,\n" ++
             "    ) catch return -2;\n" ++
             "    let canon_pb: PathBuf = nested_file_pb.resolve_path() catch return -3;\n" ++
             "    var crud_f: File = nested_file_pb.create() catch return -4;\n" ++
@@ -1218,19 +1218,19 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    let p_zero: PathBuf = join_work(\"zero.cx\");\n" ++
             "    let p_small: PathBuf = join_work(\"small.cx\");\n" ++
             "    let p_large: PathBuf = join_work(\"large_20k.cx\");\n" ++
-            "    p_zero.write_atomic(b\"\", durability: .FastLocal) catch return -13;\n" ++
+            "    p_zero.write_atomic(b\"\", durability=.FastLocal) catch return -13;\n" ++
             "    var small_data = [b's'; 1024];\n" ++
             "    small_data[1023] = b';';\n" ++
-            "    p_small.write_atomic(&small_data, durability: .FastLocal) catch return -14;\n" ++
+            "    p_small.write_atomic(&small_data, durability=.FastLocal) catch return -14;\n" ++
             "    var large_vec = Vec[u8].with_capacity(20_500_usize);\n" ++
             "    var li = 0_usize;\n" ++
             "    while li < 20_500_usize {{\n" ++
             "        large_vec.push(b'a' + ((li % 26_usize) as% u8));\n" ++
             "        li += 1_usize;\n" ++
             "    }}\n" ++
-            "    p_large.write_atomic(large_vec.as_slice(), durability: .FastLocal) catch return -15;\n" ++
+            "    p_large.write_atomic(large_vec.as_slice(), durability=.FastLocal) catch return -15;\n" ++
             "    var load_ok = true;\n" ++
-            "    var load_arena = Arena.new(slab_bytes: 32_768_usize);\n" ++
+            "    var load_arena = Arena.new(slab_bytes=32_768_usize);\n" ++
             "    if p_zero.load_thresholded(&mut load_arena) is .Ok(lf_zero) {{\n" ++
             "        let z_empty: bool = lf_zero.is_empty();\n" ++
             "        let z_nul: u8 = unsafe {{ lf_zero.as_slice().as_ptr().read() }};\n" ++
@@ -1270,9 +1270,9 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n\n" ++
             "    // [3] Live `write_atomic` & `StagedAtomicFile` (`FastLocal` & `CrashSafe`) while an open `File` holds old inode:\n" ++
             "    let atom_pb: PathBuf = join_work(\"live_atomic.txt\");\n" ++
-            "    atom_pb.write_atomic(b\"gen-v1-old\", durability: .FastLocal) catch return -19;\n" ++
+            "    atom_pb.write_atomic(b\"gen-v1-old\", durability=.FastLocal) catch return -19;\n" ++
             "    var held_old: File = atom_pb.open() catch return -20;\n" ++
-            "    if atom_pb.write_atomic(b\"gen-v2-fast\", durability: .FastLocal) is .Err(_) {{\n" ++
+            "    if atom_pb.write_atomic(b\"gen-v2-fast\", durability=.FastLocal) is .Err(_) {{\n" ++
             "        held_old.close();\n" ++
             "        return -21;\n" ++
             "    }}\n" ++
@@ -1285,7 +1285,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        held_old.close();\n" ++
             "        return -23;\n" ++
             "    }};\n" ++
-            "    staged_v3.publish(durability: .CrashSafe) catch {{ held_old.close(); return -24; }};\n" ++
+            "    staged_v3.publish(durability=.CrashSafe) catch {{ held_old.close(); return -24; }};\n" ++
             "    var aborted_v4: StagedAtomicFile = StagedAtomicFile.create(atom_pb.as_path()) catch {{\n" ++
             "        held_old.close();\n" ++
             "        return -25;\n" ++
@@ -1304,12 +1304,12 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    // [4] `Path.copy_to` (`.ReflinkOrCopy`, `.ImmutableCas`, self-copy safety, `overwrite: false` -> `AlreadyExists`):\n" ++
             "    let mat_dst1: PathBuf = join_work(\"mat_reflink.txt\");\n" ++
             "    let mat_dst2: PathBuf = join_work(\"mat_cas.txt\");\n" ++
-            "    _ = atom_pb.copy_to(mat_dst1.as_path(), options: CopyOptions {{ policy: .ReflinkOrCopy, .. }}) catch return -28;\n" ++
-            "    _ = atom_pb.copy_to(mat_dst2.as_path(), options: CopyOptions {{ policy: .ImmutableCas, .. }}) catch return -29;\n" ++
+            "    _ = atom_pb.copy_to(mat_dst1.as_path(), options=CopyOptions {{ policy: .ReflinkOrCopy, .. }}) catch return -28;\n" ++
+            "    _ = atom_pb.copy_to(mat_dst2.as_path(), options=CopyOptions {{ policy: .ImmutableCas, .. }}) catch return -29;\n" ++
             "    _ = mat_dst1.copy_to(mat_dst1.as_path()) catch return -30;\n" ++
             "    let no_ovw_res = atom_pb.copy_to(\n" ++
             "        mat_dst1.as_path(),\n" ++
-            "        options: CopyOptions {{\n" ++
+            "        options=CopyOptions {{\n" ++
             "            flags: CopyFlags {{\n" ++
             "                follow_symlinks: false,\n" ++
             "                preserve_metadata: true,\n" ++
@@ -1347,7 +1347,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "        return -38;\n" ++
             "    }};\n" ++
             "    sub_rd.close();\n" ++
-            "    let meta_valid = conf_dir.metadata_beneath(\"sub/valid.txt\", follow_symlinks: true) catch {{\n" ++
+            "    let meta_valid = conf_dir.metadata_beneath(\"sub/valid.txt\", follow_symlinks=true) catch {{\n" ++
             "        conf_dir.close();\n" ++
             "        return -39;\n" ++
             "    }};\n" ++
@@ -1359,10 +1359,10 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    let rej_colon: bool = is_open_file_beneath_rejected(&conf_dir, \"sub/valid.txt:ads\");\n" ++
             "    let rej_link_open: bool = is_open_file_beneath_rejected(&conf_dir, \"escape_link/secret.txt\");\n" ++
             "    let rej_link_dir: bool = is_open_dir_beneath_rejected(&conf_dir, \"escape_link\");\n" ++
-            "    let link_lstat = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks: false);\n" ++
-            "    let link_follow = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks: true);\n" ++
+            "    let link_lstat = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks=false);\n" ++
+            "    let link_follow = conf_dir.metadata_beneath(\"escape_link\", follow_symlinks=true);\n" ++
             "    conf_dir.close();\n" ++
-            "    (conf_pb.as_path() / \"ephemeral\").remove_tree(missing_ok: true) catch {{}};\n" ++
+            "    (conf_pb.as_path() / \"ephemeral\").remove_tree(missing_ok=true) catch {{}};\n" ++
             "    if sub_vec.as_slice() == \"confined-ok\".as_bytes() and meta_valid.size == 11_u64 and\n" ++
             "        rej_dotdot and rej_deep and rej_abs and rej_colon and rej_link_open and rej_link_dir and\n" ++
             "        (link_lstat is .Ok(lm) and lm.file_type == .Symlink) and (link_follow is .Err(_))\n" ++
@@ -1371,8 +1371,8 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n\n" ++
             "    // [6] `FileLock` (`Path.lock` exclusive + nonblocking `FileLockConflict`) & `FsWatcher` (`new`, `watch`, `poll_events`):\n" ++
             "    let lock_pb: PathBuf = join_work(\"exclusive.lock\");\n" ++
-            "    let lock_a: FileLock = lock_pb.lock(mode: .Exclusive, nonblocking: false) catch return -41;\n" ++
-            "    let lock_b_res = lock_pb.lock(mode: .Exclusive, nonblocking: true);\n" ++
+            "    let lock_a: FileLock = lock_pb.lock(mode=.Exclusive, nonblocking=false) catch return -41;\n" ++
+            "    let lock_b_res = lock_pb.lock(mode=.Exclusive, nonblocking=true);\n" ++
             "    var lock_conflict_ok = false;\n" ++
             "    match lock_b_res {{\n" ++
             "        .Err(le) => {{\n" ++
@@ -1384,20 +1384,20 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    }}\n" ++
             "    lock_a.unlock_and_close();\n\n" ++
             "    let watch_dir_pb: PathBuf = join_work(\"watched_dir\");\n" ++
-            "    watch_dir_pb.mkdir(parents: true) catch return -42;\n" ++
+            "    watch_dir_pb.mkdir(parents=true) catch return -42;\n" ++
             "    var watcher: FsWatcher = FsWatcher.new() catch return -43;\n" ++
-            "    let watch_id = watcher.watch(watch_dir_pb.as_path(), mask: WatchMask.ALL_RECURSIVE) catch {{\n" ++
+            "    let watch_id = watcher.watch(watch_dir_pb.as_path(), mask=WatchMask.ALL_RECURSIVE) catch {{\n" ++
             "        watcher.close();\n" ++
             "        return -44;\n" ++
             "    }};\n" ++
             "    (watch_dir_pb.as_path() / \"event_probe.txt\").write_atomic(\n" ++
             "        b\"watch-payload\",\n" ++
-            "        durability: .FastLocal,\n" ++
+            "        durability=.FastLocal,\n" ++
             "    ) catch {{ watcher.close(); return -45; }};\n" ++
             "    var watch_events = Vec[WatchEvent].new();\n" ++
             "    let polled_n: usize = watcher.poll_events(\n" ++
             "        &mut watch_events,\n" ++
-            "        timeout: .Some(Duration.from_millis(250_u64)),\n" ++
+            "        timeout=.Some(Duration.from_millis(250_u64)),\n" ++
             "    ) catch {{ watcher.close(); return -46; }};\n" ++
             "    watcher.unwatch(watch_id) catch {{ watcher.close(); return -47; }};\n" ++
             "    watcher.close();\n" ++
@@ -1447,7 +1447,7 @@ test "test_std02_gate4_fs_thresholded_mmap_atomic_beneath_lock_watcher_and_diag_
             "    if ring_ok and foreign_safe {{\n" ++
             "        score += 64;\n" ++
             "    }}\n\n" ++
-            "    work_root.remove_tree(missing_ok: true) catch {{}};\n" ++
+            "    work_root.remove_tree(missing_ok=true) catch {{}};\n" ++
             "    return score;\n" ++
             "}}\n",
         .{tmp_root},
@@ -1571,7 +1571,7 @@ test "test_std02_gate5_env_process_zero_shell32_msvcrt_and_batbadbut" {
             "    }}\n" ++
             "    let cwd_pb: PathBuf = Path.cwd() catch return -1;\n" ++
             "    let exe_pb: PathBuf = Path.current_exe() catch return -2;\n" ++
-            "    var arena = Arena.new(slab_bytes: 8_192_usize);\n" ++
+            "    var arena = Arena.new(slab_bytes=8_192_usize);\n" ++
             "    let miss_v: String!VarError = get_var(\"COREX_STD02_DEFINITELY_UNSET_VAR_991\");\n" ++
             "    let miss_in_ok: bool = get_var_in(\n" ++
             "        &mut arena,\n" ++
@@ -2029,7 +2029,7 @@ test "test_std02_gate6_sim_reactor_virtual_clock_stdio_fault_replay_and_wasi" {
         "    if get_var(\"HOME\") is .Ok(_) {}\n" ++
         "    if pb.open() is .Ok(f_open) { f_open.close(); }\n" ++
         "    if Path(\".\").open_dir() is .Ok(d_open) { d_open.close(); }\n" ++
-        "    var arena = Arena.new(slab_bytes: 4_096_usize);\n" ++
+        "    var arena = Arena.new(slab_bytes=4_096_usize);\n" ++
         "    if pb.load_thresholded(&mut arena) is .Ok(loaded) { loaded.close(); }\n" ++
         "    arena.release();\n" ++
         "    if Command.new(\"tool\").stdout(Stdio.null()).status() is .Ok(_) {}\n" ++

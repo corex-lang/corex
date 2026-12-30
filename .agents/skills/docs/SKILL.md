@@ -64,6 +64,7 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
 5.  **Units in Docs, Not Names:** Prefer documenting measurement units in the docstring when the type (`Duration`, `ByteSize`) already conveys dimension, or note units explicitly (`/| Timeout before killing hung child process (ms).`).
 6.  **Self-Contained Comments (No Hardcoded Drift):** Never enumerate volatile union variants, full token lists, diagnostic code counts, or consumer lists inside comments; describe contracts in general terms or reference canonical table identifiers in backticks.
 7.  **Contiguous Attribute/Constant Blocks:** Keep each `/|` docstring, horizontal `@attribute` line (`<= 100` cols per `DR-24` `ADR-24C`), and declaration contiguous without blank lines between adjacent entries; use 65-character internal section separators when grouping distinct sub-clusters.
+8.  **KaTeX Inline & Display Math (`$…$` / `$$…$$`) in `/#` & `/|` Docstrings:** Use LaTeX inline math `$…$` (and display math `$$…$$` on dedicated `/|` lines when needed) for asymptotic complexity (`$O(1)$`, `$O(n \log n)$`, `$O(|P| + |S|)$`) and multi-term mathematical formulas or inequalities inside `/#` and `/|` docstrings (rendered via KaTeX in `corex lsp` / `vscode-ext-corex` hover cards and `cx-api-docs.json`). Never wrap Big-O complexity (`O(1)`) or mathematical formulas in code backticks inside docstrings – reserve backticks strictly for CoreX types, identifiers, flags, literals, and code expressions, and escape literal dollar signs in docstring prose as `\$`.
 
 ---
 

@@ -59,9 +59,11 @@ pub struct VaList {
 }
 
 /| Single-pointer C `va_list` storage wrapper (`windows`, `aarch64-apple-darwin`, and `wasm32`).
-@cfg(target.os == "windows"
-    or (target.arch == "aarch64" and target.os == "macos")
-    or target.arch == "wasm32")
+@cfg(
+    target.os == "windows"
+        or (target.arch == "aarch64" and target.os == "macos")
+        or target.arch == "wasm32",
+)
 @repr(C)
 @not_send
 pub struct VaList {
@@ -129,7 +131,7 @@ impl CStr {
     }
 
     /| Computes the byte length (`strlen`) preceding the trailing `0_u8` NUL byte.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn count_bytes(&self): usize {
         let raw_bytes: *u8 = self.ptr;
         if raw_bytes == .null {
@@ -145,7 +147,7 @@ impl CStr {
     }
 
     /| Returns `true` when `self` has zero content bytes before the trailing NUL byte.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic
     pub fn is_empty(&self): bool {
         if self.ptr == .null {
             return true;

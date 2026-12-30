@@ -116,14 +116,14 @@ pub struct SuffixesIter {
 
 // -------------------- 24-Byte SSO PathBuf ---------------------
 /| Owned 24-byte Small-String-Optimized (SSO) path (`<= 23` UTF-8/WTF-8 bytes inline, `0x7F` niche -> `sizeof(PathBuf?) == 24 B`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PathBuf {
     /| Inline `[0..23]` path bytes + length in `raw_bytes[23]` (`0..=23`), or overlaid `HeapRepr` (`raw_bytes[23] >= 0x80`).
     raw_bytes: [u8; 24],
 }
 
 /| Non-inline 24-byte [PathBuf] overlay on 64-bit targets (`flagged_cap` places bit 31 at `raw_bytes[23]` on LE).
-@cfg(target.ptr_width == 64) @repr(C, align: 8) @derive(Copy)
+@cfg(target.ptr_width == 64) @repr(C, align=8) @derive(Copy)
 struct HeapRepr64 {
     /| Non-null path byte buffer pointer (`Bytes 0..7`).
     ptr: *mut u8,
@@ -136,7 +136,7 @@ struct HeapRepr64 {
 }
 
 /| Non-inline 24-byte [PathBuf] overlay on 32-bit (`wasm32`) targets preserving byte offsets `16..23`.
-@cfg(target.ptr_width == 32) @repr(C, align: 8) @derive(Copy)
+@cfg(target.ptr_width == 32) @repr(C, align=8) @derive(Copy)
 struct HeapRepr32 {
     /| Non-null path byte buffer pointer (`Bytes 0..3`).
     ptr: *mut u8,
@@ -265,10 +265,10 @@ const GLOB_FLAG_IGNORE_CASE: u16 = 0x0004_u16;
 const GLOB_FLAG_ROOTED: u16 = 0x0008_u16;
 
 /| UTF-8 encoding of `U+FFFD` (`REPLACEMENT CHARACTER`) used in lossy display and conversion.
-const UTF8_REPLACEMENT_BYTES: [u8; 3] = [0xEF_u8, 0xBF_u8, 0xBD_u8];
+const UTF8_REPLACEMENT_BYTES: [u8; _] = [0xEF_u8, 0xBF_u8, 0xBD_u8];
 
 /| Uppercase hexadecimal nibble lookup table used in `Debug` byte escaping.
-const HEX_UPPER_DIGITS: [u8; 16] = [
+const HEX_UPPER_DIGITS: [u8; _] = [
     b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7',
     b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
 ];
@@ -323,7 +323,7 @@ mod PtrWidthOps {
 }
 
 /| Bounds-checked byte read returning `slice[idx]` when `idx < slice.len()`, or `0` out of bounds.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn byte_at(slice: &[u8], idx: usize, /): u8 {
     if idx < slice.len() {
         return unsafe {
@@ -338,7 +338,7 @@ fn subslice_u8(slice: &[u8], start: usize, end_idx: usize, /): &[u8] =>
     slice.get_range(start, end_idx) orelse b"";
 
 /| Canonical zero-length immutable byte slice (`&[u8]`) with static provenance.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn empty_u8_slice(): &[u8] {
     return unsafe {
         @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
@@ -346,7 +346,7 @@ fn empty_u8_slice(): &[u8] {
 }
 
 /| Borrows validated UTF-8 `slice` as `str` without re-checking.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn unchecked_utf8_str(slice: &[u8], /): str {
     return unsafe {
         @str_from_utf8_unchecked(slice)
@@ -354,7 +354,7 @@ fn unchecked_utf8_str(slice: &[u8], /): str {
 }
 
 /| Bounds-checked `u16` read returning `slice[idx]` when `idx < slice.len()`, or `0` out of bounds.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn u16_at(slice: &[u16], idx: usize, /): u16 {
     if idx < slice.len() {
         return unsafe {
@@ -382,7 +382,7 @@ fn main_sep_for_flavor(flavor: PathFlavor, /): u8 =>
     };
 
 /| Returns `true` if `lhs` and `rhs` contain identical byte sequences.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn is_bytes_equal(lhs: &[u8], rhs: &[u8], /): bool {
     let n: usize = lhs.len();
     if n != rhs.len() {
@@ -406,7 +406,7 @@ fn is_bytes_equal(lhs: &[u8], rhs: &[u8], /): bool {
 }
 
 /| Orders `lhs` and `rhs` lexicographically by unsigned byte value.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn cmp_bytes(lhs: &[u8], rhs: &[u8], /): Ordering {
     let lhs_len: usize = lhs.len();
     let rhs_len: usize = rhs.len();
@@ -445,7 +445,7 @@ fn bytes_to_str_opt(slice: &[u8], /): str? {
 }
 
 /| Appends `chunk` into `target` [PathBuf], growing inline SSO to `HeapRepr` when `> 23` bytes.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn path_buf_try_push_bytes(target: &mut PathBuf, chunk: &[u8], /): unit!AllocError {
     let add_len: usize = chunk.len();
     if add_len == 0 {
@@ -485,7 +485,7 @@ fn path_buf_try_push_bytes(target: &mut PathBuf, chunk: &[u8], /): unit!AllocErr
 
 /| Constructs an owned [PathBuf] copying `src_bytes` (`0` heap allocs when `<= 23` bytes).
 fn path_buf_from_slice(src_bytes: &[u8], /): PathBuf {
-    var out = PathBuf { raw_bytes: [0_u8; 24] };
+    var out = PathBuf { raw_bytes: [0_u8; _] };
     path_buf_try_push_bytes(&mut out, src_bytes) catch {
         panic("PathBuf.from out of memory");
     };
@@ -493,7 +493,7 @@ fn path_buf_from_slice(src_bytes: &[u8], /): PathBuf {
 }
 
 /| Truncates `target` [PathBuf] raw byte length to `new_len` (`<= target.len()`).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn path_buf_truncate_raw(target: &mut PathBuf, new_len: usize, /) {
     if new_len >= target.len() {
         return;
@@ -512,7 +512,7 @@ fn path_buf_truncate_raw(target: &mut PathBuf, new_len: usize, /) {
 }
 
 /| Replaces `/` bytes in `target[0..limit]` with `\` in place when `target` owns writable storage.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn normalize_win_prefix_slashes_in_place(target: &mut PathBuf, limit: usize, /) {
     let cur_len: usize = target.len();
     let end_idx: usize = if limit < cur_len => limit else cur_len;
@@ -574,7 +574,7 @@ fn normalize_win_prefix_slashes_in_place(target: &mut PathBuf, limit: usize, /) 
 }
 
 /| Copies `src_bytes` into `arena` and wraps the resulting slice in a borrowed [Path].
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque])
 fn copy_bytes_to_arena_path(arena: &mut Arena, src_bytes: &[u8], /): Path {
     let n: usize = src_bytes.len();
     if n == 0 {
@@ -825,7 +825,7 @@ fn iter_unconsumed_bounds(iter: ComponentsIter, /): (usize, usize) {
 }
 
 /| Constructs a [ComponentsIter] over `path` parameterized by `flavor`.
-@expect(unused-pkg-visibility, reason: "used by cross-OS flavor verification tests")
+@expect(unused-pkg-visibility, reason="used by cross-OS flavor verification tests")
 pub(pkg) fn components_with_flavor(path: Path, flavor: PathFlavor, /): ComponentsIter {
     let raw: &[u8] = path.bytes;
     let total: usize = raw.len();
@@ -1132,7 +1132,7 @@ fn ends_with_with_flavor(path: Path, child: Path, flavor: PathFlavor, /): bool {
 }
 
 /| Strips component-wise `base` from `path` under `flavor`, returning `.Some(rest)` or `.None`.
-@expect(unused-pkg-visibility, reason: "used by cross-OS flavor verification tests")
+@expect(unused-pkg-visibility, reason="used by cross-OS flavor verification tests")
 pub(pkg) fn strip_prefix_with_flavor(path: Path, base: Path, flavor: PathFlavor, /): Path? {
     if base.bytes.is_empty() {
         return .Some(Path { bytes: trim_trailing_non_root_seps(path.bytes, flavor) });
@@ -1365,7 +1365,7 @@ fn assign_normalized_raw_with_flavor(out: &mut PathBuf, raw: &[u8], flavor: Path
 }
 
 /| Returns `true` when `rhs_bytes` overlaps the inline or heap storage of `buf` (`O(1)` aliasing check).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn is_rhs_aliasing_path_buf(buf: &PathBuf, rhs_bytes: &[u8], /): bool {
     let rhs_len: usize = rhs_bytes.len();
     if rhs_len == 0 {
@@ -1539,7 +1539,7 @@ fn join_with_flavor(base: Path, child: Path, flavor: PathFlavor, /): PathBuf {
 }
 
 /| Joins `segments` onto `base` directly inside `arena` under explicit `flavor` semantics (`0` general-heap traffic).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn join_in_with_flavor(
     arena: &mut Arena,
     base: Path,
@@ -1559,7 +1559,7 @@ fn join_in_with_flavor(
     if est_cap == 0 {
         return Path { bytes: empty_u8_slice() };
     }
-    var acc = PathBuf.in_arena(arena, cap: est_cap);
+    var acc = PathBuf.in_arena(arena, cap=est_cap);
     assign_normalized_raw_with_flavor(&mut acc, base.bytes, flavor);
     var seg_i: usize = 0;
     while seg_i < segments.len() {
@@ -1692,7 +1692,7 @@ fn join_beneath_with_flavor(base: Path, subpath: Path, flavor: PathFlavor, /): P
 
 // ------------- Lexical Normalization & Relativize -------------
 /| Purely lexical `.` / `..` and separator normalization under `flavor` in `O(|path|)` with `0` auxiliary `Vec` allocations.
-@expect(unused-pkg-visibility, reason: "used by cross-OS flavor verification tests")
+@expect(unused-pkg-visibility, reason="used by cross-OS flavor verification tests")
 pub(pkg) fn normalize_lexical_with_flavor(path: Path, flavor: PathFlavor, /): PathBuf {
     let raw: &[u8] = path.bytes;
     if raw.is_empty() {
@@ -2113,7 +2113,7 @@ fn u16_ascii_upper(code_unit: u16, /): u16 =>
     if code_unit >= 0x0061_u16 and code_unit <= 0x007A_u16 => code_unit & ~0x0020_u16 else code_unit;
 
 /| Returns `true` if UTF-16 path segment `comp` matches a Windows DOS reserved device stem.
-@expect(unused-pkg-visibility, reason: "used by cross-OS WTF-16 verification tests")
+@expect(unused-pkg-visibility, reason="used by cross-OS WTF-16 verification tests")
 pub(pkg) fn is_dos_reserved_wtf16(comp: &[u16], /): bool {
     var ascii_buf: [u8; 16] = [0_u8; 16];
     var out_len: usize = 0;
@@ -2270,7 +2270,7 @@ fn next_utf8_or_wtf8_chunk(bytes: &[u8], pos: usize, /): (usize, usize) {
 }
 
 /| Converts `bytes` to valid UTF-8 in `arena` (borrowing directly in `0` bytes when valid UTF-8 and no `\` rewrite is needed).
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque])
 fn lossy_utf8_in_arena(arena: &mut Arena, bytes: &[u8], slash_backslash: bool, /): str {
     let src_len: usize = bytes.len();
     if src_len == 0 {
@@ -2572,8 +2572,8 @@ fn wtf8_len_for_wtf16(wtf16: &[u16], /): usize {
 }
 
 /| Transcodes `wtf16` (including unpaired UTF-16 surrogates) into canonical WTF-8 inside `out_wtf8`, returning bytes written.
-@expect(unused-pkg-visibility, reason: "used by cross-OS WTF-16 verification tests")
-@std_cap_boundary(clears: [unsafe_op])
+@expect(unused-pkg-visibility, reason="used by cross-OS WTF-16 verification tests")
+@std_cap_boundary(clears=[unsafe_op])
 pub(pkg) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize {
     let total: usize = wtf16.len();
     let cap: usize = out_wtf8.len();
@@ -2640,7 +2640,7 @@ pub(pkg) fn decode_wtf16_to_wtf8(wtf16: &[u16], out_wtf8: &mut [u8], /): usize {
 }
 
 /| Decodes UTF-16/WTF-16 `wtf16` directly into an owned 24-byte SSO [PathBuf] (`0` heap allocs when `<= 23` WTF-8 bytes).
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 pub(pkg) fn decode_wtf16_to_path_buf(wtf16: &[u16], /): PathBuf {
     let needed: usize = wtf8_len_for_wtf16(wtf16);
     if needed == 0 {
@@ -2671,7 +2671,7 @@ pub(pkg) fn decode_wtf16_to_path_buf(wtf16: &[u16], /): PathBuf {
 }
 
 /| Decodes UTF-16/WTF-16 `wtf16` directly into `arena`, returning a borrowed [Path].
-@std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+@std_cap_boundary(clears=[unsafe_op, indirect_opaque])
 pub(pkg) fn decode_wtf16_in_arena(arena: &mut Arena, wtf16: &[u16], /): Path {
     let needed: usize = wtf8_len_for_wtf16(wtf16);
     if needed == 0 {
@@ -3190,18 +3190,21 @@ fn is_glob_root_anchor_compatible(
     /,
 ): bool {
     let raw: &[u8] = candidate.bytes;
-    var cand_is_rooted: bool = not raw.is_empty() and byte_at(raw, 0) == b'/';
-    @cfg(target.os == "windows")
-    {
-        if not cand_is_rooted and not raw.is_empty() {
-            cand_is_rooted = byte_at(raw, 0) == b'\\'
+    let cand_is_rooted: bool = not raw.is_empty()
+        and (
+            byte_at(raw, 0) == b'/'
                 or (
-                    raw.len() >= 2
-                        and byte_at(raw, 1) == b':'
-                        and byte_at(raw, 0).is_ascii_alphabetic()
-                );
-        }
-    }
+                    @cfg(target.os == "windows")
+                        and (
+                            byte_at(raw, 0) == b'\\'
+                                or (
+                                    raw.len() >= 2
+                                        and byte_at(raw, 1) == b':'
+                                        and byte_at(raw, 0).is_ascii_alphabetic()
+                                )
+                        )
+                )
+        );
     if pat_is_rooted {
         return cand_is_rooted;
     }
@@ -3235,7 +3238,7 @@ fn can_descend_glob_dir_cursors(pat: &[u8], rel_dir: &[u8], ignore_case: bool, /
 /|
 /| : S: Input path source type (`str`, `&[u8]`, [Path], or `&PathBuf`).
 /| : source: Borrowed UTF-8 string, raw OS byte slice, [Path], or `&PathBuf`.
-/| => Zero-copy [Path] view over `source`.
+/| = Zero-copy [Path] view over `source`.
 @constructor @no_alloc @no_panic @must_use
 pub fn Path[S: str | &[u8] | Path | &PathBuf](source: S, /): Path =>
     Path { bytes: trim_trailing_non_root_seps(source.as_bytes(), ACTIVE_FLAVOR) };
@@ -3262,7 +3265,7 @@ pub(pkg) fn push_algebraic(buf: &mut PathBuf, rhs: Path, /) {
 impl Path {
     /| Returns the underlying raw OS/WTF-8 bytes of `self` in `O(1)`.
     /|
-    /| => Borrowed byte slice without copying.
+    /| = Borrowed byte slice without copying.
     @no_alloc @no_panic @must_use
     pub fn as_os_bytes(self): &[u8] => self.bytes;
 
@@ -3276,7 +3279,7 @@ impl Path {
 
     /| Views `self` as a valid UTF-8 `str` slice without allocating.
     /|
-    /| => Validated UTF-8 string view.
+    /| = Validated UTF-8 string view.
     /| ? `self` contains non-UTF-8 POSIX bytes or unpaired Windows WTF-8 surrogates.
     @no_alloc @no_panic @must_use
     pub fn as_str(self): str? => bytes_to_str_opt(self.bytes);
@@ -3284,7 +3287,7 @@ impl Path {
     /| Converts `self` to valid UTF-8 inside `arena`, replacing ill-formed bytes with `U+FFFD`.
     /|
     /| : arena: Destination arena used only when replacement characters are needed.
-    /| => Borrowed UTF-8 string (slices `self` directly in `0` bytes when already valid UTF-8).
+    /| = Borrowed UTF-8 string (slices `self` directly in `0` bytes when already valid UTF-8).
     @must_use
     pub fn to_str_lossy_in(self, arena: &mut Arena, /): str =>
         lossy_utf8_in_arena(arena, self.bytes, false);
@@ -3292,7 +3295,7 @@ impl Path {
     /| Converts separators to POSIX `/` inside `arena` (`0`-alloc borrow on POSIX and WASI).
     /|
     /| : arena: Destination arena used on Windows when `\` separators must be rewritten.
-    /| => Forward-slash normalized UTF-8 path string for lockfiles, URLs, and DWARF metadata.
+    /| = Forward-slash normalized UTF-8 path string for lockfiles, URLs, and DWARF metadata.
     /| ? `self` is not valid UTF-8.
     @must_use
     pub fn to_posix_in(self, arena: &mut Arena, /): str? =>
@@ -3317,7 +3320,7 @@ impl Path {
 
     /| Returns the parent directory slice without allocating.
     /|
-    /| => Parent [Path] (`""` for single-segment relative paths such as `"foo.cx"`).
+    /| = Parent [Path] (`""` for single-segment relative paths such as `"foo.cx"`).
     /| ? `self` is empty, `.`, or terminates at a root or prefix (`"/"`, `"C:\\"`).
     @no_alloc @no_panic @must_use
     pub fn parent(self): Path? => parent_with_flavor(self, ACTIVE_FLAVOR);
@@ -3383,15 +3386,14 @@ impl Path {
     /| : arena: Destination bump arena receiving the relativized path bytes.
     /| : base: Anchor path against which `self` is relativized.
     /| : walk_up: When `true`, climbs shared ancestors with `..`.
-    /| => Relativized borrowed [Path] inside `arena`.
+    /| = Relativized borrowed [Path] inside `arena`.
     /| ? `self` is not under `base` (when `walk_up` is `false`) or roots/drives cannot be bridged.
     @must_use
     pub fn relative_to_in(
         self,
         arena: &mut Arena,
         base: Path,
-        /,
-        *,
+        /, *,
         walk_up: bool = false,
     ): Path? {
         let rel_buf: PathBuf = relative_to_with_flavor(
@@ -3453,7 +3455,7 @@ impl Path | PathBuf {
     /|
     /| : base: Anchor path against which `self` is relativized.
     /| : walk_up: When `true`, climbs shared ancestors with `..` (`.None` across distinct roots or drives).
-    /| => Relativized [PathBuf].
+    /| = Relativized [PathBuf].
     /| ? `self` is not under `base` (when `walk_up` is `false`) or roots/drives cannot be bridged.
     @must_use
     pub fn relative_to(&self, base: Path, /, *, walk_up: bool = false): PathBuf? =>
@@ -3468,7 +3470,7 @@ impl Path | PathBuf {
     /|
     /| : S: Untrusted input path slice type (`str` or [Path]).
     /| : subpath: Untrusted relative path from network, archive, or user input (`CWE-22` guard).
-    /| => Lexically normalized [PathBuf] guaranteed to stay within `self`.
+    /| = Lexically normalized [PathBuf] guaranteed to stay within `self`.
     /| ? `subpath` is rooted, prefixed, contains `NUL`/illegal bytes, names a DOS device, or climbs above `self` via `..`.
     @must_use
     pub fn join_beneath[S: str | Path](&self, subpath: S, /): PathBuf? =>
@@ -3503,7 +3505,7 @@ impl Path | PathBuf {
     /|
     /| : pattern: Portable `/`-separated glob pattern (`**` crosses directory boundaries).
     /| : ignore_ascii_case: Enables ASCII case-insensitive matching when `true`.
-    /| => `true` if the entire path matches `pattern` (`false` if `pattern` is malformed).
+    /| = `true` if the entire path matches `pattern` (`false` if `pattern` is malformed).
     @no_alloc @no_panic @must_use
     pub fn matches_glob(&self, pattern: str, /, *, ignore_ascii_case: bool = false): bool {
         let view: Path = self.as_path();
@@ -3544,7 +3546,7 @@ impl Path | PathBuf {
     pub fn to_path_buf(&self): PathBuf => path_buf_from_slice(self.as_path().bytes);
 
     /| Copies `self` into a [PathBuf] backed by `arena` (`0`-instruction drop on scope exit).
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque]) @must_use
     pub fn to_path_buf_in(&self, arena: &mut Arena, /): PathBuf {
         let view: Path = self.as_path();
         let init_len: usize = view.bytes.len();
@@ -3561,7 +3563,7 @@ impl Path | PathBuf {
                 @memcpy(raw_buf as *mut opaque, view.bytes.as_ptr() as *opaque, init_len);
             }
         }
-        var out = PathBuf { raw_bytes: [0_u8; 24] };
+        var out = PathBuf { raw_bytes: [0_u8; _] };
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
@@ -3584,7 +3586,7 @@ impl PathBuf {
 
     /| Constructs an empty inline [PathBuf] in `0` allocations.
     @no_alloc @no_panic @must_use
-    pub fn new(): PathBuf => PathBuf { raw_bytes: [0_u8; 24] };
+    pub fn new(): PathBuf => PathBuf { raw_bytes: [0_u8; _] };
 
     /| Constructs a [PathBuf] copying `source` (inline when `<= 23` bytes).
     @must_use
@@ -3592,14 +3594,14 @@ impl PathBuf {
         path_buf_from_slice(source.as_bytes());
 
     /| Transfers ownership of `text` ([String]) into [PathBuf] in `O(1)` without copying heap/arena/static storage.
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque]) @must_use
     pub fn from_string(text: own String, /): PathBuf {
         if text.is_inline() {
             return path_buf_from_slice(text.as_bytes());
         }
         if text.capacity() == 0 and not text.is_empty() {
             let static_bytes: &[u8] = text.as_bytes();
-            var static_out = PathBuf { raw_bytes: [0_u8; 24] };
+            var static_out = PathBuf { raw_bytes: [0_u8; _] };
             unsafe {
                 @ptr_write(
                     (&raw mut static_out.raw_bytes).cast[HeapRepr](),
@@ -3618,7 +3620,7 @@ impl PathBuf {
             if not alloc.is_arena_or_static() {
                 return PathBuf.new();
             }
-            var arena_empty = PathBuf { raw_bytes: [0_u8; 24] };
+            var arena_empty = PathBuf { raw_bytes: [0_u8; _] };
             unsafe {
                 @ptr_write(
                     (&raw mut arena_empty.raw_bytes).cast[HeapRepr](),
@@ -3643,7 +3645,7 @@ impl PathBuf {
             }
             return copied;
         }
-        var out = PathBuf { raw_bytes: [0_u8; 24] };
+        var out = PathBuf { raw_bytes: [0_u8; _] };
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
@@ -3659,7 +3661,7 @@ impl PathBuf {
     }
 
     /| Constructs an arena-backed [PathBuf] with pre-reserved byte capacity (`0`-instruction [TrivialDrop]).
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque]) @must_use
     pub fn in_arena(arena: &mut Arena, /, *, cap: usize = 64_usize): PathBuf {
         if cap > (PATH_CAP_MASK_U32 as usize) {
             panic("PathBuf.in_arena exceeds 2 GiB PathBuf max");
@@ -3672,7 +3674,7 @@ impl PathBuf {
                 panic("PathBuf.in_arena out of memory");
             }
         };
-        var out = PathBuf { raw_bytes: [0_u8; 24] };
+        var out = PathBuf { raw_bytes: [0_u8; _] };
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
@@ -3688,7 +3690,7 @@ impl PathBuf {
     }
 
     /| Constructs a [PathBuf] with at least `cap` reserved bytes (staying inline when `cap <= 23`).
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque]) @must_use
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque]) @must_use
     pub fn with_capacity(cap: usize, /): PathBuf {
         if cap <= PATH_INLINE_CAP {
             return PathBuf.new();
@@ -3700,7 +3702,7 @@ impl PathBuf {
         let ptr: *mut u8 = target_alloc.alloc(Layout { size: cap, alignment: 1 }) catch {
             panic("PathBuf.with_capacity out of memory");
         };
-        var out = PathBuf { raw_bytes: [0_u8; 24] };
+        var out = PathBuf { raw_bytes: [0_u8; _] };
         unsafe {
             @ptr_write(
                 (&raw mut out.raw_bytes).cast[HeapRepr](),
@@ -3719,7 +3721,7 @@ impl PathBuf {
     fn is_inline_repr(&self): bool => (self.raw_bytes[23] & PATH_HEAP_FLAG_U8) == 0_u8;
 
     /| Ensures non-inline `HeapRepr` with mutable capacity `>= required_len`, preserving `arena` handles.
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque])
     fn reserve_non_inline(&mut self, required_len: usize, /): unit!AllocError {
         if required_len > (PATH_CAP_MASK_U32 as usize) {
             return .Err(.OutOfMemory);
@@ -3802,7 +3804,7 @@ impl PathBuf {
         Path { bytes: trim_trailing_non_root_seps(self.as_os_bytes(), ACTIVE_FLAVOR) };
 
     /| Borrows the raw OS/WTF-8 byte slice of `self` in `O(1)`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @must_use
     pub fn as_os_bytes(&self): &[u8] {
         let tag_byte: u8 = self.raw_bytes[23];
         if (tag_byte & PATH_HEAP_FLAG_U8) == 0_u8 {
@@ -3893,10 +3895,9 @@ impl PathBuf {
         &self,
         arena: &mut Arena,
         base: Path,
-        /,
-        *,
+        /, *,
         walk_up: bool = false,
-    ): Path? => self.as_path().relative_to_in(arena, base, walk_up: walk_up);
+    ): Path? => self.as_path().relative_to_in(arena, base, walk_up=);
 
     /| Joins `segments` onto `self` directly inside `arena` with zero general-heap traffic.
     @must_use
@@ -3914,7 +3915,7 @@ impl PathBuf {
         self.as_path().normalize_lexical_in(arena);
 
     /| Returns the initialized path byte length of `self`.
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @must_use
     pub fn len(&self): usize {
         let tag_byte: u8 = self.raw_bytes[23];
         if (tag_byte & PATH_HEAP_FLAG_U8) == 0_u8 {
@@ -3931,7 +3932,7 @@ impl PathBuf {
     pub fn is_empty(&self): bool => self.len() == 0;
 
     /| Returns the byte capacity of `self` (`23` when inline, `0` for `.rodata`, or heap/arena capacity).
-    @std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @must_use
+    @std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @must_use
     pub fn capacity(&self): usize {
         if self.is_inline_repr() {
             return PATH_INLINE_CAP;
@@ -3993,7 +3994,7 @@ impl PathBuf {
     pub fn pop(&mut self): bool => pop_with_flavor(self, ACTIVE_FLAVOR);
 
     /| Clears `self` to an empty path while retaining any heap/arena capacity.
-    @std_cap_boundary(clears: [unsafe_op]) @no_alloc @no_panic
+    @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn clear(&mut self) {
         if self.is_inline_repr() {
             self.raw_bytes[23] = 0_u8;
@@ -4009,7 +4010,7 @@ impl PathBuf {
     }
 
     /| Consumes `self` into `Vec[u8]` (`O(1)` zero-copy ownership transfer when heap/arena-backed).
-    @std_cap_boundary(clears: [unsafe_op]) @must_use
+    @std_cap_boundary(clears=[unsafe_op]) @must_use
     pub fn into_bytes(own self): Vec[u8] {
         if self.is_inline_repr() {
             let inline_len = self.raw_bytes[23] as usize;
@@ -4042,7 +4043,7 @@ impl PathBuf {
     }
 
     /| Validates `self` as UTF-8 and transfers ownership into [String] in `O(1)`, or returns `.Err(own self)` intact.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn into_string(own self): String!PathBuf {
         let view_bytes: &[u8] = self.as_os_bytes();
         if not is_valid_utf8(view_bytes) {
@@ -4080,7 +4081,7 @@ impl CompiledGlob {
     pub const MAX_INLINE_BYTES: usize = 40_usize;
 
     /| Borrows the active normalized pattern byte slice from either `inline_buf` or `pattern_ref`.
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     fn pattern_bytes(&self): &[u8] {
         if (self.flags & GLOB_FLAG_INLINE) != 0_u16 {
             let inline_len = (self.flags >> 8_u16) as usize;
@@ -4097,7 +4098,7 @@ impl CompiledGlob {
     /|
     /| : pattern: Portable `/`-separated glob expression.
     /| : ignore_ascii_case: Enables ASCII case-insensitive matching when `true`.
-    /| => Validated [CompiledGlob] descriptor.
+    /| = Validated [CompiledGlob] descriptor.
     /| ! PatternTooLong: `pattern` is empty or exceeds `40` normalized bytes (use [CompiledGlob.compile_in]).
     /| ! InteriorNul: `pattern` contains a `0x00` byte.
     /| ! MalformedGlobstar: `**` is adjacent to non-separator bytes inside a segment.
@@ -4133,23 +4134,22 @@ impl CompiledGlob {
     /| : arena: Destination bump arena used only when normalized pattern exceeds `40` bytes.
     /| : pattern: Portable `/`-separated glob expression.
     /| : ignore_ascii_case: Enables ASCII case-insensitive matching when `true`.
-    /| => Validated [CompiledGlob] descriptor.
+    /| = Validated [CompiledGlob] descriptor.
     /| ! PatternTooLong: `pattern` is empty or exceeds `65_534` normalized segments.
     /| ! InteriorNul: `pattern` contains a `0x00` byte.
     /| ! MalformedGlobstar: `**` is adjacent to non-separator bytes inside a segment.
-    @std_cap_boundary(clears: [unsafe_op, indirect_opaque])
+    @std_cap_boundary(clears=[unsafe_op, indirect_opaque])
     pub fn compile_in(
         arena: &mut Arena,
         pattern: str,
-        /,
-        *,
+        /, *,
         ignore_ascii_case: bool = false,
     ): CompiledGlob!GlobError {
         let raw_pat: &[u8] = pattern.as_bytes();
         var dummy_buf: [u8; 0] = [];
         let meta: GlobCompileMeta = analyze_and_normalize_glob(raw_pat, &mut dummy_buf, false)?;
         if meta.norm_len <= GLOB_INLINE_CAP {
-            return CompiledGlob.compile(pattern, ignore_ascii_case: ignore_ascii_case);
+            return CompiledGlob.compile(pattern, ignore_ascii_case=);
         }
         let dst_ptr: *mut u8 = arena
             .as_handle()
@@ -4168,7 +4168,7 @@ impl CompiledGlob {
                 pattern_ref: unsafe {
                     @slice_from_raw_parts(dst_ptr as *u8, meta.norm_len)
                 },
-                inline_buf: [0_u8; 40],
+                inline_buf: [0_u8; _],
                 literal_prefix_len: meta.literal_prefix_len,
                 segment_count: meta.segment_count,
                 first_globstar_seg: meta.first_globstar_seg,
@@ -4181,8 +4181,7 @@ impl CompiledGlob {
     pub(pkg) fn compile_into_vec(
         pattern: str,
         out_norm: &mut ByteVec,
-        /,
-        *,
+        /, *,
         ignore_ascii_case: bool = false,
     ): CompiledGlob!GlobError {
         out_norm.clear();
@@ -4190,7 +4189,7 @@ impl CompiledGlob {
         var dummy_buf: [u8; 0] = [];
         let meta: GlobCompileMeta = analyze_and_normalize_glob(raw_pat, &mut dummy_buf, false)?;
         if meta.norm_len <= GLOB_INLINE_CAP {
-            return CompiledGlob.compile(pattern, ignore_ascii_case: ignore_ascii_case);
+            return CompiledGlob.compile(pattern, ignore_ascii_case=);
         }
         out_norm.reserve(meta.norm_len);
         var zero_i = 0_usize;
@@ -4205,7 +4204,7 @@ impl CompiledGlob {
         return .Ok(
             CompiledGlob {
                 pattern_ref: empty_u8_slice(),
-                inline_buf: [0_u8; 40],
+                inline_buf: [0_u8; _],
                 literal_prefix_len: meta.literal_prefix_len,
                 segment_count: meta.segment_count,
                 first_globstar_seg: meta.first_globstar_seg,
@@ -4437,7 +4436,7 @@ impl Equatable for CompiledGlob {
 
 impl Display for GlobError {
     /| Formats [GlobError] as a concise human-readable diagnostic message.
-    @std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+    @std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let msg: &[u8] = match self.* {
             .PatternTooLong => b"glob pattern is empty or exceeds inline byte capacity",
@@ -4525,7 +4524,7 @@ impl Hash for Path {
 
 impl Display for Path {
     /| Streams `self` into `out` (fast-pathing valid UTF-8 and replacing unpaired WTF-8 / invalid bytes with `U+FFFD`).
-    @std_cap_boundary(clears: [alloc, indirect_opaque]) @no_alloc
+    @std_cap_boundary(clears=[alloc, indirect_opaque]) @no_alloc
     pub fn fmt(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         let raw: &[u8] = self.*.bytes;
         if is_valid_utf8(raw) {
@@ -4549,7 +4548,7 @@ impl Display for Path {
 
 impl Debug for Path {
     /| Formats `self` as a quoted debug path literal, escaping controls, quotes, backslashes, and non-UTF-8 bytes as `\xHH`.
-    @std_cap_boundary(clears: [unsafe_op, alloc, indirect_opaque]) @no_alloc
+    @std_cap_boundary(clears=[unsafe_op, alloc, indirect_opaque]) @no_alloc
     pub fn fmt_debug(&self, out: &mut FmtWriter, spec: FmtSpec, /): unit!FmtError {
         _ = spec;
         out.write_bytes(b"\"")?;
@@ -4600,7 +4599,7 @@ impl Debug for Path {
 
 impl AutoDrop for PathBuf {
     /| Frees general-heap [PathBuf] buffers (`0` ops when inline SSO, `StaticRoData`, or `BumpArenaNoFree`).
-    @std_cap_boundary(clears: [unsafe_op, alloc, may_panic, indirect_opaque])
+    @std_cap_boundary(clears=[unsafe_op, alloc, may_panic, indirect_opaque])
     @inline @no_alloc @no_panic
     pub fn drop(&mut self) {
         if (self.raw_bytes[23] & PATH_HEAP_FLAG_U8) != 0_u8 {
@@ -4624,7 +4623,7 @@ impl Default for PathBuf {
 
 impl Clone for PathBuf {
     /| Clones `self` (`0` heap allocs when `len() <= 23` or `StaticRoData`).
-    @std_cap_boundary(clears: [unsafe_op])
+    @std_cap_boundary(clears=[unsafe_op])
     pub fn clone(&self): PathBuf {
         if self.is_inline_repr() {
             return PathBuf { raw_bytes: self.raw_bytes };
@@ -5176,7 +5175,7 @@ test "Russ Cox two-level linear-time glob, >70-deep paths, UTF-8 classes, and su
     assert(glob_exact.can_descend_dir(Path("src/mir")));
     assert(not glob_exact.can_descend_dir(Path("src/mir/sub")));
 
-    let glob_leaf: CompiledGlob = CompiledGlob.compile("*.CX", ignore_ascii_case: true) catch {
+    let glob_leaf: CompiledGlob = CompiledGlob.compile("*.CX", ignore_ascii_case=true) catch {
         panic("compile *.CX failed");
     };
     assert(glob_leaf.literal_prefix() == Path(""));

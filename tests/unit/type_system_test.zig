@@ -586,7 +586,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
             "    let fallback = opt orelse 10;\n" ++
             "    if (len_val := slice.len()) >= 2 {\n" ++
             "        let last_elem = slice[$-1];\n" ++
-            "        return add_scaled(fallback + last_elem, bias: len_val as% i32);\n" ++
+            "        return add_scaled(fallback + last_elem, bias=len_val as% i32);\n" ++
             "    }\n" ++
             "    return fallback;\n" ++
             "}\n";
@@ -623,7 +623,7 @@ test "test_type_system_maranget_exhaustiveness_e0415_w0401_and_incremental_query
         const e0419_src =
             "pub fn pair_sum(left: i32, right: i32): i32 => left + right;\n" ++
             "pub fn bad_call(): i32 {\n" ++
-            "    return pair_sum(left: 1, 2);\n" ++
+            "    return pair_sum(left=1, 2);\n" ++
             "}\n";
         var e0419_res = try runFullTypecheck(std.testing.allocator, e0419_src);
         defer e0419_res.deinit();
@@ -873,7 +873,7 @@ test "test_type_system_overload_named_defaults_generic_default_subst_and_tuple_v
         "    return bonus;\n" ++
         "}\n" ++
         "pub fn caller(): i32 {\n" ++
-        "    return format_metric(scale: 3, val: 4) + format_metric(tag: \"ok\");\n" ++
+        "    return format_metric(scale=3, val=4) + format_metric(tag=\"ok\");\n" ++
         "}\n";
     _ = try db.setInput(file_id, overload_src, .low);
     const caller_def = DefId.init(file_id, 2);
@@ -899,10 +899,10 @@ test "test_type_system_overload_named_defaults_generic_default_subst_and_tuple_v
 
     // [3] Tuple-variant constructors reject bogus `.named_arg` labels with `E0419`:
     const tuple_variant_cases = [_][]const u8{
-        "pub fn bad_ctx_some(): i32? => .Some(fake: 5);\n",
-        "pub fn bad_qual_some(): i32? => Option[i32].Some(fake: 5);\n",
+        "pub fn bad_ctx_some(): i32? => .Some(fake=5);\n",
+        "pub fn bad_qual_some(): i32? => Option[i32].Some(fake=5);\n",
         "pub enum Boxed { Item(i32) }\n" ++
-            "pub fn bad_enum_ctor(): Boxed => Boxed.Item(fake: 5);\n",
+            "pub fn bad_enum_ctor(): Boxed => Boxed.Item(fake=5);\n",
     };
     for (tuple_variant_cases) |bad_ctor_src| {
         var ctor_res = try runFullTypecheck(std.testing.allocator, bad_ctor_src);
@@ -1100,7 +1100,7 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "    grid[0, 1] = 9;\n" ++
         "    let moved_grid = Grid2 { ..own grid };\n" ++
         "    let panel_sum = render_panel() { add_row(5); };\n" ++
-        "    let port_num = dial(\"corex.dev\", is_tls: false);\n" ++
+        "    let port_num = dial(\"corex.dev\", is_tls=false);\n" ++
         "    let step_val = parse_sugar()?;\n" ++
         "    let loc_line = trace_loc();\n" ++
         "    let msg: FmtArgs = f\"v={step_val=:#04x}\";\n" ++
@@ -1160,7 +1160,7 @@ test "test_type_system_dr22_positive_features_and_e0420_through_e0437_diagnostic
         "pub fn bad_default_order(opt_x: i32 = 1, req_y: i32): i32 => opt_x + req_y;\n" ++
         "pub fn zoned(pos_only: i32, /, *, kw_only: i32): i32 => pos_only + kw_only;\n" ++
         "pub fn bad_zone_calls(): i32 {\n" ++
-        "    return zoned(pos_only: 1, kw_only: 2) + zoned(1, 2);\n" ++
+        "    return zoned(pos_only=1, kw_only=2) + zoned(1, 2);\n" ++
         "}\n";
     var res_b = try runFullTypecheck(std.testing.allocator, e0426_to_e0430_src);
     defer res_b.deinit();
@@ -1362,7 +1362,7 @@ test "test_type_system_dr23_five_tier_discard_lattice_e0439_and_foreign_scalar_e
 test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inline_if" {
     // [1] Positive `.CacheLine` (`64` vs `128`), packed raw pointer vs aligned borrow, `f"…"`, and `if … => … else …`:
     const valid_dr24_src =
-        \\@repr(C, packed: true, align: .CacheLine, zero_pad: true)
+        \\@repr(C, packed=true, align=.CacheLine, zero_pad=true)
         \\pub struct CachePackedHeader {
         \\    pub aligned_first: u64,
         \\    pub tag: u8,
@@ -1419,19 +1419,19 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
 
     // [2] Negative `E0440` (invalid `@repr`/`@link`/`@inline`), `E0441` (misaligned `&s.field`), `W0120`, and `W0333`:
     const neg_dr24_src =
-        \\@repr(packed: true)
+        \\@repr(packed=true)
         \\pub struct PackedWithoutC {
         \\    pub flag: u8,
         \\    pub word: u32,
         \\}
         \\
-        \\@repr(C, packed: 4, align: 2)
+        \\@repr(C, packed=4, align=2)
         \\pub struct AlignBelowCap {
         \\    pub flag: u8,
         \\    pub word: u32,
         \\}
         \\
-        \\@repr(C, align: .cache_line)
+        \\@repr(C, align=.cache_line)
         \\pub struct WrongCaseCacheLine {
         \\    pub word: u64,
         \\}
@@ -1442,7 +1442,7 @@ test "test_type_system_dr24_repr_e0440_packed_borrow_e0441_w0120_w0333_and_inlin
         \\@inline(bogus)
         \\pub fn invalid_inline_mode(): u32 => 1;
         \\
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct PackedPacket {
         \\    pub tag: u8,
         \\    pub payload_word: u32,
@@ -1532,13 +1532,13 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    }
         \\}
         \\
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct AlignedBytesPacket {
         \\    pub tag: u8,
         \\    pub bytes: [u8; 4],
         \\}
         \\
-        \\@repr(C, packed: 2)
+        \\@repr(C, packed=2)
         \\pub struct Packed2Halfs {
         \\    pub tag: u16,
         \\    pub halfs: [u16; 2],
@@ -1656,7 +1656,7 @@ test "test_type_system_dr24_fhash_multi_hole_packed_slice_subscript_transparent_
         \\    }
         \\}
         \\
-        \\@repr(C, packed: true)
+        \\@repr(C, packed=true)
         \\pub struct MisalignedPacket {
         \\    pub tag: u8,
         \\    pub words: [u32; 4],
@@ -2204,14 +2204,14 @@ test "test_phase114b_adr26_std08_sw033_and_sw035_reflection_intrinsics_slices_an
 
     // `@attribute_schema` `T -> .Some(val)` lifting passes cleanly, while explicit `.Some(val)` emits `W0212`:
     const attr_lift_src =
-        \\@attribute_schema(targets: .Field)
+        \\@attribute_schema(targets=.Field)
         \\pub struct column {
         \\    pub rename: str? = .None,
         \\}
         \\pub struct Row {
-        \\    @column(rename: "user_id")
+        \\    @column(rename="user_id")
         \\    pub lifted_ok: u64,
-        \\    @column(rename: .Some("legacy_id"))
+        \\    @column(rename=.Some("legacy_id"))
         \\    pub explicit_some: u64,
         \\}
     ;

@@ -134,9 +134,9 @@ const FUZZ_STD09_SRC =
     \\        }
     \\        let pat_str: str = pat_buf.as_str();
     \\
-    \\        match CompiledGlob.compile_in(&mut arena, pat_str, ignore_ascii_case: ignore_case) {
+    \\        match CompiledGlob.compile_in(&mut arena, pat_str, ignore_ascii_case=ignore_case) {
     \\            .Err(_) => {
-    \\                if Path("src/main.cx").matches_glob(pat_str, ignore_ascii_case: ignore_case) {
+    \\                if Path("src/main.cx").matches_glob(pat_str, ignore_ascii_case=ignore_case) {
     \\                    return false;
     \\                }
     \\            },
@@ -169,7 +169,7 @@ const FUZZ_STD09_SRC =
     \\
     \\                    let cand_path = Path(full_cand.as_str());
     \\                    let matched: bool = glob_desc.is_match(cand_path);
-    \\                    if matched != cand_path.matches_glob(pat_str, ignore_ascii_case: ignore_case) {
+    \\                    if matched != cand_path.matches_glob(pat_str, ignore_ascii_case=ignore_case) {
     \\                        return false;
     \\                    }
     \\
@@ -274,10 +274,10 @@ const FUZZ_STD09_SRC =
     \\        var writer: Writer = sw.as_writer();
     \\        let raw_view: &[u8] = &raw_bytes;
     \\        let input_slice: &[u8] = raw_view.get_range(0_usize, raw_len) orelse b"";
-    \\        write_percent_encoded(&mut writer, input_slice, encode_set: set_mode, space_as_plus: use_plus)
+    \\        write_percent_encoded(&mut writer, input_slice, encode_set=set_mode, space_as_plus=use_plus)
     \\            catch return false;
     \\        let enc_str: str = from_utf8(sw.written()) catch return false;
-    \\        let dec_res = percent_decode_in(&mut arena, enc_str, plus_as_space: use_plus, reject_nul: true);
+    \\        let dec_res = percent_decode_in(&mut arena, enc_str, plus_as_space=use_plus, reject_nul=true);
     \\        if has_nul {
     \\            if dec_res != .Err(.InvalidPercentEscape) {
     \\                return false;
@@ -288,8 +288,8 @@ const FUZZ_STD09_SRC =
     \\        let dec_allow_nul = percent_decode_in(
     \\            &mut arena,
     \\            enc_str,
-    \\            plus_as_space: use_plus,
-    \\            reject_nul: false,
+    \\            plus_as_space=use_plus,
+    \\            reject_nul=false,
     \\        ) catch return false;
     \\        if dec_allow_nul != input_slice {
     \\            return false;
@@ -329,8 +329,8 @@ const FUZZ_STD09_SRC =
     \\
     \\        // [1] `Hex` round-trip:
     \\        let upper_mode: bool = (next_rng(rng) & 1_u64) != 0_u64;
-    \\        let hex_owned: String = Hex.encode(src_slice, upper: upper_mode);
-    \\        let hex_arena: str = Hex.encode_in(&mut arena, src_slice, upper: upper_mode);
+    \\        let hex_owned: String = Hex.encode(src_slice, upper=upper_mode);
+    \\        let hex_arena: str = Hex.encode_in(&mut arena, src_slice, upper=upper_mode);
     \\        if hex_owned.as_str() != hex_arena {
     \\            return false;
     \\        }
@@ -343,13 +343,13 @@ const FUZZ_STD09_SRC =
     \\
     \\        // [2] `Base64` 4-variant round-trip + §3.5 non-zero trailing pad-bit injection:
     \\        let var_mode: Base64Variant = variants.get_copy(iter % 4_usize) orelse .Standard;
-    \\        let b64_owned: String = Base64.encode(src_slice, variant: var_mode);
-    \\        let b64_arena: str = Base64.encode_in(&mut arena, src_slice, variant: var_mode);
+    \\        let b64_owned: String = Base64.encode(src_slice, variant=var_mode);
+    \\        let b64_arena: str = Base64.encode_in(&mut arena, src_slice, variant=var_mode);
     \\        if b64_owned.as_str() != b64_arena {
     \\            return false;
     \\        }
     \\        var b64_back: [u8; 80] = [0_u8; 80];
-    \\        let b64_n: usize = Base64.decode_into(b64_arena, &mut b64_back, variant: var_mode)
+    \\        let b64_n: usize = Base64.decode_into(b64_arena, &mut b64_back, variant=var_mode)
     \\            catch return false;
     \\        let b64_view1: &[u8] = &b64_back;
     \\        if b64_n != pay_len or (b64_view1.get_range(0_usize, pay_len) orelse b"") != src_slice {
@@ -386,15 +386,15 @@ const FUZZ_STD09_SRC =
     \\            let mut_view: &[u8] = &mut_b64;
     \\            let mutated_str: str = from_utf8(mut_view.get_range(0_usize, enc_len) orelse b"")
     \\                catch return false;
-    \\            if Base64.decode_into(mutated_str, &mut b64_back, variant: var_mode, strict_canonical: true)
+    \\            if Base64.decode_into(mutated_str, &mut b64_back, variant=var_mode, strict_canonical=true)
     \\                != .Err(.NonCanonicalPaddingBits) {
     \\                return false;
     \\            }
     \\            let perm_n: usize = Base64.decode_into(
     \\                mutated_str,
     \\                &mut b64_back,
-    \\                variant: var_mode,
-    \\                strict_canonical: false,
+    \\                variant=var_mode,
+    \\                strict_canonical=false,
     \\            ) catch return false;
     \\            let b64_view2: &[u8] = &b64_back;
     \\            if perm_n != pay_len or (b64_view2.get_range(0_usize, pay_len) orelse b"") != src_slice {
@@ -600,7 +600,7 @@ const FUZZ_STD09_SRC =
     \\        let old_s: &[u8] = old_view.get_range(0_usize, old_n) orelse b"";
     \\        let new_s: &[u8] = new_view.get_range(0_usize, new_n) orelse b"";
     \\
-    \\        let hist_ops = diff_slices_in(&mut arena, old_s, new_s, algorithm: DiffAlgorithm.Histogram);
+    \\        let hist_ops = diff_slices_in(&mut arena, old_s, new_s, algorithm=DiffAlgorithm.Histogram);
     \\        if verify_and_sum_diff_equal(hist_ops, old_s, new_s) is .None {
     \\            arena.release();
     \\            return false;
@@ -609,14 +609,14 @@ const FUZZ_STD09_SRC =
     \\            &mut arena,
     \\            old_s,
     \\            new_s,
-    \\            algorithm: DiffAlgorithm.Histogram,
-    \\            max_myers_d: 0_u16,
+    \\            algorithm=DiffAlgorithm.Histogram,
+    \\            max_myers_d=0_u16,
     \\        );
     \\        if verify_and_sum_diff_equal(zero_d_ops, old_s, new_s) is .None {
     \\            arena.release();
     \\            return false;
     \\        }
-    \\        let myers_ops = diff_slices_in(&mut arena, old_s, new_s, algorithm: DiffAlgorithm.MyersMinimal);
+    \\        let myers_ops = diff_slices_in(&mut arena, old_s, new_s, algorithm=DiffAlgorithm.MyersMinimal);
     \\        let myers_eq: u32 = verify_and_sum_diff_equal(myers_ops, old_s, new_s) orelse {
     \\            arena.release();
     \\            return false;

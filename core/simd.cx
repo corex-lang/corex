@@ -12,49 +12,49 @@
 pub type Simd[T, const N: usize] = [T; N];
 
 /| 128-bit 4-lane single-precision floating-point SIMD vector (`4 x f32`).
-@repr(C, align: 16)
+@repr(C, align=16)
 pub struct Vec4f32 {
     /| Contiguous 4-element `f32` lane array.
     pub lanes: [f32; 4],
 }
 
 /| 128-bit 2-lane double-precision floating-point SIMD vector (`2 x f64`).
-@repr(C, align: 16)
+@repr(C, align=16)
 pub struct Vec2f64 {
     /| Contiguous 2-element `f64` lane array.
     pub lanes: [f64; 2],
 }
 
 /| 128-bit 4-lane signed 32-bit integer SIMD vector (`4 x i32`).
-@repr(C, align: 16)
+@repr(C, align=16)
 pub struct Vec4i32 {
     /| Contiguous 4-element `i32` lane array.
     pub lanes: [i32; 4],
 }
 
 /| 256-bit 8-lane signed 32-bit integer SIMD vector (`8 x i32`).
-@repr(C, align: 32)
+@repr(C, align=32)
 pub struct Vec8i32 {
     /| Contiguous 8-element `i32` lane array.
     pub lanes: [i32; 8],
 }
 
 /| 128-bit 4-lane unsigned 32-bit word SIMD vector (`4 x u32`).
-@repr(C, align: 16)
+@repr(C, align=16)
 pub struct Vec4u32 {
     /| Contiguous 4-element `u32` lane array.
     pub lanes: [u32; 4],
 }
 
 /| 256-bit 8-lane unsigned 32-bit word SIMD vector (`8 x u32`).
-@repr(C, align: 32)
+@repr(C, align=32)
 pub struct Vec8u32 {
     /| Contiguous 8-element `u32` lane array.
     pub lanes: [u32; 8],
 }
 
 /| 128-bit 16-lane unsigned 8-bit byte SIMD vector (`16 x u8`).
-@repr(C, align: 16)
+@repr(C, align=16)
 pub struct Vec16u8 {
     /| Contiguous 16-element `u8` lane array.
     pub lanes: [u8; 16],
@@ -183,7 +183,7 @@ pub fn splat_u32x4(scalar_lane: u32): Simd[u32, 4] {
 }
 
 /| Loads 4 little-endian `u32` words from the leading 16 bytes of `bytes` (`[0; 4]` if `bytes.len() < 16`).
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn load_u32x4_le(bytes: &[u8]): Simd[u32, 4] {
     if bytes.len() < 16 {
         return [0_u32; 4];
@@ -194,7 +194,7 @@ pub fn load_u32x4_le(bytes: &[u8]): Simd[u32, 4] {
 }
 
 /| Stores 4 little-endian `u32` words from `vec_val` into the leading 16 bytes of `out_bytes` (no-op if `< 16`).
-@std_cap_boundary(clears: [unsafe_op]) @inline @no_alloc @no_panic @no_block
+@std_cap_boundary(clears=[unsafe_op]) @inline @no_alloc @no_panic @no_block
 pub fn store_u32x4_le(out_bytes: &mut [u8], vec_val: Simd[u32, 4]) {
     if out_bytes.len() < 16 {
         return;

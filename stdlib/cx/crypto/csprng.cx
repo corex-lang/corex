@@ -179,14 +179,17 @@ fn os_fill_platform(out: &mut [u8], /): unit!CryptoError {
 
 // ------------------------------------- PUBLIC API --------------------------------------
 /| Fills `out` via `context.reactor` `fill_rng` (`0` → ok, `-2` → OS fallback, else error) or OS CSPRNG.
-@std_cap_boundary(emits: [entropy], clears: [
-    ffi,
-    unsafe_op,
-    indirect_opaque,
-    alloc,
-    may_panic,
-    blocking_sync,
-])
+@std_cap_boundary(
+    emits=[entropy],
+    clears=[
+        ffi,
+        unsafe_op,
+        indirect_opaque,
+        alloc,
+        may_panic,
+        blocking_sync,
+    ],
+)
 @no_alloc @no_panic
 pub fn fill(out: &mut [u8], /): unit!CryptoError {
     let reactor_handle: Reactor = context.reactor;

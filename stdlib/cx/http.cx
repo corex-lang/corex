@@ -381,7 +381,7 @@ const FRAMING_CLOSE_DELIMITED: u8 = 3;
 // -------------------------------------- INTERNALS --------------------------------------
 // ---------------- Character Classes & Scanners ----------------
 /| Returns a canonical static zero-length `&[(str, str)]` slice with zero frame provenance.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn empty_extra_headers(): &[(str, str)] {
     return unsafe {
         @slice_from_raw_parts((*(str, str)).from_addr(8_usize), 0_usize)
@@ -389,7 +389,7 @@ fn empty_extra_headers(): &[(str, str)] {
 }
 
 /| Returns a canonical static zero-length `&[u8]` slice with zero frame provenance.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn empty_body_bytes(): &[u8] {
     return unsafe {
         @slice_from_raw_parts((*u8).from_addr(1_usize), 0_usize)
@@ -400,7 +400,7 @@ fn empty_body_bytes(): &[u8] {
 fn slice_addr(bytes: &[u8], /): usize => bytes.as_ptr().addr();
 
 /| Copies `src` into `dst_ptr[0..src.len()]` when `dst_ptr` is non-null and `src` is non-empty.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn copy_into_raw_bytes(dst_ptr: *mut u8, src: &[u8], /) {
     if dst_ptr.is_null() or src.is_empty() {
         return;
@@ -411,7 +411,7 @@ fn copy_into_raw_bytes(dst_ptr: *mut u8, src: &[u8], /) {
 }
 
 /| Safe immutable byte-slice projection from `(base_ptr, total_len)` without moving a `&mut [u8]`.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn raw_subslice_const(
     base_ptr: *u8,
     total_len: usize,
@@ -430,7 +430,7 @@ fn raw_subslice_const(
 }
 
 /| Safe byte-slice projection `bytes[start..end]` returning an empty `&[u8]` when out of bounds.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] {
     if start >= end_idx or end_idx > bytes.len() {
         return unsafe {
@@ -443,7 +443,7 @@ fn subslice_bytes(bytes: &[u8], start: usize, end_idx: usize, /): &[u8] {
 }
 
 /| Safe mutable byte-slice projection from `(base_ptr, total_len)` without moving a `&mut [u8]` binding.
-@std_cap_boundary(clears: [unsafe_op])
+@std_cap_boundary(clears=[unsafe_op])
 fn raw_subslice_mut(
     base_ptr: *mut u8,
     total_len: usize,
@@ -2172,7 +2172,7 @@ impl Response {
                 .read_timed(raw_subslice_mut(dst_ptr, dst_len, 0_usize, cap_len), idle_dur).await?;
             if read_n == 0_usize {
                 self.keep_alive = false;
-                return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
+                return .Err(.Io(IoError.from_kind(.UnexpectedEof, op=.Read)));
             }
             self.body_rem -= read_n as u64;
             if self.body_rem == 0_u64 {
@@ -2296,9 +2296,9 @@ impl Response {
             if exact_len <= MAX_DIRECT_BODY_PREALLOC_BYTES {
                 let out_ptr: *mut u8 = (
                     arena
-                        .try_alloc_slice[u8](exact_len, zeroed: false)
+                        .try_alloc_slice[u8](exact_len, zeroed=false)
                         catch {
-                            return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                            return .Err(.Io(IoError.from_kind(.OutOfMemory, op=.Read)));
                         }
                 )
                     .as_mut_ptr();
@@ -2307,7 +2307,7 @@ impl Response {
                     let got_n: usize = resp
                         .read_body_chunk(raw_subslice_mut(out_ptr, exact_len, filled, exact_len)).await?;
                     if got_n == 0_usize {
-                        return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
+                        return .Err(.Io(IoError.from_kind(.UnexpectedEof, op=.Read)));
                     }
                     filled += got_n;
                 }
@@ -2328,11 +2328,11 @@ impl Response {
             }
             if accum.capacity() == 0_usize and resp.framing_kind == FRAMING_CONTENT_LENGTH {
                 accum.try_reserve(MAX_DIRECT_BODY_PREALLOC_BYTES) catch {
-                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op=.Read)));
                 };
             }
             accum.try_reserve(got_n) catch {
-                return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                return .Err(.Io(IoError.from_kind(.OutOfMemory, op=.Read)));
             };
             accum.extend_from_slice(subslice_bytes(scratch.as_slice(), 0_usize, got_n));
         }
@@ -2342,9 +2342,9 @@ impl Response {
         let total_len: usize = accum.len();
         let out_ptr: *mut u8 = (
             arena
-                .try_alloc_slice[u8](total_len, zeroed: false)
+                .try_alloc_slice[u8](total_len, zeroed=false)
                 catch {
-                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op: .Read)));
+                    return .Err(.Io(IoError.from_kind(.OutOfMemory, op=.Read)));
                 }
         )
             .as_mut_ptr();
@@ -2438,8 +2438,8 @@ impl Client {
             .connect_host(
                 host,
                 port,
-                timeout: self.config.connect_timeout,
-                nodelay: true,
+                timeout=self.config.connect_timeout,
+                nodelay=true,
             ).await
             catch |io_err| return .Err(.Io(io_err));
 
@@ -2451,7 +2451,7 @@ impl Client {
                     alpn_http11: true,
                 };
                 let tls_conn: TlsClientStream = TlsClientStream
-                    .connect(own tcp_conn, host, &self.roots, config: tls_cfg).await
+                    .connect(own tcp_conn, host, &self.roots, config=tls_cfg).await
                     catch |tls_err| return .Err(.Tls(tls_err));
                 .Ok(.Tls(OwnPtr.new(own tls_conn)))
             },
@@ -2587,7 +2587,7 @@ impl Client {
                                 break ^interim_loop;
                             }
                             if cur_len == 0_usize {
-                                return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read)));
+                                return .Err(.Io(IoError.from_kind(.UnexpectedEof, op=.Read)));
                             }
                             return .Err(.MalformedStatusLine);
                         }
@@ -2616,7 +2616,7 @@ impl Client {
             (conn_slot, extracted_conn) = (extracted_conn, conn_slot);
             let final_conn: ActiveConn = match extracted_conn {
                 .Some(live_conn) => own live_conn,
-                .None => return .Err(.Io(IoError.from_kind(.UnexpectedEof, op: .Read))),
+                .None => return .Err(.Io(IoError.from_kind(.UnexpectedEof, op=.Read))),
             };
             return build_response_from_raw(
                 own final_conn,
@@ -2656,8 +2656,7 @@ impl Client {
         &mut self,
         method: Method,
         url: str,
-        /,
-        *,
+        /, *,
         extra_headers: &[(str, str)] = empty_extra_headers(),
         body: &[u8] = empty_body_bytes(),
     ): Response!HttpError {
@@ -2808,11 +2807,10 @@ impl Client {
     pub async fn get(
         &mut self,
         url: str,
-        /,
-        *,
+        /, *,
         extra_headers: &[(str, str)] = empty_extra_headers(),
     ): Response!HttpError {
-        return self.request(.Get, url, extra_headers: extra_headers, body: empty_body_bytes()).await;
+        return self.request(.Get, url, extra_headers=, body=empty_body_bytes()).await;
     }
 
     /| Buffers `GET url` (`<= max_bytes`), verifies `expected_blake3`, and writes to `out_sink` only on match.
@@ -2821,8 +2819,7 @@ impl Client {
         url: str,
         expected_blake3: &Digest256,
         out_sink: &mut Writer,
-        /,
-        *,
+        /, *,
         max_bytes: u64 = 268_435_456,
     ): u64!HttpError {
         let initial_resp: Response = self.get(url).await?;
@@ -2896,8 +2893,7 @@ impl Client {
         obao: &[u8],
         expected_root: &Digest256,
         out_sink: &mut Writer,
-        /,
-        *,
+        /, *,
         max_bytes: u64 = 268_435_456,
     ): u64!HttpError {
         let initial_resp: Response = self.get(url).await?;

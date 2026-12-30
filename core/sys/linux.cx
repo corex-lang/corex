@@ -20,7 +20,7 @@ pub struct PosixIovec {
 }
 
 /| POSIX nanosecond timestamp and sleep interval (`struct timespec`, `16` bytes on LP64).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PosixTimespec {
     /| Whole seconds component.
     pub tv_sec: i64,
@@ -53,7 +53,7 @@ pub struct PosixWinsize {
 }
 
 /| Linux kernel/libc terminal line-discipline descriptor (`struct termios`, exact `60` bytes on `x86_64` and `aarch64`).
-@repr(C, align: 4, zero_pad: true) @derive(Copy, Equatable, Clone, Debug)
+@repr(C, align=4, zero_pad=true) @derive(Copy, Equatable, Clone, Debug)
 pub struct LinuxTermios {
     /| Input mode flags (`IGNBRK`, `BRKINT`, `PARMRK`, `INPCK`, `ISTRIP`, `INLCR`, `IGNCR`, `ICRNL`, `IXON`).
     pub c_iflag: u32 = 0,
@@ -76,7 +76,7 @@ pub struct LinuxTermios {
 }
 
 /| Linux 5.6+ `openat2(SYS_OPENAT2 = 437)` configuration structure (`struct open_how`, `24` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct LinuxOpenHow {
     /| `O_*` open-status and creation flags (`u64`).
     pub flags: u64,
@@ -87,7 +87,7 @@ pub struct LinuxOpenHow {
 }
 
 /| Linux 4.11+ `statx` 16-byte nanosecond timestamp (`struct statx_timestamp`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct LinuxStatxTimestamp {
     /| Signed seconds relative to the `1970-01-01T00:00:00Z` Unix epoch.
     pub tv_sec: i64,
@@ -98,7 +98,7 @@ pub struct LinuxStatxTimestamp {
 }
 
 /| Linux 4.11+ `statx` extended metadata record (`struct statx`, exact `256` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct LinuxStatx {
     /| Bitmask of populated fields (`STATX_*`).
     pub stx_mask: u32,
@@ -151,7 +151,7 @@ pub struct LinuxStatx {
 }
 
 /| Linux `x86_64` `newfstatat` metadata record (`struct stat`, `144` bytes).
-@cfg(target.arch != "aarch64") @repr(C, align: 8)
+@cfg(target.arch != "aarch64") @repr(C, align=8)
 pub struct LinuxStat {
     /| Device identifier containing the file.
     pub st_dev: u64,
@@ -192,7 +192,7 @@ pub struct LinuxStat {
 }
 
 /| Linux `aarch64` asm-generic `newfstatat` metadata record (`struct stat`, `128` bytes).
-@cfg(target.arch == "aarch64") @repr(C, align: 8)
+@cfg(target.arch == "aarch64") @repr(C, align=8)
 pub struct LinuxStat {
     /| Device identifier containing the file.
     pub st_dev: u64,
@@ -235,7 +235,7 @@ pub struct LinuxStat {
 }
 
 /| Linux `getdents64` entry header (`struct linux_dirent64`, `d_name` starts at byte offset `19`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct LinuxDirent64Hdr {
     /| 64-bit inode number.
     pub d_ino: u64,
@@ -263,14 +263,14 @@ pub struct LinuxInotifyEventHdr {
 }
 
 /| Opaque `posix_spawn_file_actions_t` storage sized for both `glibc` (`80B`) and `musl` (`24B`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PosixSpawnFileActions {
     /| Opaque ABI storage words (`96` bytes).
     pub opaque_words: [u64; 12],
 }
 
 /| Opaque `posix_spawnattr_t` storage sized for both `glibc` (`336B`) and `musl` (`24B`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PosixSpawnAttr {
     /| Opaque ABI storage words (`352` bytes).
     pub opaque_words: [u64; 44],
@@ -280,7 +280,7 @@ pub struct PosixSpawnAttr {
 type PosixSpawnAddChdirFn = extern "C" fn(*mut PosixSpawnFileActions, *u8): i32;
 
 /| Linux `x86_64` `epoll_event` record (`12` bytes at `align: 4`, matching packed `<sys/epoll.h>` without `E0441` hazards).
-@cfg(target.arch != "aarch64") @repr(C, align: 4) @derive(Copy)
+@cfg(target.arch != "aarch64") @repr(C, align=4) @derive(Copy)
 pub struct LinuxEpollEvent {
     /| Bitmask of monitored or triggered `EPOLL*` readiness flags.
     pub events: u32,
@@ -291,7 +291,7 @@ pub struct LinuxEpollEvent {
 }
 
 /| Linux `aarch64` `epoll_event` record (`16` bytes at natural `align: 8`).
-@cfg(target.arch == "aarch64") @repr(C, align: 8) @derive(Copy)
+@cfg(target.arch == "aarch64") @repr(C, align=8) @derive(Copy)
 pub struct LinuxEpollEvent {
     /| Bitmask of monitored or triggered `EPOLL*` readiness flags.
     pub events: u32,
@@ -302,7 +302,7 @@ pub struct LinuxEpollEvent {
 }
 
 /| Linux `timerfd` interval and initial-expiration specification (`struct itimerspec`, `32` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct LinuxItimerspec {
     /| Periodic reload interval (`0` seconds and `0` nanoseconds for one-shot timers).
     pub it_interval: PosixTimespec,
@@ -324,7 +324,7 @@ pub struct PosixSockaddrIn {
 }
 
 /| Linux IPv6 socket address record (`struct sockaddr_in6`, `28` bytes).
-@repr(C, align: 4)
+@repr(C, align=4)
 pub struct PosixSockaddrIn6 {
     /| Address family (`AF_INET6 = 10`).
     pub sin6_family: u16,
@@ -339,7 +339,7 @@ pub struct PosixSockaddrIn6 {
 }
 
 /| Protocol-independent socket address storage container (`struct sockaddr_storage`, `128` bytes).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PosixSockaddrStorage {
     /| Address family tag (`AF_INET`, `AF_INET6`, `AF_UNIX`).
     pub ss_family: u16,
@@ -348,7 +348,7 @@ pub struct PosixSockaddrStorage {
 }
 
 /| Opaque `pthread_attr_t` storage sized for both `glibc` (`56B`) and `musl` (`56B`).
-@repr(C, align: 8)
+@repr(C, align=8)
 pub struct PosixPthreadAttr {
     /| Opaque ABI storage words (`64` bytes).
     pub opaque_words: [u64; 8],
@@ -1104,19 +1104,19 @@ impl LinuxEpollEvent {
 }
 
 /| Returns the hosted `main` `argc` count captured at startup.
-@link(name: "_cx_rt_get_argc")
+@link(name="_cx_rt_get_argc")
 pub extern "C" fn linux_rt_get_argc(): i32;
 
 /| Returns the hosted `main` `argv` pointer array captured at startup.
-@link(name: "_cx_rt_get_argv")
+@link(name="_cx_rt_get_argv")
 pub extern "C" fn linux_rt_get_argv(): *mut *mut u8;
 
 /| Returns pointer to the calling thread's `errno` slot (`__errno_location` on `glibc`/`musl`).
-@link(name: "__errno_location")
+@link(name="__errno_location")
 pub extern "C" fn linux_errno_location(): *mut i32;
 
 /| Variadic POSIX `openat(dir_fd, path_ptr, flags, ...)` C-ABI prototype.
-@link(name: "openat") @no_alloc @no_panic
+@link(name="openat") @no_alloc @no_panic
 pub extern "C" fn linux_openat(dir_fd: i32, path_ptr: *u8, flags: i32, ...): i32;
 
 /| Typed wrapper invoking variadic `openat` with explicit `mode_bits` (`u32` promoted per C ABI).
@@ -1128,15 +1128,15 @@ pub unsafe fn linux_openat_mode(dir_fd: i32, path_ptr: *u8, flags: i32, mode_bit
 }
 
 /| POSIX `read(file_desc, buf_ptr, byte_len)` C-ABI prototype.
-@link(name: "read")
+@link(name="read")
 pub extern "C" fn linux_posix_read(file_desc: i32, buf_ptr: *mut u8, byte_len: usize): isize;
 
 /| POSIX `write(file_desc, buf_ptr, byte_len)` C-ABI prototype (`unistd.h`).
-@link(name: "write")
+@link(name="write")
 pub extern "C" fn linux_posix_write(file_desc: i32, buf_ptr: *u8, byte_len: usize): isize;
 
 /| POSIX `pread(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
-@link(name: "pread")
+@link(name="pread")
 pub extern "C" fn linux_pread(
     file_desc: i32,
     buf_ptr: *mut u8,
@@ -1145,7 +1145,7 @@ pub extern "C" fn linux_pread(
 ): isize;
 
 /| POSIX `pwrite(file_desc, buf_ptr, byte_len, file_offset)` C-ABI prototype.
-@link(name: "pwrite")
+@link(name="pwrite")
 pub extern "C" fn linux_pwrite(
     file_desc: i32,
     buf_ptr: *u8,
@@ -1154,39 +1154,39 @@ pub extern "C" fn linux_pwrite(
 ): isize;
 
 /| POSIX scatter `readv(file_desc, iov_ptr, iov_cnt)` C-ABI prototype.
-@link(name: "readv")
+@link(name="readv")
 pub extern "C" fn linux_readv(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32): isize;
 
 /| POSIX gather `writev(file_desc, iov_ptr, iov_cnt)` C-ABI prototype.
-@link(name: "writev")
+@link(name="writev")
 pub extern "C" fn linux_writev(file_desc: i32, iov_ptr: *PosixIovec, iov_cnt: i32): isize;
 
 /| POSIX `lseek(file_desc, offset_delta, whence)` C-ABI prototype.
-@link(name: "lseek")
+@link(name="lseek")
 pub extern "C" fn linux_lseek(file_desc: i32, offset_delta: i64, whence: i32): i64;
 
 /| POSIX `ftruncate(file_desc, byte_size)` C-ABI prototype.
-@link(name: "ftruncate")
+@link(name="ftruncate")
 pub extern "C" fn linux_ftruncate(file_desc: i32, byte_size: i64): i32;
 
 /| POSIX `fchmod(file_desc, mode_bits)` C-ABI prototype.
-@link(name: "fchmod")
+@link(name="fchmod")
 pub extern "C" fn linux_fchmod(file_desc: i32, mode_bits: u32): i32;
 
 /| POSIX `fsync(file_desc)` full metadata + data flush prototype.
-@link(name: "fsync")
+@link(name="fsync")
 pub extern "C" fn linux_fsync(file_desc: i32): i32;
 
 /| POSIX `fdatasync(file_desc)` data-integrity flush prototype.
-@link(name: "fdatasync")
+@link(name="fdatasync")
 pub extern "C" fn linux_fdatasync(file_desc: i32): i32;
 
 /| POSIX `close(file_desc)` descriptor release prototype.
-@link(name: "close")
+@link(name="close")
 pub extern "C" fn linux_close(file_desc: i32): i32;
 
 /| POSIX `renameat(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr)` prototype.
-@link(name: "renameat")
+@link(name="renameat")
 pub extern "C" fn linux_renameat(
     old_dir_fd: i32,
     old_path_ptr: *u8,
@@ -1195,15 +1195,15 @@ pub extern "C" fn linux_renameat(
 ): i32;
 
 /| POSIX `unlinkat(dir_fd, path_ptr, flags)` prototype (`0` or `AT_REMOVEDIR`).
-@link(name: "unlinkat")
+@link(name="unlinkat")
 pub extern "C" fn linux_unlinkat(dir_fd: i32, path_ptr: *u8, flags: i32): i32;
 
 /| POSIX `mkdirat(dir_fd, path_ptr, mode_bits)` prototype.
-@link(name: "mkdirat")
+@link(name="mkdirat")
 pub extern "C" fn linux_mkdirat(dir_fd: i32, path_ptr: *u8, mode_bits: u32): i32;
 
 /| POSIX `linkat(old_dir_fd, old_path_ptr, new_dir_fd, new_path_ptr, flags)` prototype.
-@link(name: "linkat")
+@link(name="linkat")
 pub extern "C" fn linux_linkat(
     old_dir_fd: i32,
     old_path_ptr: *u8,
@@ -1213,11 +1213,11 @@ pub extern "C" fn linux_linkat(
 ): i32;
 
 /| POSIX `symlinkat(target_ptr, new_dir_fd, link_path_ptr)` prototype.
-@link(name: "symlinkat")
+@link(name="symlinkat")
 pub extern "C" fn linux_symlinkat(target_ptr: *u8, new_dir_fd: i32, link_path_ptr: *u8): i32;
 
 /| POSIX `readlinkat(dir_fd, path_ptr, buf_out, buf_cap)` prototype.
-@link(name: "readlinkat")
+@link(name="readlinkat")
 pub extern "C" fn linux_readlinkat(
     dir_fd: i32,
     path_ptr: *u8,
@@ -1226,23 +1226,23 @@ pub extern "C" fn linux_readlinkat(
 ): isize;
 
 /| POSIX `realpath(path_ptr, resolved_buf_out)` canonical path prototype (`resolved_buf_out` >= `4096B`).
-@link(name: "realpath")
+@link(name="realpath")
 pub extern "C" fn linux_realpath(path_ptr: *u8, resolved_buf_out: *mut u8): *mut u8;
 
 /| POSIX `getcwd(buf_out, buf_cap)` current working directory prototype.
-@link(name: "getcwd")
+@link(name="getcwd")
 pub extern "C" fn linux_getcwd(buf_out: *mut u8, buf_cap: usize): *mut u8;
 
 /| POSIX `chdir(path_ptr)` working-directory change prototype.
-@link(name: "chdir")
+@link(name="chdir")
 pub extern "C" fn linux_chdir(path_ptr: *u8): i32;
 
 /| POSIX `faccessat(dir_fd, path_ptr, mode, flags)` effective-credential permission check prototype.
-@link(name: "faccessat")
+@link(name="faccessat")
 pub extern "C" fn faccessat(dir_fd: i32, path_ptr: *u8, mode: i32, flags: i32): i32;
 
 /| POSIX `mmap(addr_hint, map_len, prot_flags, map_flags, file_desc, file_offset)` prototype.
-@link(name: "mmap")
+@link(name="mmap")
 pub extern "C" fn linux_mmap(
     addr_hint: *mut opaque,
     map_len: usize,
@@ -1253,15 +1253,15 @@ pub extern "C" fn linux_mmap(
 ): *mut opaque;
 
 /| POSIX `munmap(base_addr, map_len)` prototype.
-@link(name: "munmap")
+@link(name="munmap")
 pub extern "C" fn linux_munmap(base_addr: *mut opaque, map_len: usize): i32;
 
 /| BSD/Linux `flock(file_desc, lock_op)` whole-file advisory lock prototype.
-@link(name: "flock")
+@link(name="flock")
 pub extern "C" fn linux_flock(file_desc: i32, lock_op: i32): i32;
 
 /| Variadic Linux `ioctl(file_desc, request_code, ...)` C-ABI prototype.
-@link(name: "ioctl") @no_alloc @no_panic
+@link(name="ioctl") @no_alloc @no_panic
 pub extern "C" fn linux_ioctl(file_desc: i32, request_code: u64, ...): i32;
 
 /| Typed wrapper invoking variadic `ioctl` with an integer descriptor/argument (`FICLONE`).
@@ -1281,7 +1281,7 @@ pub unsafe fn linux_ioctl_ptr(file_desc: i32, request_code: u64, arg_ptr: *mut o
 }
 
 /| Linux `copy_file_range(fd_in, off_in, fd_out, off_out, byte_len, flags)` zero-copy splice prototype.
-@link(name: "copy_file_range")
+@link(name="copy_file_range")
 pub extern "C" fn linux_copy_file_range(
     fd_in: i32,
     off_in: *mut i64,
@@ -1292,31 +1292,31 @@ pub extern "C" fn linux_copy_file_range(
 ): isize;
 
 /| Linux `inotify_init1(flags)` watcher queue creation prototype.
-@link(name: "inotify_init1")
+@link(name="inotify_init1")
 pub extern "C" fn linux_inotify_init1(flags: i32): i32;
 
 /| Linux `inotify_add_watch(inotify_fd, path_ptr, event_mask)` prototype.
-@link(name: "inotify_add_watch")
+@link(name="inotify_add_watch")
 pub extern "C" fn linux_inotify_add_watch(inotify_fd: i32, path_ptr: *u8, event_mask: u32): i32;
 
 /| Linux `inotify_rm_watch(inotify_fd, watch_desc)` prototype.
-@link(name: "inotify_rm_watch")
+@link(name="inotify_rm_watch")
 pub extern "C" fn linux_inotify_rm_watch(inotify_fd: i32, watch_desc: i32): i32;
 
 /| POSIX `poll(fds_ptr, nfds_count, timeout_ms)` readiness wait prototype.
-@link(name: "poll")
+@link(name="poll")
 pub extern "C" fn linux_poll(fds_ptr: *mut PosixPollFd, nfds_count: u64, timeout_ms: i32): i32;
 
 /| POSIX `isatty(file_desc)` terminal detection prototype.
-@link(name: "isatty")
+@link(name="isatty")
 pub extern "C" fn linux_isatty(file_desc: i32): i32;
 
 /| POSIX `tcgetattr(file_desc, termios_out)` terminal attribute query prototype.
-@link(name: "tcgetattr")
+@link(name="tcgetattr")
 pub extern "C" fn linux_tcgetattr(file_desc: i32, termios_out: *mut LinuxTermios): i32;
 
 /| POSIX `tcsetattr(file_desc, optional_actions, termios_ptr)` terminal attribute update prototype.
-@link(name: "tcsetattr")
+@link(name="tcsetattr")
 pub extern "C" fn linux_tcsetattr(
     file_desc: i32,
     optional_actions: i32,
@@ -1324,43 +1324,43 @@ pub extern "C" fn linux_tcsetattr(
 ): i32;
 
 /| POSIX `clock_gettime(clock_id, tp_out)` nanosecond clock query prototype.
-@link(name: "clock_gettime")
+@link(name="clock_gettime")
 pub extern "C" fn linux_clock_gettime(clock_id: i32, tp_out: *mut PosixTimespec): i32;
 
 /| POSIX `nanosleep(req_time, rem_time_out)` sleep prototype.
-@link(name: "nanosleep")
+@link(name="nanosleep")
 pub extern "C" fn linux_nanosleep(req_time: *PosixTimespec, rem_time_out: *mut PosixTimespec): i32;
 
 /| ISO C `getenv(key_ptr)` environment lookup prototype.
-@link(name: "getenv")
+@link(name="getenv")
 pub extern "C" fn linux_getenv(key_ptr: *u8): *mut u8;
 
 /| POSIX `setenv(key_ptr, val_ptr, overwrite_flag)` prototype.
-@link(name: "setenv")
+@link(name="setenv")
 pub extern "C" fn linux_setenv(key_ptr: *u8, val_ptr: *u8, overwrite_flag: i32): i32;
 
 /| POSIX `unsetenv(key_ptr)` prototype.
-@link(name: "unsetenv")
+@link(name="unsetenv")
 pub extern "C" fn linux_unsetenv(key_ptr: *u8): i32;
 
 /| POSIX `getpid()` process identifier prototype.
-@link(name: "getpid")
+@link(name="getpid")
 pub extern "C" fn linux_getpid(): i32;
 
 /| Linux `pipe2(pipe_fds_out, flags)` atomic `O_CLOEXEC` pipe creation prototype.
-@link(name: "pipe2")
+@link(name="pipe2")
 pub extern "C" fn linux_pipe2(pipe_fds_out: *mut i32, flags: i32): i32;
 
 /| POSIX `posix_spawn_file_actions_init(actions_ptr)` prototype.
-@link(name: "posix_spawn_file_actions_init")
+@link(name="posix_spawn_file_actions_init")
 pub extern "C" fn linux_spawn_file_actions_init(actions_ptr: *mut PosixSpawnFileActions): i32;
 
 /| POSIX `posix_spawn_file_actions_destroy(actions_ptr)` prototype.
-@link(name: "posix_spawn_file_actions_destroy")
+@link(name="posix_spawn_file_actions_destroy")
 pub extern "C" fn linux_spawn_file_actions_destroy(actions_ptr: *mut PosixSpawnFileActions): i32;
 
 /| POSIX `posix_spawn_file_actions_adddup2(actions_ptr, src_fd, target_fd)` prototype.
-@link(name: "posix_spawn_file_actions_adddup2")
+@link(name="posix_spawn_file_actions_adddup2")
 pub extern "C" fn linux_spawn_file_actions_adddup2(
     actions_ptr: *mut PosixSpawnFileActions,
     src_fd: i32,
@@ -1368,7 +1368,7 @@ pub extern "C" fn linux_spawn_file_actions_adddup2(
 ): i32;
 
 /| POSIX `posix_spawn_file_actions_addclose(actions_ptr, file_desc)` prototype.
-@link(name: "posix_spawn_file_actions_addclose")
+@link(name="posix_spawn_file_actions_addclose")
 pub extern "C" fn linux_spawn_file_actions_addclose(
     actions_ptr: *mut PosixSpawnFileActions,
     file_desc: i32,
@@ -1377,7 +1377,7 @@ pub extern "C" fn linux_spawn_file_actions_addclose(
 /| Dynamic symbol resolver `dlsym(handle, symbol)` prototype (`dlfcn.h`).
 /|
 /| unsafe: `handle` must be a valid dynamic-linker handle (or `RTLD_DEFAULT`) and `symbol` must point to a valid NUL-terminated symbol name.
-@link(name: "dlsym")
+@link(name="dlsym")
 pub unsafe extern "C" fn linux_dlsym(handle: *mut opaque, symbol: *u8): *mut opaque;
 
 /| Lazily resolves glibc 2.29+ / musl `posix_spawn_file_actions_addchdir_np` via `dlsym`, returning `ENOSYS` on glibc 2.28.
@@ -1401,19 +1401,19 @@ pub unsafe fn linux_spawn_file_actions_addchdir_np(
 }
 
 /| POSIX `posix_spawnattr_init(attr_ptr)` prototype.
-@link(name: "posix_spawnattr_init")
+@link(name="posix_spawnattr_init")
 pub extern "C" fn linux_spawnattr_init(attr_ptr: *mut PosixSpawnAttr): i32;
 
 /| POSIX `posix_spawnattr_destroy(attr_ptr)` prototype.
-@link(name: "posix_spawnattr_destroy")
+@link(name="posix_spawnattr_destroy")
 pub extern "C" fn linux_spawnattr_destroy(attr_ptr: *mut PosixSpawnAttr): i32;
 
 /| POSIX `posix_spawnattr_setflags(attr_ptr, spawn_flags)` prototype.
-@link(name: "posix_spawnattr_setflags")
+@link(name="posix_spawnattr_setflags")
 pub extern "C" fn linux_spawnattr_setflags(attr_ptr: *mut PosixSpawnAttr, spawn_flags: i16): i32;
 
 /| POSIX `posix_spawn(…)` direct executable child-process creation prototype.
-@link(name: "posix_spawn")
+@link(name="posix_spawn")
 pub extern "C" fn linux_posix_spawn(
     pid_out: *mut i32,
     exe_path_ptr: *u8,
@@ -1424,7 +1424,7 @@ pub extern "C" fn linux_posix_spawn(
 ): i32;
 
 /| POSIX `posix_spawnp(…)` `PATH`-searching child-process creation prototype.
-@link(name: "posix_spawnp")
+@link(name="posix_spawnp")
 pub extern "C" fn linux_posix_spawnp(
     pid_out: *mut i32,
     file_name_ptr: *u8,
@@ -1435,15 +1435,15 @@ pub extern "C" fn linux_posix_spawnp(
 ): i32;
 
 /| POSIX `waitpid(child_pid, status_out, wait_options)` process reap prototype.
-@link(name: "waitpid")
+@link(name="waitpid")
 pub extern "C" fn linux_waitpid(child_pid: i32, status_out: *mut i32, wait_options: i32): i32;
 
 /| POSIX `kill(target_pid, sig_num)` signal dispatch prototype.
-@link(name: "kill")
+@link(name="kill")
 pub extern "C" fn linux_kill(target_pid: i32, sig_num: i32): i32;
 
 /| Variadic `syscall(sys_num, ...)` prototype decoupling `openat2`/`statx`/`getdents64` from glibc version.
-@link(name: "syscall") @no_alloc @no_panic
+@link(name="syscall") @no_alloc @no_panic
 pub extern "C" fn linux_syscall(sys_num: i64, ...): isize;
 
 /| Typed wrapper invoking `SYS_getdents64(dir_fd, dirent_buf_out, buf_cap)`.
@@ -1537,7 +1537,7 @@ pub unsafe fn linux_sys_futex(
 }
 
 /| POSIX `pthread_create(thread_out, attr_ptr, start_fn, arg_ptr)` worker thread spawn prototype.
-@link(name: "pthread_create") @link_lib("pthread")
+@link(name="pthread_create") @link_lib("pthread")
 pub extern "C" fn linux_pthread_create(
     thread_out: *mut usize,
     attr_ptr: *PosixPthreadAttr,
@@ -1546,27 +1546,27 @@ pub extern "C" fn linux_pthread_create(
 ): i32;
 
 /| POSIX `pthread_join(thread_id, retval_out)` worker thread join prototype.
-@link(name: "pthread_join") @link_lib("pthread")
+@link(name="pthread_join") @link_lib("pthread")
 pub extern "C" fn linux_pthread_join(thread_id: usize, retval_out: *mut *mut opaque): i32;
 
 /| POSIX `pthread_detach(thread_id)` worker thread detach prototype.
-@link(name: "pthread_detach") @link_lib("pthread")
+@link(name="pthread_detach") @link_lib("pthread")
 pub extern "C" fn linux_pthread_detach(thread_id: usize): i32;
 
 /| POSIX `sched_yield()` scheduler timeslice yield prototype.
-@link(name: "sched_yield")
+@link(name="sched_yield")
 pub extern "C" fn linux_sched_yield(): i32;
 
 /| POSIX `sysconf(name_code)` runtime configuration query prototype (`SC_NPROCESSORS_ONLN`).
-@link(name: "sysconf")
+@link(name="sysconf")
 pub extern "C" fn linux_sysconf(name_code: i32): isize;
 
 /| Linux `socket(domain, sock_type, protocol)` descriptor creation prototype (`SOCK_NONBLOCK | SOCK_CLOEXEC`).
-@link(name: "socket")
+@link(name="socket")
 pub extern "C" fn linux_socket(domain: i32, sock_type: i32, protocol: i32): i32;
 
 /| Linux `socketpair(domain, sock_type, protocol, sv_out)` connected socket pair prototype.
-@link(name: "socketpair")
+@link(name="socketpair")
 pub extern "C" fn linux_socketpair(
     domain: i32,
     sock_type: i32,
@@ -1575,15 +1575,15 @@ pub extern "C" fn linux_socketpair(
 ): i32;
 
 /| POSIX `bind(sock_fd, addr_ptr, addr_len)` local address binding prototype.
-@link(name: "bind")
+@link(name="bind")
 pub extern "C" fn linux_bind(sock_fd: i32, addr_ptr: *opaque, addr_len: u32): i32;
 
 /| POSIX `listen(sock_fd, backlog)` passive TCP listener setup prototype.
-@link(name: "listen")
+@link(name="listen")
 pub extern "C" fn linux_listen(sock_fd: i32, backlog: i32): i32;
 
 /| Linux `accept4(sock_fd, addr_out, addr_len_inout, flags)` atomic non-blocking/cloexec accept prototype.
-@link(name: "accept4")
+@link(name="accept4")
 pub extern "C" fn linux_accept4(
     sock_fd: i32,
     addr_out: *mut opaque,
@@ -1592,19 +1592,19 @@ pub extern "C" fn linux_accept4(
 ): i32;
 
 /| POSIX `connect(sock_fd, addr_ptr, addr_len)` remote endpoint connection prototype.
-@link(name: "connect")
+@link(name="connect")
 pub extern "C" fn linux_connect(sock_fd: i32, addr_ptr: *opaque, addr_len: u32): i32;
 
 /| POSIX `recv(sock_fd, buf_out, buf_len, flags)` stream/datagram receive prototype.
-@link(name: "recv")
+@link(name="recv")
 pub extern "C" fn linux_recv(sock_fd: i32, buf_out: *mut u8, buf_len: usize, flags: i32): isize;
 
 /| POSIX `send(sock_fd, buf_ptr, buf_len, flags)` stream/datagram transmit prototype (`MSG_NOSIGNAL`).
-@link(name: "send")
+@link(name="send")
 pub extern "C" fn linux_send(sock_fd: i32, buf_ptr: *u8, buf_len: usize, flags: i32): isize;
 
 /| POSIX `recvfrom(…)` datagram receive with source address prototype.
-@link(name: "recvfrom")
+@link(name="recvfrom")
 pub extern "C" fn linux_recvfrom(
     sock_fd: i32,
     buf_out: *mut u8,
@@ -1615,7 +1615,7 @@ pub extern "C" fn linux_recvfrom(
 ): isize;
 
 /| POSIX `sendto(…)` datagram transmit to destination address prototype.
-@link(name: "sendto")
+@link(name="sendto")
 pub extern "C" fn linux_sendto(
     sock_fd: i32,
     buf_ptr: *u8,
@@ -1626,7 +1626,7 @@ pub extern "C" fn linux_sendto(
 ): isize;
 
 /| POSIX `setsockopt(…)` socket option configuration prototype.
-@link(name: "setsockopt")
+@link(name="setsockopt")
 pub extern "C" fn linux_setsockopt(
     sock_fd: i32,
     level: i32,
@@ -1636,7 +1636,7 @@ pub extern "C" fn linux_setsockopt(
 ): i32;
 
 /| POSIX `getsockopt(…)` socket option query prototype (`SO_ERROR`).
-@link(name: "getsockopt")
+@link(name="getsockopt")
 pub extern "C" fn linux_getsockopt(
     sock_fd: i32,
     level: i32,
@@ -1646,7 +1646,7 @@ pub extern "C" fn linux_getsockopt(
 ): i32;
 
 /| POSIX `getsockname(sock_fd, addr_out, addr_len_inout)` bound local address query prototype.
-@link(name: "getsockname")
+@link(name="getsockname")
 pub extern "C" fn linux_getsockname(
     sock_fd: i32,
     addr_out: *mut opaque,
@@ -1654,7 +1654,7 @@ pub extern "C" fn linux_getsockname(
 ): i32;
 
 /| POSIX `getpeername(sock_fd, addr_out, addr_len_inout)` connected peer address query prototype.
-@link(name: "getpeername")
+@link(name="getpeername")
 pub extern "C" fn linux_getpeername(
     sock_fd: i32,
     addr_out: *mut opaque,
@@ -1662,15 +1662,15 @@ pub extern "C" fn linux_getpeername(
 ): i32;
 
 /| POSIX `shutdown(sock_fd, how)` half-duplex socket close prototype.
-@link(name: "shutdown")
+@link(name="shutdown")
 pub extern "C" fn linux_shutdown(sock_fd: i32, how: i32): i32;
 
 /| Linux `epoll_create1(flags)` readiness multiplexer creation prototype (`EPOLL_CLOEXEC`).
-@link(name: "epoll_create1")
+@link(name="epoll_create1")
 pub extern "C" fn linux_epoll_create1(flags: i32): i32;
 
 /| Linux `epoll_ctl(epfd, ctl_op, target_fd, event_ptr)` interest registration prototype.
-@link(name: "epoll_ctl")
+@link(name="epoll_ctl")
 pub extern "C" fn linux_epoll_ctl(
     epfd: i32,
     ctl_op: i32,
@@ -1679,7 +1679,7 @@ pub extern "C" fn linux_epoll_ctl(
 ): i32;
 
 /| Linux `epoll_pwait(epfd, events_out, max_events, timeout_ms, sigmask_ptr)` wait prototype.
-@link(name: "epoll_pwait")
+@link(name="epoll_pwait")
 pub extern "C" fn linux_epoll_pwait(
     epfd: i32,
     events_out: *mut LinuxEpollEvent,
@@ -1689,15 +1689,15 @@ pub extern "C" fn linux_epoll_pwait(
 ): i32;
 
 /| Linux `eventfd(init_val, flags)` cross-thread wakeup counter descriptor prototype.
-@link(name: "eventfd")
+@link(name="eventfd")
 pub extern "C" fn linux_eventfd(init_val: u32, flags: i32): i32;
 
 /| Linux `timerfd_create(clock_id, flags)` sub-millisecond timer descriptor prototype.
-@link(name: "timerfd_create")
+@link(name="timerfd_create")
 pub extern "C" fn linux_timerfd_create(clock_id: i32, flags: i32): i32;
 
 /| Linux `timerfd_settime(timer_fd, flags, new_value_ptr, old_value_out)` timer arm/disarm prototype.
-@link(name: "timerfd_settime")
+@link(name="timerfd_settime")
 pub extern "C" fn linux_timerfd_settime(
     timer_fd: i32,
     flags: i32,
@@ -1706,7 +1706,7 @@ pub extern "C" fn linux_timerfd_settime(
 ): i32;
 
 /| POSIX `_exit(status_code)` C-ABI prototype (`unistd.h`).
-@link(name: "_exit")
+@link(name="_exit")
 pub extern "C" fn linux_posix_exit(status_code: i32): never;
 
 /| Safe wrapper writing `text` to Linux `STDOUT_FILENO` (`1`).

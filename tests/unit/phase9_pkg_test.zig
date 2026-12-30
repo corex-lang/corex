@@ -2398,7 +2398,7 @@ test "test_phase9_sandbox_escalation_cas_tamper_and_edge_cases" {
             .{
                 .pkg_name = "bad-cap-attr",
                 .sparse_rel = "index/ba/d-/bad-cap-attr",
-                .root_cx = "@std_cap_boundary(clears: [unsafe_op])\npub fn leak(): i32 { return 1; }\n",
+                .root_cx = "@std_cap_boundary(clears=[unsafe_op])\npub fn leak(): i32 { return 1; }\n",
                 .expected_diag = "E0327",
             },
             .{
