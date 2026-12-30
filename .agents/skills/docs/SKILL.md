@@ -24,7 +24,7 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
 /#
 /# Packs 64-bit aligned ring descriptors without runtime heap allocation.
 /#
-/# All slab headers enforce `@repr(C, align: 8, zero_pad: true)` for `IntoBytes` wire safety.
+/# All slab headers enforce `@repr(C, align=8, zero_pad=true)` for `IntoBytes` wire safety.
 ```
 
 ### Exported & Internal Declarations
@@ -33,12 +33,12 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
 2.  **Single-Line First & Column 150 Wrapping (CRITICAL):**
     -   Write every docstring and code comment on **one line** whenever the full line stays within column 150 (`<= 150` characters).
     -   Never repeat types, default values, `/` & `*` zones, or SemVer contract attributes (`@no_alloc`, `@no_panic`, `@max_stack`) inside `/|` prose (`W0214` `redundant-doc-type`); signatures and contracts are rendered directly from the AST by `corex lsp` and `corex doc`.
-    -   When any docstring or comment line exceeds column 150 (`> 150` characters), break into multiple lines: place each sentence on its own line first, and if a single sentence still exceeds column 150, split logically at `;`, `,`, or a clause boundary (`corex fmt` greedily wraps structured `/|` entries within `MAX_DOC_COLS = 150` using `+4`-space hanging indents `/|     `).
-3.  **Structured `/|` Contract Micro-Grammar & Intra-Doc Links (`DR-27`, `DR-29` `ADR-29C`):**
+    -   When any docstring or comment line exceeds column 150 (`> 150` characters), break into multiple lines: place each sentence on its own line first, and if a single sentence still exceeds column 150, split logically at `;`, `,`, or a clause boundary (`corex fmt` greedily wraps structured `/|` entries within `MAX_DOC_COLS = 150` using `+2`-space hanging indents `/|   ` aligned directly after the 1-character sigil + space).
+3.  **Structured `/|` Contract Micro-Grammar & Intra-Doc Links (`DR-27`, `Phase 11.4h`):**
     -   Short, self-explanatory declarations keep a clean 1-line `/|` summary (`0` mandatory parameter/return tags on self-explanatory signatures; `W0416` `partial-doc-params` fires only when a callable already documents `>= 1` value parameter and omits others, while `W0420` `missing-unsafe-doc` enforces `/| unsafe:` on externally public `pub unsafe fn` and `pub unsafe trait` boundaries).
-    -   When documenting parameters, return semantics, error conditions, `.None` conditions, or safety preconditions, use **exclusively** the 5 operator-mirrored, type-free `/|` line-start sigils in canonical section order (`Summary` → optional `Details` → blank `/|` → `: T:` → `: param:` → `=>` → `! Variant:` → `?` → `unsafe:`; normalized by `corex fmt` and checked by `W0213`–`W0215`, `W0415`–`W0421`):
+    -   When documenting parameters, return semantics, error conditions, `.None` conditions, or safety preconditions, use **exclusively** the 5 operator-mirrored, type-free `/|` line-start sigils in canonical section order (`Summary` → optional `Details` → blank `/|` → `: T:` → `: param:` → `=` → `! Variant:` → `?` → `unsafe:`; normalized by `corex fmt` and checked by `W0213`–`W0215`, `W0415`–`W0421`):
         -   **`/| : name: …`** – Value parameter (excluding `self`, `/`, `*`, and implicit `@caller_location()`) or non-obvious generic `[T, const N]` parameter, ordered identically to the signature.
-        -   **`/| => …`** – Return value semantics on callables returning a non-`unit`, non-`never`, non-`unit!E` value (`ADR-29C`; legacy `/| ->` and foreign `@param`/`@returns`/`@throws` tags are auto-upgraded by `corex fmt` / `W0215`).
+        -   **`/| = …`** – Return value semantics on callables returning a non-`unit`, non-`never`, non-`unit!E` value (1-character return sigil matching `:`, `!`, and `?`; legacy `/| =>`, `/| ->`, and foreign `@param`/`@returns`/`@throws` tags are auto-upgraded by `corex fmt` / `W0215`).
         -   **`/| ! Variant: …`** (or **`/| ! Outer.Inner: …`** for transitive `@from` / `@derive(From)` error enums) – Condition under which a `T!E` callable returns that error variant, sorted in `enum E` declaration order (`W0419`).
         -   **`/| ? …`** – Condition under which a `T?` or `T?!E` callable returns `.None`.
         -   **`/| unsafe: …`** – Caller safety preconditions on `unsafe fn`, `unsafe trait`, or `extern` FFI items.
@@ -51,7 +51,7 @@ Start every source file (`/#` in `.cx`, `//!` in Stage 0 `.zig`) – except pure
         /| : T: Target signed integer type receiving the decoded value.
         /| : input: UTF-8 byte slice without leading whitespace.
         /| : radix: Numeric base in `2..=36`.
-        /| => Decoded integer value in `[T.MIN, T.MAX]`.
+        /| = Decoded integer value in `[T.MIN, T.MAX]`.
         /| ! Empty: `input` has length `0`.
         /| ! InvalidDigit: Encountered a byte outside `0..radix`.
         /| ! Overflow: Decoded magnitude exceeds `[T.MIN, T.MAX]` (see [ParseIntError]).
