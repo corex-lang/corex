@@ -152,7 +152,7 @@ pub struct ArgAttr {
     pub short: char? = .None,
     /| Optional multi-character short alias without leading `-` (`2..=8` lowercase ASCII `[a-z][a-z0-9]{1,7}`, e.g., `"nt"` for `-nt`).
     pub short_alias: str = "",
-    /| Long option name without `--` prefix (must be empty when `positional: true`).
+    /| Long option name without `--` prefix (must be empty when `positional=true`).
     pub long: str = "",
     /| Value placeholder label rendered in `--help` and missing-value diagnostics.
     pub value_name: str = "VAL",
@@ -1848,7 +1848,7 @@ comptime fn validate_cli_field_specs(
             let is_help_ok: bool = override_help or (spec_i.long_name != "help" and not is_short_h);
             @compile_assert(
                 is_help_ok,
-                "@flag cannot shadow built-in `-h`/`--help` unless `override_builtin_help: true`",
+                "@flag cannot shadow built-in `-h`/`--help` unless `override_builtin_help=true`",
             );
             let is_ver_ok: bool = spec_i.long_name != "version"
                 and spec_i.long_name != "completions"
@@ -1909,7 +1909,7 @@ comptime fn validate_cli_field_specs(
                     or (spec_i.long_name != "help" and not is_short_h);
                 @compile_assert(
                     is_help_ok,
-                    "@arg cannot shadow built-in `-h`/`--help` unless `override_builtin_help: true`",
+                    "@arg cannot shadow built-in `-h`/`--help` unless `override_builtin_help=true`",
                 );
                 let is_ver_ok: bool = spec_i.long_name != "version"
                     and spec_i.long_name != "completions"
@@ -7408,7 +7408,7 @@ impl ProgressBarGuard {
         return .Ok(());
     }
 
-    /| Renders one `<= 512 B` stack progress frame via `ansi.write_fmt(…, caps: self.caps)` into `LiveIndicatorSlot`.
+    /| Renders one `<= 512 B` stack progress frame via `ansi.write_fmt(…, caps=self.caps)` into `LiveIndicatorSlot`.
     @std_cap_boundary(
         emits=[fs, blocking_sync],
         clears=[
@@ -8941,7 +8941,7 @@ struct DemoV2Opts {
     /| Signed integer offset positional testing negative numbers (`-42`).
     @arg(value_name="OFFSET", help="Signed offset", positional=true)
     offset: i32 = 0,
-    /| Trailing positional argument capturing unparsed flag-like token under `intermixed: false`.
+    /| Trailing positional argument capturing unparsed flag-like token under `intermixed=false`.
     @arg(value_name="EXTRA", help="Extra arg", positional=true)
     extra: str = "",
 }

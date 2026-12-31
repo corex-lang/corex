@@ -5840,7 +5840,7 @@ test "str and String partition, rpartition, ASCII case forwarders, dedent_in, de
     assert(dedent_in(&mut arena, indented_code) == expected_dedent);
     assert(dedent(indented_code).as_str() == expected_dedent);
 
-    // [3] `write_indented` and `indent_in` (`indent_empty_lines: false` vs `true`):
+    // [3] `write_indented` and `indent_in` (`indent_empty_lines=false` vs `true`):
     let src_lines = "alpha\n\n  \nbeta\n";
     assert(indent_in(&mut arena, src_lines, "│ ") == "│ alpha\n\n  \n│ beta\n");
     assert(

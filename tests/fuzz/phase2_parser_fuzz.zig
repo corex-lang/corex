@@ -41,6 +41,7 @@ const SYNTACTIC_SEED_FRAGMENTS = [_][]const u8{
     "pub(pkg) use ./inner & .LIMIT;\n",
     "use cx/io & .{BufReader as Br, File};\n",
     "const MAX_SIZE: usize = 0x1000_usize;\n",
+    "const LUT_SEED: [u32; _] = [1_u32, 2_u32];\n",
     "@repr(transparent) pub struct Port(pub u16);\n",
     "pub enum WireOp: u8[2] { Idle = 0, Ping = 1 }\n",
     "pub bit_field Flags: u32 { pub ready: bool, pub op: WireOp, mode: u8[3], _: 4 = 0b1010, _: 22 = 0 }\n",
@@ -105,6 +106,8 @@ const SYNTACTIC_SEED_FRAGMENTS = [_][]const u8{
     "    let mixed_braces = if val > 0 => { 1 } else { 2 };\n",
     "    let inc = user.\n",
     "    let call_inc = connect(host, )\n",
+    "    let pad_arr: [_; 4] = [0_u8; _]; let dup_pair = [val; 2]; let pun_v = foo(loc=);\n",
+    "    let hole_pun = f\"{foo(scale=2_u32, loc=)=}\"; _ = (pad_arr, dup_pair, pun_v, hole_pun);\n",
     "    return match val {\n" ++
         "        0 | 1 => -1, -5..=5 => 2, whole := .Some(var cur_v) where cur_v > 0 => cur_v,\n" ++
         "        [head_v, ..&mid_v, tail_v] => head_v + tail_v, Point { x: px, .. } => px, _ => 0,\n" ++
@@ -134,6 +137,7 @@ const INCREMENTAL_EDIT_SNIPPETS = [_][]const u8{
     "let tag = f#\"{\"v\": {if val > 0 => val else 1_u32}}\"#;\n    _ = tag;\n    return if val > 5 => val - 1_u32 else val + 1_u32;",
     "var acc: u32 = val;\n    for i in 0..4 { acc += i; }\n    return acc;",
     "return ^fsm match val { 0 => continue ^fsm 1, 1..=9 => 20, _ => ~val };",
+    "let loc: u32 = val;\n    let zero_pad: [u8; 4] = [0_u8; _];\n    _ = (foo(loc=), [val; 2], zero_pad);\n    return loc;",
     "return val; }\npub fn injected_helper(val: u32, /): u32 {\n    return val ^ 0xFF_u32;",
 };
 

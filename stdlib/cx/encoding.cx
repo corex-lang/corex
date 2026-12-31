@@ -683,7 +683,7 @@ test "Base64 RFC 4648 §10 test vectors, 256-byte 4-variant sweep, and §3.5 can
             == .Err(.NonCanonicalPaddingBits),
     );
 
-    // Permissive `strict_canonical: false` accepts non-zero pad bits when interoperating with legacy encoders:
+    // Permissive `strict_canonical=false` accepts non-zero pad bits when interoperating with legacy encoders:
     assert(Base64.decode_into("TR==", &mut pad_buf, strict_canonical=false) == .Ok(1_usize));
     assert(pad_buf[0] == b'M');
     assert(

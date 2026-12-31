@@ -4,16 +4,16 @@
 //! - `SEM_TOK_METHOD` (`11`) styling on custom method-backed operators (`/`, `/=`, `|`, `|=`, and custom
 //!   `subscript` `[` and `]`, both at AST expression scope and inside `f"…"` interpolation holes) versus
 //!   primitive CPU operators (`+`, `-`, bitwise `|` as `SEM_TOK_OPERATOR` `18`, and primitive slice `[i]`),
-//! - Full `@attr(key: …)` IntelliSense: `textDocument/hover` (type, default value, `/|` docstring),
+//! - Full `@attr(key=val)` IntelliSense: `textDocument/hover` (type, default value, `/|` docstring),
 //!   `textDocument/definition` (`F12`), `textDocument/references`, `textDocument/completion` (`Ctrl+Space`
-//!   suggesting unsupplied keys with `: `), and `textDocument/prepareRename` + `textDocument/rename` (`F2`),
+//!   suggesting unsupplied keys with `=$0`), and `textDocument/prepareRename` + `textDocument/rename` (`F2`),
 //! - `W0401` `DiagnosticTag.Unnecessary` (`"tags":[1]`) + `"unusedRanges"` editor fading on unreachable
 //!   statements after `: never`, `return`, `break`, and `continue` (including UTF-16 multi-byte string and
 //!   comment line column accuracy),
 //! - `FnRegionSummary` hover footers on `PathBuf.push`, `Vec.push`, and `String.push_str` showing finite
 //!   stack budgets and `0` spurious `may block` or `unbounded (recursive)` flags,
 //! - Incremental ranged `textDocument/didChange` break-and-restore resilience across `with`, `mod Name { … }`,
-//!   `@compile_assert`, and `@attr(key: …)` with zero `-32603` internal errors.
+//!   `@compile_assert`, and `@attr(key=val)` with zero `-32603` internal errors.
 //!
 //! All workspace fixtures execute inside isolated `.zig-cache/tmp/phase114g_lsp_*` directories.
 
@@ -675,7 +675,7 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
     const attr_cx =
         "/# `@attribute_schema` Argument-Key IntelliSense Verification Fixture\n" ++
         "/#\n" ++
-        "/# Exercises hover, `F12` definition, references, completion, and `F2` rename on `@endpoint(key: …)`.\n\n" ++
+        "/# Exercises hover, `F12` definition, references, completion, and `F2` rename on `@endpoint(key=val)`.\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Declarative HTTP endpoint schema.\n" ++
         "@attribute_schema(targets=[.Fn])\n" ++
@@ -803,7 +803,7 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
     try std.testing.expect(std.mem.indexOf(u8, def_frame, lib_uri) != null);
     try std.testing.expect(std.mem.indexOf(u8, def_frame, expected_def_line) != null);
 
-    // Verify `textDocument/references` includes schema field declaration + both `@endpoint(route_path: …)` sites (`3` total):
+    // Verify `textDocument/references` includes schema field declaration + both `@endpoint(route_path=val)` sites (`3` total):
     const refs_frame = findFrameByIdFragment(out.frames, "\"id\":23").?;
     try std.testing.expectEqual(@as(usize, 3), countOccurrences(refs_frame, "\"uri\":"));
 
@@ -813,7 +813,7 @@ test "test_lsp_phase114g_attribute_schema_key_hover_def_refs_completion_and_rena
     try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"auth_required=$0\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, comp_frame, "\"insertText\":\"route_path=$0\"") == null);
 
-    // Verify `F2` `prepareRename` + `rename` updates schema field + both `@endpoint(route_path: …)` sites (`3` edits):
+    // Verify `F2` `prepareRename` + `rename` updates schema field + both `@endpoint(route_path=val)` sites (`3` edits):
     const prep_frame = findFrameByIdFragment(out.frames, "\"id\":25").?;
     try std.testing.expect(std.mem.indexOf(u8, prep_frame, "\"placeholder\":\"route_path\"") != null);
 
@@ -968,7 +968,7 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
     const base_cx =
         "/# Incremental `didChange` Break-and-Restore Fixture for Phase 11.4g Syntax\n" ++
         "/#\n" ++
-        "/# Exercises `with`, `mod Name { … }`, `@compile_assert`, and `@attr(key: …)` under ranged edits.\n\n" ++
+        "/# Exercises `with`, `mod Name { … }`, `@compile_assert`, and `@attr(key=val)` under ranged edits.\n\n" ++
         "// ---------------------------------------- TYPES ----------------------------------------\n" ++
         "/| Schema used to test incremental `@tag_cfg(weight=…)` edits.\n" ++
         "@attribute_schema(targets=[.Fn])\n" ++
@@ -1054,7 +1054,7 @@ test "test_lsp_phase114g_incremental_did_change_resilience_across_with_mod_compi
     var prev_res_id = try allocator.dupe(u8, extractResultIdSlice(findFrameByIdFragment(out_open.frames, "\"id\":2").?).?);
     defer allocator.free(prev_res_id);
 
-    // [2] Execute 4 ranged break-and-restore cycles across `with`, `mod SubMod`, `@compile_assert`, and `@tag_cfg(weight:)`:
+    // [2] Execute 4 ranged break-and-restore cycles across `with`, `mod SubMod`, `@compile_assert`, and `@tag_cfg(weight=val)`:
     const BreakRestoreSpec = struct {
         needle: []const u8,
         broken_replacement: []const u8,
@@ -1424,7 +1424,7 @@ test "test_lsp_phase114g_inline_mod_lexical_scopes_with_guard_and_spaced_dual_us
     try std.testing.expect(findSemanticTokenAt(tokens, use_amp_pos, 1) == null);
     try std.testing.expectEqual(SEM_TOK_NAMESPACE, findSemanticTokenAt(tokens, use_sub_pos, 3).?.tok_type);
 
-    // [3] Hover on `Outer`, hover/definition on `with guard := …`, and in-mod `@in_outer(quota: …)` hover:
+    // [3] Hover on `Outer`, hover/definition on `with guard := …`, and in-mod `@in_outer(quota=val)` hover:
     const hover_outer = findFrameByIdFragment(out.frames, "\"id\":42").?;
     try std.testing.expect(std.mem.indexOf(u8, hover_outer, "Outer") != null);
     try std.testing.expect(std.mem.indexOf(u8, hover_outer, "Outer inline sub-module") != null);
@@ -1701,7 +1701,7 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
         std.mem.indexOf(u8, findLastPublishDiagnosticsForUri(out.frames, handlers_uri).?, "\"diagnostics\":[]") != null,
     );
 
-    // Cross-file `references` from both `schema.cx` declaration and `handlers.cx` `@worker_job(field_key: …)` site:
+    // Cross-file `references` from both `schema.cx` declaration and `handlers.cx` `@worker_job(field_key=val)` site:
     for ([_][]const u8{ "\"id\":60", "\"id\":61" }) |ref_id| {
         const ref_frame = findFrameByIdFragment(out.frames, ref_id).?;
         try std.testing.expectEqual(@as(usize, 3), countOccurrences(ref_frame, "\"uri\":"));
@@ -1709,7 +1709,7 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
         try std.testing.expectEqual(@as(usize, 2), countOccurrences(ref_frame, handlers_uri));
     }
 
-    // Direction 1 (`schema.cx` `pub field_key:` -> `@worker_job(field_key: …)` in `handlers.cx`):
+    // Direction 1 (`schema.cx` `pub field_key:` -> `@worker_job(field_key=val)` in `handlers.cx`):
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":62").?, "\"placeholder\":\"field_key\"") != null,
     );
@@ -1718,7 +1718,7 @@ test "test_lsp_phase114g_cross_module_bidirectional_attr_key_rename_and_referenc
     try std.testing.expect(std.mem.indexOf(u8, rename_from_schema, handlers_uri) != null);
     try std.testing.expectEqual(@as(usize, 3), countOccurrences(rename_from_schema, "\"newText\":\"queue_key\""));
 
-    // Direction 2 (`handlers.cx` `@worker_job(field_key: …)` -> `pub field_key:` in `schema.cx`):
+    // Direction 2 (`handlers.cx` `@worker_job(field_key=val)` -> `pub field_key:` in `schema.cx`):
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(out.frames, "\"id\":64").?, "\"placeholder\":\"field_key\"") != null,
     );

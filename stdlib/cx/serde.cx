@@ -3166,7 +3166,7 @@ test "serde derive struct attributes across JSON, TOML, and Binary" {
     let flat_only: TestFlatMeta = json.from_str[TestFlatMeta](&mut arena, "{}") catch unreachable;
     assert(flat_only.rev_count == 1_u32);
 
-    // Verify `deny_unknown_fields: true` rejects extra fields while `TestOpenRecord` skips nested unknown structures:
+    // Verify `deny_unknown_fields=true` rejects extra fields while `TestOpenRecord` skips nested unknown structures:
     assert_serde_err(
         own json.from_str[TestPkgConfig](
             &mut arena,

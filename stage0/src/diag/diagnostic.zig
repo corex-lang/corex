@@ -709,7 +709,7 @@ pub const DiagnosticCode = enum(u16) {
     /// Ergonomic alias for `.e0502_integer_constant_overflow`.
     pub const e0502_integer_overflow: DiagnosticCode = .e0502_integer_constant_overflow;
 
-    /// Returns the raw integer discriminant (`0..250`) of this `DiagnosticCode`.
+    /// Returns the raw integer discriminant (`0..DIAGNOSTIC_CATALOG.len`) of this `DiagnosticCode`.
     pub inline fn asInt(self: DiagnosticCode) u16 {
         return @backingInt(self);
     }

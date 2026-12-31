@@ -164,6 +164,15 @@ const PHASE4_SEED_ITEMS = [_][]const u8{
         "    PairCounter.with_seed(PairCounter.DEFAULT_SEED).count + nested.0.1 + nested.1;\n",
     "pub fn call_named_and_defaults(val_in: i32): i32 =>\n" ++
         "    affine_calc(val_in) + affine_calc(bias=5, base=val_in) + affine_calc(val_in, scale=3);\n",
+    "pub const DR34_LUT: [u32; _] = [4_u32, 8_u32];\n" ++
+        "pub fn foo(*, scale: i32 = 2, loc: i32): i32 => loc * scale;\n" ++
+        "pub fn dr34_pun_and_inferred_arrays(val: i32): i32 {\n" ++
+        "    let loc: i32 = val + (DR34_LUT[0] as% i32);\n" ++
+        "    let zero_pad: [u8; 4] = [0_u8; _];\n" ++
+        "    let pair_rep: [i32; 2] = [val; 2];\n" ++
+        "    let bonus: i32 = match zero_pad { [0_u8; _] => pair_rep[1], _ => 0 };\n" ++
+        "    return foo(loc=) + foo(scale=3, loc=) + bonus;\n" ++
+        "}\n",
     "pub fn read_port(raw: u16): PortNum!IoError {\n" ++
         "    if raw == 80 { return .Ok(PortNum(80)); }\n" ++
         "    return .Err(IoError { code: 404 });\n" ++
@@ -280,6 +289,9 @@ const PHASE4_MUTATION_SNIPPETS = [_][]const u8{
     "pub fn bad_opt_null(): i32? => .null;\n",
     "use core/mem;\npub fn bad_core_import(): i32 => 0;\n",
     "use cx/mem;\npub fn unresolved_cx_standalone(): i32 => 0;\n",
+    "pub fn bad_sig_len_hole(arr: &[u32; _]): usize => arr.len();\n",
+    "pub fn bad_unconstrained_repeat(): usize { let arr: [u8; _] = [0_u8; _]; return arr.len(); }\n",
+    "pub fn bad_repeat_pat_bind(arr: [u8; 2]): u8 => match arr { [val; 2] => val, _ => 0_u8 };\n",
 };
 
 /// Function body variants for incremental `CompilerDb` Phase 4 & `Phase 11.4b` parity fuzzing.
@@ -327,6 +339,11 @@ const PHASE4_BODY_VARIANTS = [_][]const u8{
         "    };\n" ++
         "    return .Ok(fsm_v);\n",
     "    let cx_word_sz: i32 = cx.mem.word_bytes();\n    return .Ok(input_val + cx_word_sz);\n",
+    "    let bonus: i32 = input_val + 3;\n" ++
+        "    let zero_pad: [u8; 4] = [0_u8; _];\n" ++
+        "    let pair_vals: [i32; 2] = [input_val; 2];\n" ++
+        "    let pat_bonus: i32 = match zero_pad { [0_u8; _] => pair_vals[1], _ => 0 };\n" ++
+        "    return .Ok(scale_step(input_val, factor=2, bonus=) + pat_bonus);\n",
     "    let direct_core_err: i32 = core.mem.word_bytes();\n    return .Ok(direct_core_err);\n",
     "    let bad_mismatch: bool = input_val;\n    let _keep = bad_mismatch;\n    return .Ok(0);\n",
 };

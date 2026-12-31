@@ -1984,7 +1984,7 @@ test "diff_slices_in MyersMinimal DP-LCS optimality, max_myers_d: 0 termination,
             == .Some(DiffOp { kind: .Equal, old_idx: 0_u32, new_idx: 0_u32, len: 5_u32, .. }),
     );
 
-    // [2] Exhaustive deterministic PRNG trials verifying `.MyersMinimal` exact DP-LCS optimality + `max_myers_d: 0` termination:
+    // [2] Exhaustive deterministic PRNG trials verifying `.MyersMinimal` exact DP-LCS optimality + `max_myers_d=0` termination:
     var prng_state = 0x9E37_79B9_7F4A_7C15_u64;
     var buf_a: [u8; 24] = [0_u8; 24];
     var buf_b: [u8; 24] = [0_u8; 24];

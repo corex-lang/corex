@@ -931,13 +931,13 @@ test "test_lsp_phase11_std04_cli_serde_test_bench_end_to_end_verification" {
     const h_bencher = findFrameByIdFragment(out_2.frames, "\"id\":27").?;
     try std.testing.expect(std.mem.indexOf(u8, h_bencher, "pub struct Bencher") != null);
 
-    // Assert `codeLens` (`1` `$(play) Run all tests` + `3` `$(play) Run test` = `4`, plus `1` `$(play) Run bench`) and `documentSymbol`:
+    // Assert `codeLens` (`1` `$(play)\u{00A0} Run all tests` + `3` `$(play)\u{00A0} Run test` = `4`, plus `1` `$(play)\u{00A0} Run bench`):
     const lens_frame = findFrameByIdFragment(out_2.frames, "\"id\":28").?;
     try std.testing.expectEqual(@as(usize, 4), countOccurrences(lens_frame, "\"command\":\"corex.runTest\""));
     try std.testing.expectEqual(@as(usize, 1), countOccurrences(lens_frame, "\"command\":\"corex.runBench\""));
-    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run all tests") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run test") != null);
-    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play) Run bench") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play)\u{00A0} Run all tests") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play)\u{00A0} Run test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lens_frame, "$(play)\u{00A0} Run bench") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 unit and deterministic sim probe") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 structured property probe") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "std04 async yield probe") != null);

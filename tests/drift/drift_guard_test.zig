@@ -3660,4 +3660,55 @@ test "test_drift_guard_phase114h_dr34_frozen_budgets_attr_specs_and_zero_retired
     try walkCxDirectoryZeroRetiredDocReturnSigil(allocator, io, "stdlib/cx");
     try checkFileZeroRetiredDocReturnSigil(allocator, io, "docs/llm_guide.md");
     try checkFileZeroRetiredDocReturnSigil(allocator, io, "docs/COMPARISONS.md");
+
+    // [5] Exact set equality between `INTRINSIC_NAME_MAP` (excluding `"cfg"`) and `meta.intrinsic.corex` in `corex.tmLanguage.json`:
+    const tm_opt_bytes: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        "../vscode-ext-corex/syntaxes/corex.tmLanguage.json",
+        allocator,
+        .limited(8 * 1024 * 1024),
+    ) catch |read_err| switch (read_err) {
+        error.FileNotFound => null,
+        else => return read_err,
+    };
+    if (tm_opt_bytes) |tm_bytes| {
+        defer allocator.free(tm_bytes);
+        const rule_anchor = "\"name\": \"meta.intrinsic.corex\"";
+        const rule_pos = std.mem.indexOf(u8, tm_bytes, rule_anchor) orelse
+            return error.MissingMetaIntrinsicRuleInTmLanguage;
+        const match_prefix = "\"match\": \"(@)(";
+        const prefix_pos = std.mem.indexOfPos(u8, tm_bytes, rule_pos, match_prefix) orelse
+            return error.MissingMetaIntrinsicAlternation;
+        const alt_start = prefix_pos + match_prefix.len;
+        const alt_end = std.mem.indexOfPos(u8, tm_bytes, alt_start, ")\\\\b\"") orelse
+            return error.UnterminatedMetaIntrinsicAlternation;
+
+        var tm_intrinsic_set: std.StringHashMapUnmanaged(void) = .empty;
+        defer tm_intrinsic_set.deinit(allocator);
+        var alt_iter = std.mem.splitScalar(u8, tm_bytes[alt_start..alt_end], '|');
+        while (alt_iter.next()) |tm_intr_name| {
+            try std.testing.expect(tm_intr_name.len > 0);
+            try std.testing.expect(!std.mem.eql(u8, tm_intr_name, "cfg"));
+            if (tm_intrinsic_set.contains(tm_intr_name)) {
+                std.debug.print("Duplicate @intrinsic in corex.tmLanguage.json: `@{s}`\n", .{tm_intr_name});
+                return error.DuplicateTmLanguageIntrinsic;
+            }
+            if (corex.type_system.INTRINSIC_NAME_MAP.get(tm_intr_name) == null) {
+                std.debug.print("Unknown @intrinsic in corex.tmLanguage.json: `@{s}`\n", .{tm_intr_name});
+                return error.UnknownTmLanguageIntrinsic;
+            }
+            try tm_intrinsic_set.put(allocator, tm_intr_name, {});
+        }
+
+        var expected_callable_count: usize = 0;
+        for (corex.type_system.INTRINSIC_NAME_MAP.keys()) |compiler_intr| {
+            if (std.mem.eql(u8, compiler_intr, "cfg")) continue;
+            expected_callable_count += 1;
+            if (!tm_intrinsic_set.contains(compiler_intr)) {
+                std.debug.print("Missing @intrinsic in corex.tmLanguage.json: `@{s}`\n", .{compiler_intr});
+                return error.MissingTmLanguageIntrinsic;
+            }
+        }
+        try std.testing.expectEqual(expected_callable_count, tm_intrinsic_set.count());
+    }
 }

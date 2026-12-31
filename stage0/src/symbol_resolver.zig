@@ -6812,6 +6812,13 @@ pub const SymbolTable = struct {
         try self.purgeFileMembersFromInherentScope(self.u8_slice_inherent_scope, target_fid);
     }
 
+    /// Returns `true` when `trait_sym` originates from `.std_core` or built-in compiler definitions.
+    inline fn isStdOrBuiltinTraitRecord(self: *const SymbolTable, trait_sym: SymbolRecord) bool {
+        return trait_sym.flags.is_builtin or
+            trait_sym.decl_span.file_id.isNone() or
+            self.getFilePackageId(trait_sym.decl_span.file_id) == .std_core;
+    }
+
     /// Registers `(target_ty, trait_sym_idx)` in `trait_impl_pairs` and updates $O(1)$ name/drop secondary indices.
     pub fn registerTraitImplPair(
         self: *SymbolTable,
@@ -6826,10 +6833,7 @@ pub const SymbolTable = struct {
         {
             try self.drop_trait_impl_types.put(self.allocator, target_ty.toU32(), {});
         }
-        const is_std_or_builtin = trait_sym.flags.is_builtin or
-            trait_sym.decl_span.file_id.isNone() or
-            self.getFilePackageId(trait_sym.decl_span.file_id) == .std_core;
-        if (is_std_or_builtin and !trait_sym.name.isNone()) {
+        if (self.isStdOrBuiltinTraitRecord(trait_sym) and !trait_sym.name.isNone()) {
             try self.std_trait_name_impl_pairs.put(
                 self.allocator,
                 packTraitNameImplKey(target_ty, trait_sym.name),
@@ -6838,17 +6842,50 @@ pub const SymbolTable = struct {
         }
     }
 
-    /// Removes `(target_ty, trait_sym_idx)` from `trait_impl_pairs` and `std_trait_name_impl_pairs` (e.g., `@secret` eviction).
+    /// Removes `(target_ty, trait_sym_idx)` from `trait_impl_pairs` and keeps secondary name/drop indices coherent.
     pub fn removeTraitImplPair(
         self: *SymbolTable,
         target_ty: TypeId,
         trait_sym_idx: SymbolIndex,
     ) void {
-        _ = self.trait_impl_pairs.remove(packTraitImplKey(target_ty, trait_sym_idx));
+        if (!self.trait_impl_pairs.remove(packTraitImplKey(target_ty, trait_sym_idx))) return;
         if (trait_sym_idx.isNone() or trait_sym_idx.asInt() >= self.symbols.items.len) return;
         const trait_sym = self.getSymbol(trait_sym_idx).*;
-        if (!trait_sym.name.isNone()) {
-            _ = self.std_trait_name_impl_pairs.remove(packTraitNameImplKey(target_ty, trait_sym.name));
+        if (self.isStdOrBuiltinTraitRecord(trait_sym) and !trait_sym.name.isNone()) {
+            var has_remaining_std_same_name = false;
+            var key_iter = self.trait_impl_pairs.keyIterator();
+            while (key_iter.next()) |packed_key| {
+                if (@as(u32, @truncate(packed_key.* >> 32)) != target_ty.toU32()) continue;
+                const other_trait_idx = SymbolIndex.fromInt(@truncate(packed_key.*));
+                if (other_trait_idx.isNone() or other_trait_idx.asInt() >= self.symbols.items.len) continue;
+                const other_sym = self.getSymbol(other_trait_idx).*;
+                if (other_sym.name == trait_sym.name and self.isStdOrBuiltinTraitRecord(other_sym)) {
+                    has_remaining_std_same_name = true;
+                    break;
+                }
+            }
+            if (!has_remaining_std_same_name) {
+                _ = self.std_trait_name_impl_pairs.remove(packTraitNameImplKey(target_ty, trait_sym.name));
+            }
+        }
+        if (std.mem.eql(u8, trait_sym.name_text, "Drop") or
+            std.mem.eql(u8, trait_sym.name_text, "AutoDrop"))
+        {
+            var has_remaining_drop = false;
+            var drop_iter = self.trait_impl_pairs.keyIterator();
+            while (drop_iter.next()) |packed_key| {
+                if (@as(u32, @truncate(packed_key.* >> 32)) != target_ty.toU32()) continue;
+                const other_trait_idx = SymbolIndex.fromInt(@truncate(packed_key.*));
+                if (other_trait_idx.isNone() or other_trait_idx.asInt() >= self.symbols.items.len) continue;
+                const other_name = self.getSymbol(other_trait_idx).name_text;
+                if (std.mem.eql(u8, other_name, "Drop") or std.mem.eql(u8, other_name, "AutoDrop")) {
+                    has_remaining_drop = true;
+                    break;
+                }
+            }
+            if (!has_remaining_drop) {
+                _ = self.drop_trait_impl_types.remove(target_ty.toU32());
+            }
         }
     }
 

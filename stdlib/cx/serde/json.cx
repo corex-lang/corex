@@ -2945,7 +2945,7 @@ pub fn to_str[T: Serialize](
     );
 }
 
-/| Serializes `val` (`&T`) into an owned JSON `String` (`pretty: true` enables 2-space indentation; `O(1)` buffer transfer when `> 23` bytes).
+/| Serializes `val` (`&T`) into an owned JSON `String` (`pretty=true` enables 2-space indentation; `O(1)` buffer transfer when `> 23` bytes).
 pub fn to_string[T: Serialize](val: &T, /, *, pretty: bool = false): String!SerdeError {
     let vec_buf: Vec[u8] = serialize_json_to_vec[T](val, pretty)?;
     let out_str: String = String.from_utf8(own vec_buf) catch {

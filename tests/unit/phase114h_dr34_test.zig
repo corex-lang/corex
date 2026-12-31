@@ -1,19 +1,20 @@
-//! Phase 11.4h (`DR-34` `ADR-34A` & `ADR-34B`) Language, 4-Tier Parity, LSP & Red-Team Regressions Suite
+//! Phase 11.4h (`DR-34` `ADR-34A` & `ADR-34B`) Language, 4-Tier Parity, LSP & Regression Verification Suite
 //!
 //! Exercises all Phase 11.4h surface-grammar, type-system, `corex check --fix`, `corex fmt`,
 //! 4-tier `--diff-backends` (`Pre-Opt MirVm`, `Post-Opt MirVm`, `--ofmt=c`, `LLVM`), `CompilerDb`
-//! `.cxi` Early Cutoff, `corex lsp`, and Stage-4 Red-Team (`[CRIT-1]`–`[CRIT-3]`, `[HIGH-1]`–`[HIGH-5]`,
-//! `[MED-1]`–`[MED-3]`) deliverables:
+//! `.cxi` & `lowerDefHir` Early Cutoff, and `corex lsp` deliverables:
 //! - `ADR-34A` compact `@attr(key=val)` and `foo(pos, key=val, loc=)` postfix punning (including
 //!   `f"{compute(loc=)=:#010x}"`, nested `f#"…"#`, `SW-035` `(x: u32 := 7)` non-collision, `ADR-22B`
-//!   MVS `E0420`/`E0401` pun visibility, `E0223`/`E0265`/`E0266` 1-pass autofixes, `[MED-3]` truncated
-//!   `foo(k=y :=` guard, and `W0202` `k=k` -> `k=` / `{ f: f }` -> `{ f }` folding vs. `fmt` on-save),
+//!   MVS `E0420`/`E0422`/`E0401` pun visibility without false `W0202`, `E0223`/`E0265`/`E0266` 1-pass autofixes,
+//!   truncated `foo(k=y :=` guard, and `W0202` `k=k` -> `k=` / `{ f: f }` -> `{ f }` folding vs. `fmt` on-save),
 //! - `ADR-34B` `[T; _]`, `[[T; _]; _]`, `@soa [T; _]`, `&[u8; _] = b"…"`, `[u8; _] = b"…".*`,
-//!   `[_; N] = [0_u8; _]`, `[TrackTag?; 4] = [.None; _]`, `[String?; 4] = [.None; _]`, and `[pat; N]` /
-//!   `[pat; _]` (including `N == 128 > 64` 4-block MIR loop + Maranget exhaustiveness), plus negative
-//!   `E0267`, `E0444` Signature Firewall, `E0460`, `E0458`, `E0401` ragged/`.*`, `E0304`, and `.cxi`
-//!   `pub const LUT: [u32; _]` Early-Cutoff invalidation,
-//! - All 11 Red-Team regressions (`[CRIT-1]`–`[CRIT-3]`, `[HIGH-1]`–`[HIGH-5]`, `[MED-1]`–`[MED-3]`).
+//!   `[_; N] = [0_u8; _]`, generic default parameters `[T?; 4] = [.None; _]` & `&[T?; 4] = &[.None; _]`,
+//!   `[TrackTag?; 4] = [.None; _]`, `[String?; 4] = [.None; _]`, single-lane `let [val; 1]` / `let [val; _]`,
+//!   and `[pat; N]` / `[pat; _]` (including `N == 128 > 64` 4-block MIR loop + Maranget exhaustiveness),
+//!   plus negative `E0267`, `E0444` Signature Firewall, `E0460`, `E0458`, `E0401` ragged/`.*`, `E0304`, and
+//!   `.cxi` / `lowerDefHir` Early-Cutoff invalidation,
+//! - Multi-module cold-open trait CodeLens, $O(1)$ linear-array MIR drop loops, `[DropTracker; 0]` single-drop,
+//!   `@deprecated` / `W0413` / `W0201` punned autofixes, and ranged `textDocument/didChange` LSP resilience.
 //!
 //! All disk and LSP workspace fixtures execute inside isolated `.zig-cache/tmp/phase114h_*` directories.
 
@@ -503,6 +504,30 @@ fn appendDidOpenFrame(
     try appendLspFrame(allocator, inbound_buf, msg_alloc.written());
 }
 
+/// Appends a single-range `textDocument/didChange` notification frame onto `inbound_buf`.
+fn appendRangedDidChangeFrame(
+    allocator: std.mem.Allocator,
+    inbound_buf: *std.ArrayListUnmanaged(u8),
+    uri_str: []const u8,
+    version_num: i64,
+    range_start: LineChar,
+    range_end: LineChar,
+    replacement_text: []const u8,
+) !void {
+    var msg_alloc = std.Io.Writer.Allocating.init(allocator);
+    defer msg_alloc.deinit();
+    try msg_alloc.writer.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":");
+    try writeEscapedJsonString(&msg_alloc.writer, uri_str);
+    try msg_alloc.writer.print(
+        ",\"version\":{d}}},\"contentChanges\":[{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}}," ++
+            "\"end\":{{\"line\":{d},\"character\":{d}}}}},\"text\":",
+        .{ version_num, range_start.line, range_start.character, range_end.line, range_end.character },
+    );
+    try writeEscapedJsonString(&msg_alloc.writer, replacement_text);
+    try msg_alloc.writer.writeAll("}]}}");
+    try appendLspFrame(allocator, inbound_buf, msg_alloc.written());
+}
+
 /// Parses the decimal `Content-Length` value from a raw LSP header block.
 fn extractFrameContentLength(header_bytes: []const u8) ?usize {
     var line_iter = std.mem.splitSequence(u8, header_bytes, "\r\n");
@@ -561,6 +586,21 @@ fn executeSessionTranscript(
 fn findFrameByIdFragment(frames: []const []const u8, id_fragment: []const u8) ?[]const u8 {
     for (frames) |frame_json| {
         if (std.mem.indexOf(u8, frame_json, id_fragment) != null) return frame_json;
+    }
+    return null;
+}
+
+/// Finds the most recent `textDocument/publishDiagnostics` frame targeting `target_uri`, or `null` when absent.
+fn findLastPublishDiagnosticsForUri(frames: []const []const u8, target_uri: []const u8) ?[]const u8 {
+    var idx: usize = frames.len;
+    while (idx > 0) {
+        idx -= 1;
+        const frame_json = frames[idx];
+        if (std.mem.indexOf(u8, frame_json, "\"method\":\"textDocument/publishDiagnostics\"") != null and
+            std.mem.indexOf(u8, frame_json, target_uri) != null)
+        {
+            return frame_json;
+        }
     }
     return null;
 }
@@ -771,7 +811,7 @@ test "test_phase114h_adr34a_positive_attributes_kwargs_punning_fmt_holes_and_sw0
     );
 }
 
-test "test_phase114h_adr34a_parser_autofix_matrix_and_med3_truncated_walrus_guard" {
+test "test_phase114h_adr34a_parser_autofix_matrix_and_truncated_walrus_guard" {
     const allocator = std.testing.allocator;
 
     const autofix_cases = [_]ParserAutofixCase{
@@ -885,7 +925,7 @@ test "test_phase114h_adr34a_parser_autofix_matrix_and_med3_truncated_walrus_guar
         }
     }
 
-    // `[MED-3]` Truncated `foo(k=y :=` and `foo(k=y := )` MUST NOT emit a broken `"(y :=")` wrap autofix:
+    // Truncated `foo(k=y :=` and `foo(k=y := )` MUST NOT emit a broken `"(y :=")` wrap autofix:
     for ([_][]const u8{
         "pub fn broken(): u32 { return foo(key=captured :=",
         "pub fn broken(): u32 { return foo(key=captured := ); }\n",
@@ -1438,13 +1478,13 @@ test "test_phase114h_adr34b_negative_matrix_e0267_autofix_and_cxi_early_cutoff" 
     }
 }
 
-// -------------------- Red-Team Regressions --------------------
+// ------------ Edge-Case & Integration Regressions -------------
 
-test "test_phase114h_redteam_crit1_cold_open_trait_codelens_rehash_across_24_modules" {
+test "test_phase114h_cold_open_trait_codelens_rehash_across_24_modules" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const ws_dir = try createTempWorkspaceDir(allocator, io, "crit1_codelens");
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "cold_codelens");
     defer {
         std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
         allocator.free(ws_dir);
@@ -1455,7 +1495,7 @@ test "test_phase114h_redteam_crit1_cold_open_trait_codelens_rehash_across_24_mod
         io,
         ws_dir,
         "corex.toml",
-        "[package]\nname = \"crit1-codelens\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n" ++
+        "[package]\nname = \"cold-codelens\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n" ++
             "[lsp]\ncode-lens-test-bench = true\n",
     );
 
@@ -1496,7 +1536,7 @@ test "test_phase114h_redteam_crit1_cold_open_trait_codelens_rehash_across_24_mod
     try lib_buf.appendSlice(
         allocator,
         "\n// ---------------------------------------- TYPES ----------------------------------------\n\n" ++
-            "/| Trait whose implementations span 24 unparsed sibling modules (`[CRIT-1]`).\n" ++
+            "/| Trait whose implementations span 24 unparsed sibling modules.\n" ++
             "pub trait Digestible {\n" ++
             "    /| Returns a 64-bit digest.\n" ++
             "    fn digest(&self): u64;\n" ++
@@ -1546,17 +1586,17 @@ test "test_phase114h_redteam_crit1_cold_open_trait_codelens_rehash_across_24_mod
 
     const lens_frame = findFrameByIdFragment(outcome.frames, "\"id\":40").?;
     if (std.mem.indexOf(u8, lens_frame, "\"title\":\"24 implementations\"") == null) {
-        std.debug.print("[CRIT-1] unexpected codeLens response:\n{s}\n", .{lens_frame});
+        std.debug.print("[cold_open_codelens] unexpected codeLens response:\n{s}\n", .{lens_frame});
     }
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "\"title\":\"24 implementations\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lens_frame, "\"command\":\"corex.peekLocations\"") != null);
 }
 
-test "test_phase114h_redteam_crit2_linear_unpack_1m_o1_mir_blocks_and_100_lane_runtime_drops" {
+test "test_phase114h_linear_unpack_1m_o1_mir_blocks_and_100_lane_runtime_drops" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] `[CRIT-2]` Compile-time $O(1)$ MIR basic-block bound (`< 32` blocks, `0` OOM/hang) on `1_000_000` lanes:
+    // [1] Compile-time $O(1)$ MIR basic-block bound (`< 32` blocks, `0` OOM/hang) on `1_000_000` lanes:
     {
         var db = try CompilerDb.init(allocator);
         defer db.deinit();
@@ -1601,9 +1641,9 @@ test "test_phase114h_redteam_crit2_linear_unpack_1m_o1_mir_blocks_and_100_lane_r
         try std.testing.expectEqual(@as(usize, 2), verified_fn_count);
     }
 
-    // [2] `[CRIT-2]` 4-tier runtime execution with `100 > 64` elements drops every element once across `[_; _]` & `[..]`:
+    // [2] 4-tier runtime execution with `100 > 64` elements drops every element once across `[_; _]` & `[..]`:
     const runtime_100_src =
-        \\/# `[CRIT-2]` 4-Tier Runtime Drop Loop Verification (`100 > 64` Elements)
+        \\/# 4-Tier Runtime Drop Loop Verification (`100 > 64` Elements)
         \\pub trait Drop {
         \\    fn drop(&mut self);
         \\}
@@ -1644,7 +1684,7 @@ test "test_phase114h_redteam_crit2_linear_unpack_1m_o1_mir_blocks_and_100_lane_r
         \\}
     ++ "\n";
 
-    var report = try expectFourTierParity(allocator, io, "crit2_runtime_100", runtime_100_src);
+    var report = try expectFourTierParity(allocator, io, "linear_drop_loop_100", runtime_100_src);
     defer report.deinit(allocator);
     try std.testing.expect(!report.outcomes[0].has_trapped);
     try std.testing.expectEqual(@as(i64, 42), report.outcomes[0].return_scalar_i64);
@@ -1655,12 +1695,12 @@ test "test_phase114h_redteam_crit2_linear_unpack_1m_o1_mir_blocks_and_100_lane_r
     try std.testing.expectEqual(@as(i64, 2099), report.outcomes[0].drop_trace[199]);
 }
 
-test "test_phase114h_redteam_crit3_zero_repeat_place_and_discard_runs_drop_once" {
+test "test_phase114h_zero_repeat_place_and_discard_runs_drop_once" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const crit3_src =
-        \\/# `[CRIT-3]` `[DropTracker { … }; 0]` Place, Borrow & Discard Single-Drop Verification
+    const zero_repeat_src =
+        \\/# `[DropTracker { … }; 0]` Place, Borrow & Discard Single-Drop Verification
         \\pub trait Drop {
         \\    fn drop(&mut self);
         \\}
@@ -1683,7 +1723,7 @@ test "test_phase114h_redteam_crit3_zero_repeat_place_and_discard_runs_drop_once"
         \\}
     ++ "\n";
 
-    var report = try expectFourTierParity(allocator, io, "crit3_zero_repeat_drop", crit3_src);
+    var report = try expectFourTierParity(allocator, io, "zero_repeat_drop", zero_repeat_src);
     defer report.deinit(allocator);
     try std.testing.expect(!report.outcomes[0].has_trapped);
     try std.testing.expectEqual(@as(i64, 0), report.outcomes[0].return_scalar_i64);
@@ -1694,14 +1734,14 @@ test "test_phase114h_redteam_crit3_zero_repeat_place_and_discard_runs_drop_once"
     );
 }
 
-test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressions" {
+test "test_phase114h_autofix_and_array_walrus_scoping_regressions" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] `[HIGH-1]`: `@deprecated(…, upgrade="use_port($0.port)")` on punned `use_cfg(cfg=)` -> `use_port(cfg.port)`:
+    // [1] `@deprecated(…, upgrade="use_port($0.port)")` on punned `use_cfg(cfg=)` -> `use_port(cfg.port)`:
     {
-        const high1_src =
-            \\/# `[HIGH-1]` Deprecated Upgrade Template Expansion on Punned `use_cfg(cfg=)`
+        const deprecated_pun_src =
+            \\/# Deprecated Upgrade Template Expansion on Punned `use_cfg(cfg=)`
             \\
             \\/| Endpoint configuration.
             \\@derive(Copy)
@@ -1721,7 +1761,12 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
             \\pub fn caller(cfg: Cfg, /): u16 => use_cfg(cfg=);
         ++ "\n";
 
-        var upg_res = try upgrade_engine.upgradeSource(allocator, high1_src, FileId.fromInt(1201), .{});
+        var upg_res = try upgrade_engine.upgradeSource(
+            allocator,
+            deprecated_pun_src,
+            FileId.fromInt(1201),
+            .{},
+        );
         defer upg_res.deinit(allocator);
         try std.testing.expect(
             std.mem.indexOf(u8, upg_res.upgraded_source, "use_port(cfg.port)") != null,
@@ -1734,9 +1779,9 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         defer db.deinit();
         var vfs_map = VfsSourceMap.init(allocator, &db.interner);
         defer vfs_map.deinit(io);
-        const fid = try vfs_map.setOverlay("src/high1.cx", high1_src, .root);
+        const fid = try vfs_map.setOverlay("src/dep_pun.cx", deprecated_pun_src, .root);
         try db.setPackageSourceRoot(.root, "src");
-        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/high1.cx", high1_src);
+        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/dep_pun.cx", deprecated_pun_src);
         try db.setExplicitLintTargetFiles(&.{fid});
 
         var fix_rep = try check_audit.applyCheckFixesOnDb(allocator, &db, .{
@@ -1746,15 +1791,15 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         });
         defer fix_rep.deinit(allocator);
         try std.testing.expect(!fix_rep.is_rolled_back);
-        const fixed_high1 = try db.getSourceText(fid);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high1, "use_port(cfg.port)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high1, "cfg=.port") == null);
+        const fixed_dep = try db.getSourceText(fid);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_dep, "use_port(cfg.port)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_dep, "cfg=.port") == null);
     }
 
-    // [2] `[HIGH-2]`: `W0413` (`pass-by-value`) autofix on `sink(val=)` and `Wrap { val }` -> `sink(val=&val)` & `Wrap { val: &val }`:
+    // [2] `W0413` (`pass-by-value`) autofix on `sink(val=)` and `Wrap { val }` -> `sink(val=&val)` & `Wrap { val: &val }`:
     {
-        const high2_src =
-            \\/# `[HIGH-2]` `W0413` Pass-By-Value Autofix on Punned `sink(val=)` & Shorthand `Wrap { val }`
+        const pass_by_val_src =
+            \\/# `W0413` Pass-By-Value Autofix on Punned `sink(val=)` & Shorthand `Wrap { val }`
             \\
             \\/| Borrowed value wrapper.
             \\pub struct Wrap {
@@ -1781,9 +1826,9 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         db.setTargetSpec(TargetSpec.X86_64_LINUX_GNU);
         var vfs_map = VfsSourceMap.init(allocator, &db.interner);
         defer vfs_map.deinit(io);
-        const fid = try vfs_map.setOverlay("src/high2.cx", high2_src, .root);
+        const fid = try vfs_map.setOverlay("src/pass_by_val.cx", pass_by_val_src, .root);
         try db.setPackageSourceRoot(.root, "src");
-        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/high2.cx", high2_src);
+        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/pass_by_val.cx", pass_by_val_src);
         try db.setExplicitLintTargetFiles(&.{fid});
 
         const pre_sink = try db.projectFileDiagnostics(fid);
@@ -1797,20 +1842,20 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         defer fix_rep.deinit(allocator);
         try std.testing.expect(!fix_rep.is_rolled_back);
 
-        const fixed_high2 = try db.getSourceText(fid);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high2, "fn relay(val: u32, /): u32") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high2, "Wrap { val: &val }") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high2, "sink(val=&val)") != null);
+        const fixed_pbv = try db.getSourceText(fid);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_pbv, "fn relay(val: u32, /): u32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_pbv, "Wrap { val: &val }") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_pbv, "sink(val=&val)") != null);
 
         const post_sink = try db.projectFileDiagnostics(fid);
         try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
         try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
     }
 
-    // [3] `[HIGH-3]`: `W0201` (`non-canonical-case`) autofix on recursive `walk(depth - 1, badParam=)` & `f"{walk(0, badParam=)}"`:
+    // [3] `W0201` (`non-canonical-case`) autofix on recursive `walk(depth - 1, badParam=)` & `f"{walk(0, badParam=)}"`:
     {
-        const high3_src =
-            \\/# `[HIGH-3]` `W0201` Recursive Punned Parameter Rename in AST & `f"…"` Holes
+        const camel_param_src =
+            \\/# `W0201` Recursive Punned Parameter Rename in AST & `f"…"` Holes
             \\
             \\/| Recursive walker with non-canonical camelCase parameter name.
             \\comptime fn walk(depth: u32, /, *, badParam: u32): u32 {
@@ -1829,9 +1874,9 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         defer db.deinit();
         var vfs_map = VfsSourceMap.init(allocator, &db.interner);
         defer vfs_map.deinit(io);
-        const fid = try vfs_map.setOverlay("src/high3.cx", high3_src, .root);
+        const fid = try vfs_map.setOverlay("src/camel_pun.cx", camel_param_src, .root);
         try db.setPackageSourceRoot(.root, "src");
-        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/high3.cx", high3_src);
+        try mountRootSourceIntoDb(&db, &vfs_map, fid, "src/camel_pun.cx", camel_param_src);
         try db.setExplicitLintTargetFiles(&.{fid});
 
         const pre_sink = try db.projectFileDiagnostics(fid);
@@ -1845,21 +1890,21 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
         defer fix_rep.deinit(allocator);
         try std.testing.expect(!fix_rep.is_rolled_back);
 
-        const fixed_high3 = try db.getSourceText(fid);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high3, "badParam") == null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high3, "bad_param: u32") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high3, "walk(depth - 1_u32, bad_param=)") != null);
-        try std.testing.expect(std.mem.indexOf(u8, fixed_high3, "f\"{walk(0_u32, bad_param=)}\"") != null);
+        const fixed_camel = try db.getSourceText(fid);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_camel, "badParam") == null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_camel, "bad_param: u32") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_camel, "walk(depth - 1_u32, bad_param=)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, fixed_camel, "f\"{walk(0_u32, bad_param=)}\"") != null);
 
         const post_sink = try db.projectFileDiagnostics(fid);
         try std.testing.expectEqual(@as(u32, 0), post_sink.error_count);
         try std.testing.expectEqual(@as(u32, 0), post_sink.warning_count);
     }
 
-    // [4] `[MED-1]`: `let pair: [_; 2] = [(val := 10), val + 5];` scopes `val` inside `[…]`, & `[_?; 2] = [.None, .Some(42_u32)]`:
+    // [4] `let pair: [_; 2] = [(val := 10), val + 5];` scopes `val` inside `[…]`, & `[_?; 2] = [.None, .Some(42_u32)]`:
     {
-        const med1_four_tier_src =
-            \\/# `[MED-1]` Array-Scoped `:=` & `[_?; 2] = [.None, .Some(42_u32)]` 4-Tier Verification
+        const array_walrus_src =
+            \\/# Array-Scoped `:=` & `[_?; 2] = [.None, .Some(42_u32)]` 4-Tier Verification
             \\pub fn main(): i32 {
             \\    let pair: [_; 2] = [(val := 10_i32), val + 5_i32];
             \\    let opt_arr: [_?; 2] = [.None, .Some(42_u32)];
@@ -1871,7 +1916,7 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
             \\    return pair[0] + pair[1] + second_opt + first_bonus;
             \\}
         ++ "\n";
-        var report = try expectFourTierParity(allocator, io, "med1_array_walrus_and_opt_hole", med1_four_tier_src);
+        var report = try expectFourTierParity(allocator, io, "array_walrus_and_opt_hole", array_walrus_src);
         defer report.deinit(allocator);
         try std.testing.expect(!report.outcomes[0].has_trapped);
         try std.testing.expectEqual(@as(i64, 70), report.outcomes[0].return_scalar_i64);
@@ -1889,11 +1934,11 @@ test "test_phase114h_redteam_high1_high2_high3_med1_autofix_and_scoping_regressi
     }
 }
 
-test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_default_and_comment_guard" {
+test "test_phase114h_lsp_pun_eq_rename_cross_file_sig_default_and_comment_guard" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    // [1] `[MED-2]` Direct `computeKwArgRenameEdit` unit check on `foo(param= /* keep */ old_loc)` -> `param`:
+    // [1] Direct `computeKwArgRenameEdit` unit check on `foo(param= /* keep */ old_loc)` -> `param`:
     {
         var arena = corex.BumpArena.init(allocator);
         defer arena.deinit();
@@ -1928,9 +1973,9 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
         try std.testing.expectEqualStrings("param", edit.replacement);
     }
 
-    // [2] Live `LspSession` verification for `[HIGH-4]` (`=` pun rename in AST & `f"…"`),
-    //     `[HIGH-5]` (cross-file signature default `Cfg.make(timeout_ms=250_u32)`), & `[MED-2]` (`F2` comment preservation):
-    const ws_dir = try createTempWorkspaceDir(allocator, io, "high4_high5_med2_lsp");
+    // [2] Live `LspSession` verification for `=` pun rename in AST & `f"…"`, cross-file signature
+    //     default `Cfg.make(timeout_ms=250_u32)`, and `F2` interior-comment preservation:
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "pun_eq_sig_default_lsp");
     defer {
         std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
         allocator.free(ws_dir);
@@ -1941,11 +1986,11 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
         io,
         ws_dir,
         "corex.toml",
-        "[package]\nname = \"lsp-dr34-redteam\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        "[package]\nname = \"lsp-dr34-pun-rename\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
     );
 
     const cfg_cx =
-        \\/# Cross-File Signature-Default Keyword Argument Callee (`[HIGH-5]`)
+        \\/# Cross-File Signature-Default Keyword Argument Callee
         \\
         \\// ---------------------------------------- TYPES ----------------------------------------
         \\
@@ -1965,25 +2010,25 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
     ++ "\n";
 
     const client_cx =
-        \\/# Client Module Exercising `[HIGH-4]`, `[HIGH-5]`, and `[MED-2]`
+        \\/# Client Module Exercising Punned `=` Rename, Cross-File Defaults & Comment Guards
         \\
         \\use ./cfg.Cfg;
         \\
         \\// ------------------------------------- PUBLIC API --------------------------------------
         \\
-        \\/| Callee invoked via punned `loc=` in AST and `f"…"` holes (`[HIGH-4]`).
+        \\/| Callee invoked via punned `loc=` in AST and `f"…"` holes.
         \\pub fn trace_at(*, loc: u32): u32 => loc + 1_u32;
         \\
         \\/| Callee invoked via punned `mut_loc=` to verify `var` vs `let` dual hover prefixes.
         \\pub fn trace_mut(*, mut_loc: u32): u32 => mut_loc;
         \\
-        \\/| Formats punned `trace_at(loc=)` inside an `f"…"` interpolation hole (`[HIGH-4]`).
+        \\/| Formats punned `trace_at(loc=)` inside an `f"…"` interpolation hole.
         \\pub comptime fn format_hole(loc: u32, /): str => f"{trace_at(loc=)}";
         \\
-        \\/| Helper for interior-comment local rename preservation (`[MED-2]`).
+        \\/| Helper for interior-comment local rename preservation.
         \\pub fn use_param(*, param: u32): u32 => param;
         \\
-        \\/| Cross-file signature default calling `Cfg.make(timeout_ms=250_u32)` (`[HIGH-5]`).
+        \\/| Cross-file signature default calling `Cfg.make(timeout_ms=250_u32)`.
         \\pub fn connect(cfg: Cfg = Cfg.make(timeout_ms=250_u32), /): u32 {
         \\    let loc: u32 = cfg.timeout_ms;
         \\    let ast_pun: u32 = trace_at(loc=);
@@ -2042,7 +2087,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
     try appendDidOpenFrame(allocator, &inbound, client_uri, 1, client_cx);
 
     const reqs = [_][]u8{
-        // `[HIGH-4]` `prepareRename` & `rename` directly on `=` of `trace_at(loc=);`:
+        // `prepareRename` & `rename` directly on `=` of `trace_at(loc=);`:
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
@@ -2056,7 +2101,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
                 "\"newName\":\"call_site\"}}}}",
             .{ client_uri, ast_pun_eq_pos.line, ast_pun_eq_pos.character },
         ),
-        // `[HIGH-4]` `prepareRename` & `rename` directly on `=` of `f"{trace_at(loc=)}"`:
+        // `prepareRename` & `rename` directly on `=` of `f"{trace_at(loc=)}"`:
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":52,\"method\":\"textDocument/prepareRename\",\"params\":{{" ++
@@ -2070,7 +2115,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
                 "\"newName\":\"call_site\"}}}}",
             .{ client_uri, hole_pun_eq_pos.line, hole_pun_eq_pos.character },
         ),
-        // `[HIGH-5]` Cross-file `references` & `rename` on `Cfg.make` parameter `timeout_ms`:
+        // Cross-file `references` & `rename` on `Cfg.make` parameter `timeout_ms`:
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":54,\"method\":\"textDocument/references\",\"params\":{{" ++
@@ -2085,7 +2130,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
                 "\"newName\":\"deadline_ms\"}}}}",
             .{ cfg_uri, timeout_param_pos.line, timeout_param_pos.character },
         ),
-        // `[MED-2]` `rename` on `old_loc` -> `param` across `param= // keep comment\n old_loc`:
+        // `rename` on `old_loc` -> `param` across `param= // keep comment\n old_loc`:
         try std.fmt.allocPrint(
             allocator,
             "{{\"jsonrpc\":\"2.0\",\"id\":56,\"method\":\"textDocument/rename\",\"params\":{{" ++
@@ -2115,7 +2160,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
     var outcome = try executeSessionTranscript(allocator, &session, inbound.items);
     defer outcome.deinit(allocator);
 
-    // Verify `[HIGH-4]` `prepareRename` & `rename` on `=` in both normal AST and `f"…"`:
+    // Verify `prepareRename` & `rename` on `=` in both normal AST and `f"…"`:
     const prep_ast = findFrameByIdFragment(outcome.frames, "\"id\":50").?;
     const ren_ast = findFrameByIdFragment(outcome.frames, "\"id\":51").?;
     const prep_hole = findFrameByIdFragment(outcome.frames, "\"id\":52").?;
@@ -2125,7 +2170,7 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
     try std.testing.expect(std.mem.indexOf(u8, ren_ast, "\"newText\":\"call_site=loc\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ren_hole, "\"newText\":\"call_site=loc\"") != null);
 
-    // Verify `[HIGH-5]` cross-file signature default `Cfg.make(timeout_ms=250_u32)` hit in `references` & `rename`:
+    // Verify cross-file signature default `Cfg.make(timeout_ms=250_u32)` hit in `references` & `rename`:
     const refs_timeout = findFrameByIdFragment(outcome.frames, "\"id\":54").?;
     const ren_timeout = findFrameByIdFragment(outcome.frames, "\"id\":55").?;
     const connect_sig_pos = locateUtf8Offset(client_cx, "pub fn connect(cfg: Cfg = Cfg.make(timeout_ms=250_u32)", 0);
@@ -2137,10 +2182,10 @@ test "test_phase114h_redteam_high4_high5_med2_lsp_pun_eq_rename_cross_file_sig_d
     try std.testing.expect(std.mem.indexOf(u8, ren_timeout, want_sig_line) != null);
     try std.testing.expect(std.mem.indexOf(u8, ren_timeout, "\"newText\":\"deadline_ms\"") != null);
 
-    // Verify `[MED-2]` `old_loc` -> `param` replaces `old_loc` on its line without deleting `// keep comment`:
-    const ren_med2 = findFrameByIdFragment(outcome.frames, "\"id\":56").?;
-    try std.testing.expect(std.mem.indexOf(u8, ren_med2, "\"newText\":\"\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, ren_med2, "\"newText\":\"param\"") != null);
+    // Verify `old_loc` -> `param` replaces `old_loc` on its line without deleting `// keep comment`:
+    const ren_comment_guard = findFrameByIdFragment(outcome.frames, "\"id\":56").?;
+    try std.testing.expect(std.mem.indexOf(u8, ren_comment_guard, "\"newText\":\"\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ren_comment_guard, "\"newText\":\"param\"") != null);
 
     // Verify punned dual hover renders `let loc: u32` for `let` bindings and `var mut_loc: u32` for `var` bindings:
     const let_hover = findFrameByIdFragment(outcome.frames, "\"id\":57").?;
@@ -2277,5 +2322,531 @@ test "test_phase114h_stdlib_math_incremental_did_change_cutoff" {
         try std.testing.expect(std.mem.indexOf(u8, restore_out.frames[0], "\"diagnostics\":[]") != null);
         const post_tc = session.db.telemetry.stage_executions[@intFromEnum(corex.query_db.QueryStage.typecheck_body)];
         try std.testing.expect((post_tc - pre_tc) < 350);
+    }
+}
+
+test "test_phase114h_single_lane_repeat_pattern_binding_without_false_e0234" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const single_lane_src =
+        \\/# Single-Element Repeat Pattern Binding Verification (`let [val; 1]` & `let [val; _]`)
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\
+        \\/| Unpacks a 1-element array via explicit repeat count `let [val; 1] = one;`.
+        \\pub fn unpack_explicit(one: [i32; 1], /): i32 {
+        \\    let [val; 1] = one;
+        \\    return val;
+        \\}
+        \\
+        \\/| Unpacks a 1-element array via inferred repeat count `let [val; _] = one;`.
+        \\pub fn unpack_inferred(one: [i32; 1], /): i32 {
+        \\    let [val; _] = one;
+        \\    return val;
+        \\}
+        \\
+        \\/| Unpacks a 1-element optional array via `match` `[.Some(val); _]`.
+        \\pub fn unpack_opt(one: [i32?; 1], /): i32 => match one {
+        \\    [.Some(val); _] => val,
+        \\    [.None; 1] => 0,
+        \\};
+        \\
+        \\/| Entry point verified across `CompilerDb` lints and all 4 execution tiers.
+        \\pub fn main(): i32 {
+        \\    return unpack_explicit([19_i32]) + unpack_inferred([23_i32]) + unpack_opt([.Some(8_i32)]);
+        \\}
+    ++ "\n";
+
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+    db.setSastStrict(true);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    try assertZeroDiagnosticsOnDb(
+        allocator,
+        &db,
+        &vfs_map,
+        FileId.fromInt(1300),
+        "single_lane_repeat_pat",
+        single_lane_src,
+    );
+
+    var report = try expectFourTierParity(allocator, io, "single_lane_repeat_pat", single_lane_src);
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    try std.testing.expectEqual(@as(i64, 50), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_phase114h_own_and_out_param_violations_suppress_false_w0202_pun_lint" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const own_missing_src =
+        \\/# Missing `own` Call-Site Modifier Must Not Emit False `W0202` `buf=` Pun Lint
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\
+        \\/| Non-`Copy` buffer record requiring explicit `own` transfer.
+        \\pub struct Buffer {
+        \\    /| Byte capacity.
+        \\    pub cap: usize,
+        \\}
+        \\
+        \\impl Buffer {
+        \\    /| Releases `Buffer` resources so `Buffer` is non-`Copy`.
+        \\    pub fn drop(&mut self) {
+        \\        @drop_trace(self.cap as% i64);
+        \\    }
+        \\}
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\
+        \\/| Consumes `buf` by value.
+        \\pub fn push_buf(*, buf: own Buffer): usize => buf.cap;
+        \\
+        \\/| Omits `own` on `push_buf(buf=buf)` (`E0420` expected, `0` `W0202`).
+        \\pub fn bad_own_caller(): usize {
+        \\    let buf = Buffer { cap: 64_usize };
+        \\    return push_buf(buf=buf);
+        \\}
+    ++ "\n";
+
+    const out_missing_src =
+        \\/# Missing `&out` Call-Site Modifier Must Not Emit False `W0202` `buf=` Pun Lint
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\
+        \\/| Writes into an out-parameter slot.
+        \\pub fn read_into(*, buf: &out u32) {
+        \\    buf.* = 99_u32;
+        \\}
+        \\
+        \\/| Omits `&out` on `read_into(buf=buf)` (`E0422` expected, `0` `W0202`).
+        \\pub fn bad_out_caller(): u32 {
+        \\    var buf: u32 = 0_u32;
+        \\    read_into(buf=buf);
+        \\    return buf;
+        \\}
+    ++ "\n";
+
+    var tc_own = try type_system.typecheckSource(allocator, FileId.fromInt(1310), own_missing_src);
+    defer tc_own.deinit();
+    try std.testing.expect(sinkHasCode(&tc_own.diagnostics, .e0420_missing_call_site_own));
+    try std.testing.expect(!sinkHasCode(&tc_own.diagnostics, .w0202_non_idiomatic_construct));
+
+    var tc_out = try type_system.typecheckSource(allocator, FileId.fromInt(1311), out_missing_src);
+    defer tc_out.deinit();
+    try std.testing.expect(sinkHasCode(&tc_out.diagnostics, .e0422_out_param_contract_violation));
+    try std.testing.expect(!sinkHasCode(&tc_out.diagnostics, .w0202_non_idiomatic_construct));
+
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    try db.setPackageSourceRoot(.root, "src");
+
+    const own_fid = try vfs_map.setOverlay("src/own_no_w0202.cx", own_missing_src, .root);
+    try mountRootSourceIntoDb(&db, &vfs_map, own_fid, "src/own_no_w0202.cx", own_missing_src);
+    const out_fid = try vfs_map.setOverlay("src/out_no_w0202.cx", out_missing_src, .root);
+    try mountRootSourceIntoDb(&db, &vfs_map, out_fid, "src/out_no_w0202.cx", out_missing_src);
+    try db.setExplicitLintTargetFiles(&.{ own_fid, out_fid });
+
+    const own_proj = try db.projectFileDiagnostics(own_fid);
+    try std.testing.expect(sinkHasCode(own_proj, .e0420_missing_call_site_own));
+    try std.testing.expect(!sinkHasCode(own_proj, .w0202_non_idiomatic_construct));
+
+    const out_proj = try db.projectFileDiagnostics(out_fid);
+    try std.testing.expect(sinkHasCode(out_proj, .e0422_out_param_contract_violation));
+    try std.testing.expect(!sinkHasCode(out_proj, .w0202_non_idiomatic_construct));
+}
+
+test "test_phase114h_generic_default_param_inferred_array_repeat_val_and_ref" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const generic_default_src =
+        \\/# Generic Default Parameters with Inferred-Length `[.None; _]` & `&[.None; _]`
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\
+        \\/| Non-`Copy` slot payload exercising non-trivial `[T?; 4] = [.None; _]` instantiation.
+        \\pub struct SlotItem {
+        \\    /| Payload tag.
+        \\    pub code: i32,
+        \\}
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\
+        \\/| Counts populated lanes in a by-value `[T?; 4] = [.None; _]` default parameter.
+        \\pub fn init[T](slots: [T?; 4] = [.None; _]): i32 {
+        \\    var count: i32 = 0;
+        \\    var i: usize = 0;
+        \\    while i < 4 {
+        \\        if slots[i] is .Some(_) {
+        \\            count += 1;
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    return count;
+        \\}
+        \\
+        \\/| Counts populated lanes in a borrowed `&[T?; 4] = &[.None; _]` default parameter.
+        \\pub fn init_ref[T](slots: &[T?; 4] = &[.None; _]): i32 {
+        \\    var count: i32 = 0;
+        \\    var i: usize = 0;
+        \\    while i < 4 {
+        \\        if slots[i] is .Some(_) {
+        \\            count += 1;
+        \\        }
+        \\        i += 1;
+        \\    }
+        \\    return count;
+        \\}
+        \\
+        \\/| Exercises omitted defaults and explicit arguments across scalar and non-`Copy` `T`.
+        \\pub fn main(): i32 {
+        \\    let empty_u32: i32 = init[u32]();
+        \\    let empty_item: i32 = init[SlotItem]();
+        \\    let empty_ref_u64: i32 = init_ref[u64]();
+        \\    let empty_ref_item: i32 = init_ref[SlotItem]();
+        \\    let custom_arr: [u32?; 4] = [.Some(10_u32), .None, .Some(20_u32), .None];
+        \\    let filled_val: i32 = init[u32](slots=[.None, .Some(7_u32), .None, .None]);
+        \\    let filled_ref: i32 = init_ref[u32](slots=&custom_arr);
+        \\    return (empty_u32 + empty_item + empty_ref_u64 + empty_ref_item) * 100 + filled_ref * 10 + filled_val;
+        \\}
+    ++ "\n";
+
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+    db.setSastStrict(true);
+    var vfs_map = VfsSourceMap.init(allocator, &db.interner);
+    defer vfs_map.deinit(io);
+    try assertZeroDiagnosticsOnDb(
+        allocator,
+        &db,
+        &vfs_map,
+        FileId.fromInt(1320),
+        "generic_default_repeat_hole",
+        generic_default_src,
+    );
+
+    var report = try expectFourTierParity(
+        allocator,
+        io,
+        "generic_default_repeat_hole",
+        generic_default_src,
+    );
+    defer report.deinit(allocator);
+    try std.testing.expect(!report.outcomes[0].has_trapped);
+    try std.testing.expectEqual(@as(i64, 21), report.outcomes[0].return_scalar_i64);
+}
+
+test "test_phase114h_incremental_lower_def_hir_early_cutoff_on_repeat_pat_mutation" {
+    const allocator = std.testing.allocator;
+
+    var db = try CompilerDb.init(allocator);
+    defer db.deinit();
+    db.setTargetSpec(TargetSpec.host());
+
+    const fid = FileId.fromInt(1330);
+    const fn_def = DefId.init(fid, 0);
+    const probe_four_def = DefId.init(fid, 1);
+    const probe_two_def = DefId.init(fid, 2);
+    const hir_query_key = corex.QueryKey.forDef(.lower_def_hir, fn_def).asU64();
+
+    const src_v1 =
+        \\pub comptime fn classify_pat(view: &[u8], /): i32 {
+        \\    return match view {
+        \\        [0_u8; 4] => 40,
+        \\        [0_u8; 2] => 20,
+        \\        _ => 99,
+        \\    };
+        \\}
+        \\pub const PROBE_FOUR: i32 = classify_pat(&[0_u8, 0_u8, 0_u8, 0_u8]);
+        \\pub const PROBE_TWO: i32 = classify_pat(&[1_u8, 1_u8]);
+    ++ "\n";
+
+    const src_v2 =
+        \\pub comptime fn classify_pat(view: &[u8], /): i32 {
+        \\    return match view {
+        \\        [0_u8; 8] => 40,
+        \\        [0_u8; 2] => 20,
+        \\        _ => 99,
+        \\    };
+        \\}
+        \\pub const PROBE_FOUR: i32 = classify_pat(&[0_u8, 0_u8, 0_u8, 0_u8]);
+        \\pub const PROBE_TWO: i32 = classify_pat(&[1_u8, 1_u8]);
+    ++ "\n";
+
+    const src_v3 =
+        \\pub comptime fn classify_pat(view: &[u8], /): i32 {
+        \\    return match view {
+        \\        [0_u8; 8] => 40,
+        \\        [1_u8; 2] => 20,
+        \\        _ => 99,
+        \\    };
+        \\}
+        \\pub const PROBE_FOUR: i32 = classify_pat(&[0_u8, 0_u8, 0_u8, 0_u8]);
+        \\pub const PROBE_TWO: i32 = classify_pat(&[1_u8, 1_u8]);
+    ++ "\n";
+
+    try db.setFilePackageId(fid, .root);
+    try db.setFilePath(fid, "src/hir_pat_cutoff.cx");
+
+    // [1] Revision 1 (`[0_u8; 4]` & `[0_u8; 2]`):
+    _ = try db.setInput(fid, src_v1, .low);
+    _ = try db.lowerDefHir(fn_def);
+    const hir_fp_v1 = db.memos.get(hir_query_key).?.output_fingerprint;
+    const mir_fp_v1 = (try db.buildDefMirArtifact(fn_def)).mir_fingerprint;
+    try std.testing.expectEqual(@as(i128, 40), (try db.evalComptimeDef(probe_four_def)).value.int_val);
+    try std.testing.expectEqual(@as(i128, 99), (try db.evalComptimeDef(probe_two_def)).value.int_val);
+
+    // [2] Revision 2 (`[0_u8; 4]` -> `[0_u8; 8]` repeat count change invalidates `lowerDefHir` & `buildDefMir`):
+    _ = try db.setInput(fid, src_v2, .low);
+    _ = try db.lowerDefHir(fn_def);
+    const hir_fp_v2 = db.memos.get(hir_query_key).?.output_fingerprint;
+    const mir_fp_v2 = (try db.buildDefMirArtifact(fn_def)).mir_fingerprint;
+    try std.testing.expect(!Fingerprint128.eql(hir_fp_v1, hir_fp_v2));
+    try std.testing.expect(!Fingerprint128.eql(mir_fp_v1, mir_fp_v2));
+    try std.testing.expectEqual(@as(i128, 99), (try db.evalComptimeDef(probe_four_def)).value.int_val);
+    try std.testing.expectEqual(@as(i128, 99), (try db.evalComptimeDef(probe_two_def)).value.int_val);
+
+    // [3] Revision 3 (`[0_u8; 2]` -> `[1_u8; 2]` sub-pattern change invalidates `lowerDefHir` & `buildDefMir`):
+    _ = try db.setInput(fid, src_v3, .low);
+    _ = try db.lowerDefHir(fn_def);
+    const hir_fp_v3 = db.memos.get(hir_query_key).?.output_fingerprint;
+    const mir_fp_v3 = (try db.buildDefMirArtifact(fn_def)).mir_fingerprint;
+    try std.testing.expect(!Fingerprint128.eql(hir_fp_v2, hir_fp_v3));
+    try std.testing.expect(!Fingerprint128.eql(mir_fp_v2, mir_fp_v3));
+    try std.testing.expectEqual(@as(i128, 99), (try db.evalComptimeDef(probe_four_def)).value.int_val);
+    try std.testing.expectEqual(@as(i128, 20), (try db.evalComptimeDef(probe_two_def)).value.int_val);
+}
+
+test "test_phase114h_lsp_ranged_did_change_break_and_restore_dr34_resilience" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ws_dir = try createTempWorkspaceDir(allocator, io, "did_change_dr34");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, ws_dir) catch {};
+        allocator.free(ws_dir);
+    }
+
+    try writeWorkspaceFile(
+        allocator,
+        io,
+        ws_dir,
+        "corex.toml",
+        "[package]\nname = \"lsp-phase114h-inc\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    );
+
+    const base_cx =
+        \\/# Incremental `didChange` Break-and-Restore Fixture for `DR-34` Constructs
+        \\/#
+        \\/# Exercises `loc=`, `[u32; _]`, `@std_cap_boundary(emits=[fs])` with `use cx/fs;`, and `f"{call(key=)}"`.
+        \\
+        \\use cx/fs;
+        \\
+        \\// ---------------------------------------- TYPES ----------------------------------------
+        \\
+        \\/| Alias referencing imported filesystem module namespace.
+        \\pub type ProbeFsErr = fs.FsError;
+        \\
+        \\// --------------------------------------- CONSTS ----------------------------------------
+        \\
+        \\/| Inferred-length constant lookup table edited via ranged deltas.
+        \\pub const LUT_WORDS: [u32; _] = [10_u32, 20_u32, 30_u32];
+        \\
+        \\// ------------------------------------- PUBLIC API --------------------------------------
+        \\
+        \\/| Boundary helper exercising capability-atom hover alongside `cx/fs`.
+        \\@std_cap_boundary(emits=[fs])
+        \\pub fn boundary_step(*, loc: u32, key: u32 = 5_u32): u32 => loc + key + LUT_WORDS[0_usize];
+        \\
+        \\/| Formats punned keyword calls inside a compile-time interpolation hole.
+        \\pub comptime fn render_step(loc: u32, key: u32, /): str => f"{boundary_step(loc=, key=)}";
+        \\
+        \\/| Forwards punned keyword arguments at expression and format-hole sites.
+        \\pub fn run_probe(loc: u32, /): usize {
+        \\    return (boundary_step(loc=) as usize) + (comptime render_step(3_u32, 7_u32)).len();
+        \\}
+    ++ "\n";
+    try writeWorkspaceFile(allocator, io, ws_dir, "src/lib.cx", base_cx);
+
+    const ws_uri = try resolvePathToFileUri(allocator, io, ws_dir);
+    defer allocator.free(ws_uri);
+    const lib_disk = try std.fmt.allocPrint(allocator, "{s}/src/lib.cx", .{ws_dir});
+    defer allocator.free(lib_disk);
+    const lib_uri = try resolvePathToFileUri(allocator, io, lib_disk);
+    defer allocator.free(lib_uri);
+
+    var session = try lsp_server.LspSession.init(allocator, io, null, null, .{ .is_internal_core = true });
+    defer session.deinit();
+    session.bindInternalPointers();
+
+    const fs_cap_pos = locateUtf8Offset(
+        base_cx,
+        "\n@std_cap_boundary(emits=[fs])",
+        "\n@std_cap_boundary(emits=[".len,
+    );
+    const hole_key_eq_pos = locateUtf8Offset(
+        base_cx,
+        "f\"{boundary_step(loc=, key=)}\"",
+        "f\"{boundary_step(loc=, key=".len,
+    );
+
+    // [1] Open clean v1 baseline and confirm `0` diagnostics, `@std_cap_boundary(emits=[fs])` hover, and `=` hole trigger:
+    var open_turn: std.ArrayListUnmanaged(u8) = .empty;
+    defer open_turn.deinit(allocator);
+    {
+        const init_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{" ++
+                "\"rootUri\":\"{s}\",\"capabilities\":{{\"general\":{{\"positionEncodings\":[\"utf-8\"]}}}}}}}}",
+            .{ws_uri},
+        );
+        defer allocator.free(init_req);
+        try appendLspFrame(allocator, &open_turn, init_req);
+    }
+    try appendLspFrame(allocator, &open_turn, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try appendDidOpenFrame(allocator, &open_turn, lib_uri, 1, base_cx);
+    {
+        const cap_hover_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+            .{ lib_uri, fs_cap_pos.line, fs_cap_pos.character },
+        );
+        defer allocator.free(cap_hover_req);
+        try appendLspFrame(allocator, &open_turn, cap_hover_req);
+
+        const hole_comp_req = try std.fmt.allocPrint(
+            allocator,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{{" ++
+                "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                "\"context\":{{\"triggerKind\":2,\"triggerCharacter\":\"=\"}}}}}}",
+            .{ lib_uri, hole_key_eq_pos.line, hole_key_eq_pos.character },
+        );
+        defer allocator.free(hole_comp_req);
+        try appendLspFrame(allocator, &open_turn, hole_comp_req);
+    }
+
+    var out_open = try executeSessionTranscript(allocator, &session, open_turn.items);
+    defer out_open.deinit(allocator);
+    const open_pub_diag = findLastPublishDiagnosticsForUri(out_open.frames, lib_uri).?;
+    if (std.mem.indexOf(u8, open_pub_diag, "\"diagnostics\":[]") == null) {
+        std.debug.print("unexpected clean v1 diagnostics:\n{s}\n", .{open_pub_diag});
+    }
+    try std.testing.expect(std.mem.indexOf(u8, open_pub_diag, "\"diagnostics\":[]") != null);
+
+    const open_cap_hover = findFrameByIdFragment(out_open.frames, "\"id\":2").?;
+    try std.testing.expect(std.mem.indexOf(u8, open_cap_hover, "\"result\":null") == null);
+    try std.testing.expect(std.mem.indexOf(u8, open_cap_hover, "fs") != null);
+    try std.testing.expect(findFrameByIdFragment(out_open.frames, "\"id\":3") != null);
+
+    // [2] Ranged break-and-restore across `boundary_step(loc=)` -> `loc:` and `[u32; _]` -> `[u32; ]`:
+    const RangedCycle = struct {
+        needle: []const u8,
+        broken_replacement: []const u8,
+    };
+    const cycles = [_]RangedCycle{
+        .{
+            .needle = "boundary_step(loc=)",
+            .broken_replacement = "boundary_step(loc:)",
+        },
+        .{
+            .needle = "LUT_WORDS: [u32; _]",
+            .broken_replacement = "LUT_WORDS: [u32; ]",
+        },
+    };
+
+    var doc_ver: i64 = 2;
+    for (cycles, 0..) |cycle, cycle_idx| {
+        const start_pos = locateUtf8Offset(base_cx, cycle.needle, 0);
+        const end_pos = locateUtf8Offset(base_cx, cycle.needle, cycle.needle.len);
+        const broken_end_pos = LineChar{
+            .line = start_pos.line,
+            .character = start_pos.character + @as(u32, @intCast(cycle.broken_replacement.len)),
+        };
+
+        var break_turn: std.ArrayListUnmanaged(u8) = .empty;
+        defer break_turn.deinit(allocator);
+        try appendRangedDidChangeFrame(
+            allocator,
+            &break_turn,
+            lib_uri,
+            doc_ver,
+            start_pos,
+            end_pos,
+            cycle.broken_replacement,
+        );
+        doc_ver += 1;
+
+        const base_id = 100 + @as(u32, @intCast(cycle_idx * 10));
+        const break_reqs = [_][]u8{
+            try std.fmt.allocPrint(
+                allocator,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/semanticTokens/full\"," ++
+                    "\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}",
+                .{ base_id, lib_uri },
+            ),
+            try std.fmt.allocPrint(
+                allocator,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/hover\",\"params\":{{" ++
+                    "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}}}}}",
+                .{ base_id + 1, lib_uri, fs_cap_pos.line, fs_cap_pos.character },
+            ),
+            try std.fmt.allocPrint(
+                allocator,
+                "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"textDocument/completion\",\"params\":{{" ++
+                    "\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":{d},\"character\":{d}}}," ++
+                    "\"context\":{{\"triggerKind\":2,\"triggerCharacter\":\"=\"}}}}}}",
+                .{ base_id + 2, lib_uri, hole_key_eq_pos.line, hole_key_eq_pos.character },
+            ),
+        };
+        defer for (break_reqs) |req_buf| allocator.free(req_buf);
+        for (break_reqs) |req_buf| {
+            try appendLspFrame(allocator, &break_turn, req_buf);
+        }
+
+        var out_break = try executeSessionTranscript(allocator, &session, break_turn.items);
+        defer out_break.deinit(allocator);
+        const broken_pub = findLastPublishDiagnosticsForUri(out_break.frames, lib_uri).?;
+        try std.testing.expect(std.mem.indexOf(u8, broken_pub, "\"diagnostics\":[]") == null);
+
+        var id_buf: [24]u8 = undefined;
+        try std.testing.expect(
+            findFrameByIdFragment(out_break.frames, try std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{base_id})) != null,
+        );
+        try std.testing.expect(
+            findFrameByIdFragment(out_break.frames, try std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{base_id + 1})) != null,
+        );
+        try std.testing.expect(
+            findFrameByIdFragment(out_break.frames, try std.fmt.bufPrint(&id_buf, "\"id\":{d}", .{base_id + 2})) != null,
+        );
+
+        var restore_turn: std.ArrayListUnmanaged(u8) = .empty;
+        defer restore_turn.deinit(allocator);
+        try appendRangedDidChangeFrame(
+            allocator,
+            &restore_turn,
+            lib_uri,
+            doc_ver,
+            start_pos,
+            broken_end_pos,
+            cycle.needle,
+        );
+        doc_ver += 1;
+
+        var out_restore = try executeSessionTranscript(allocator, &session, restore_turn.items);
+        defer out_restore.deinit(allocator);
+        const restored_pub = findLastPublishDiagnosticsForUri(out_restore.frames, lib_uri).?;
+        if (std.mem.indexOf(u8, restored_pub, "\"diagnostics\":[]") == null) {
+            std.debug.print("unexpected post-restore diagnostics:\n{s}\n", .{restored_pub});
+        }
+        try std.testing.expect(std.mem.indexOf(u8, restored_pub, "\"diagnostics\":[]") != null);
     }
 }

@@ -2915,7 +2915,7 @@ test "test_lsp_dr25_manifest_config_w0xxx_slug_codelens_expect_hover_and_live_re
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "<sub>") != null);
     try std.testing.expect(std.mem.indexOf(u8, slug_hover_frame, "autofix (`--fix-unsafe`)</sub>") != null);
     try std.testing.expect(
-        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":4").?, "$(play) Run test") != null,
+        std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":4").?, "$(play)\u{00A0} Run test") != null,
     );
     try std.testing.expect(
         std.mem.indexOf(u8, findFrameByIdFragment(outcome.frames, "\"id\":5").?, "\"result\":[]") != null,
@@ -5567,10 +5567,10 @@ test "test_lsp_post_impl_test_body_hover_tokens_test_keyword_and_cfg_predicate_h
     defer out.deinit(allocator);
     try std.testing.expectEqual(@as(u8, 0), out.exit_code);
 
-    // [1] `@cfg(target.os …)` hover cards resolve `@cfg(target.<key>)` and `target.os: str` with active values:
+    // [1] `@cfg(target.os …)` hover cards resolve `mod target` and `target.os: str` with active values:
     const h_target = findFrameByIdFragment(out.frames, "\"id\":2").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_target, "@cfg(target.<key>)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_target, "mod ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "mod target") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_target, "@cfg(target.<key>)") == null);
     try std.testing.expect(std.mem.indexOf(u8, h_target, "**active:**") != null);
 
     const h_os = findFrameByIdFragment(out.frames, "\"id\":3").?;
@@ -7043,8 +7043,8 @@ test "test_lsp_phase114a_hover_no_mod_intermediate_use_segments_xor_vs_caret_and
     try std.testing.expect(std.mem.indexOf(u8, h_sub, "mod ") == null);
 
     const h_cfg = findFrameByIdFragment(out.frames, "\"id\":14").?;
-    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "@cfg(cfg.<key>)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "mod ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "mod cfg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h_cfg, "@cfg(cfg.<key>)") == null);
 
     const h_b3_expr = findFrameByIdFragment(out.frames, "\"id\":15").?;
     try std.testing.expect(std.mem.indexOf(u8, h_b3_expr, "use blake3") != null);

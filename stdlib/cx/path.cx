@@ -1937,7 +1937,7 @@ fn normalize_lexical_in_with_flavor(
     return copy_bytes_to_arena_path(arena, norm_buf.as_bytes());
 }
 
-/| Computes `path` relative to `base` under `flavor` (`walk_up: false` strips prefix; `walk_up: true` emits `..` hops).
+/| Computes `path` relative to `base` under `flavor` (`walk_up=false` strips prefix; `walk_up=true` emits `..` hops).
 fn relative_to_with_flavor(
     path: Path,
     base: Path,
@@ -3451,7 +3451,7 @@ impl Path | PathBuf {
     pub fn ends_with_path(&self, child: Path, /): bool =>
         ends_with_with_flavor(self.as_path(), child, ACTIVE_FLAVOR);
 
-    /| Computes `self` relative to `base` (`walk_up: false` strips prefix; `walk_up: true` emits `..` hops).
+    /| Computes `self` relative to `base` (`walk_up=false` strips prefix; `walk_up=true` emits `..` hops).
     /|
     /| : base: Anchor path against which `self` is relativized.
     /| : walk_up: When `true`, climbs shared ancestors with `..` (`.None` across distinct roots or drives).
@@ -4272,7 +4272,7 @@ impl CompiledGlob {
     @no_alloc @no_panic @must_use
     pub fn has_globstar(&self): bool => self.first_globstar_seg != GLOB_NO_GLOBSTAR_SEG;
 
-    /| Returns `true` when `self` was compiled with `ignore_ascii_case: true`.
+    /| Returns `true` when `self` was compiled with `ignore_ascii_case=true`.
     @no_alloc @no_panic @must_use
     pub fn is_ignore_ascii_case(&self): bool => (self.flags & GLOB_FLAG_IGNORE_CASE) != 0_u16;
 
@@ -5103,7 +5103,7 @@ test "lexical dissection matrix, suffix mutations, join_in, and relative_to(walk
     assert(arena_joined.name() == .Some("bce.cx"));
     assert(arena_joined.is_relative_to((Path("compiler") / "mir").as_path()));
 
-    // [5] `relative_to` (`walk_up: false` vs `walk_up: true`):
+    // [5] `relative_to` (`walk_up=false` vs `walk_up=true`):
     let target_pos = test_flavor_path("/usr/local/bin/corex", .Posix);
     let base_sub = test_flavor_path("/usr/local", .Posix);
     let base_sib = test_flavor_path("/usr/lib/clang", .Posix);

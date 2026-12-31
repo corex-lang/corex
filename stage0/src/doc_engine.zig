@@ -703,7 +703,7 @@ fn resolveCrossModuleImplOrReexportIndex(
 const ExtractedCstContracts = struct {
     /// Explicit `@no_alloc` / `@no_panic` / `@no_block` / `@max_stack` flags.
     contracts: FnContractScratchMask = .{},
-    /// Explicit `@std_cap_boundary(emits: […])` or `unsafe`/`extern` capability bits.
+    /// Explicit `@std_cap_boundary(emits=[…])` or `unsafe`/`extern` capability bits.
     effects: EffectCapabilityMask = .{},
     /// Explicit `@max_stack(N)` byte ceiling (`0` when unannotated).
     max_stack_bytes: u32 = 0,
@@ -4697,6 +4697,122 @@ fn formatInlineContractBadgeAlloc(
     return wrapped;
 }
 
+/// Returns `true` when `byte` can continue an ASCII identifier (`[A-Za-z0-9_]`).
+inline fn isSigIdentContinue(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// Returns `true` when `text[start_idx..]` begins with `count` consecutive `expected` bytes.
+inline fn hasRepeatedSigByteAt(text: []const u8, start_idx: usize, expected: u8, count: usize) bool {
+    if (start_idx + count > text.len) return false;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        if (text[start_idx + i] != expected) return false;
+    }
+    return true;
+}
+
+/// Advances past a balanced `{expr}` interpolation hole inside `f"…"` signature literals.
+fn skipBalancedSigBraceHole(text: []const u8, after_lbrace: usize, depth: u8) usize {
+    var cursor = after_lbrace;
+    var brace_depth: u32 = 1;
+    while (cursor < text.len and brace_depth > 0) {
+        if (trySkipSignatureLiteral(text, cursor, depth)) |next_idx| {
+            cursor = next_idx;
+            continue;
+        }
+        if (text[cursor] == '{') {
+            brace_depth += 1;
+        } else if (text[cursor] == '}') {
+            brace_depth -= 1;
+        }
+        cursor += 1;
+    }
+    return cursor;
+}
+
+/// Skips a `'…'`/`b'…'` char literal or `"…"`/`b"…"`/`r#*"…"#*`/`br#*"…"#*`/`#+"…"+#`/`f#*"…"#*` string literal at `idx`.
+fn trySkipSignatureLiteral(text: []const u8, idx: usize, depth: u8) ?usize {
+    if (idx >= text.len) return null;
+    const lead_byte = text[idx];
+    const at_ident_start = (idx == 0 or !isSigIdentContinue(text[idx - 1]));
+
+    // [1] Character and byte-character literals (`'…'`, `b'…'`):
+    if (lead_byte == '\'' or (at_ident_start and lead_byte == 'b' and idx + 1 < text.len and text[idx + 1] == '\'')) {
+        var cursor = idx + (if (lead_byte == 'b') @as(usize, 2) else 1);
+        while (cursor < text.len) {
+            if (text[cursor] == '\\') {
+                cursor = @min(cursor + 2, text.len);
+                continue;
+            }
+            if (text[cursor] == '\'') return cursor + 1;
+            cursor += 1;
+        }
+        return text.len;
+    }
+
+    // [2] Plain, byte, format, and raw `#*`-delimited string literals:
+    var is_raw = false;
+    var is_fmt = false;
+    var hash_start: usize = idx;
+    var allow_zero_hashes = false;
+    if (lead_byte == '"') {
+        allow_zero_hashes = true;
+    } else if (lead_byte == '#') {
+        is_raw = true;
+    } else if (at_ident_start and lead_byte == 'r') {
+        is_raw = true;
+        allow_zero_hashes = true;
+        hash_start = idx + 1;
+    } else if (at_ident_start and lead_byte == 'b' and idx + 1 < text.len) {
+        if (text[idx + 1] == 'r') {
+            is_raw = true;
+            allow_zero_hashes = true;
+            hash_start = idx + 2;
+        } else if (text[idx + 1] == '"') {
+            allow_zero_hashes = true;
+            hash_start = idx + 1;
+        } else {
+            return null;
+        }
+    } else if (at_ident_start and lead_byte == 'f') {
+        is_fmt = true;
+        allow_zero_hashes = true;
+        hash_start = idx + 1;
+    } else {
+        return null;
+    }
+
+    var scan = hash_start;
+    while (scan < text.len and text[scan] == '#') : (scan += 1) {}
+    const hash_count = scan - hash_start;
+    if ((!allow_zero_hashes and hash_count == 0) or scan >= text.len or text[scan] != '"') {
+        return null;
+    }
+
+    var cursor = scan + 1;
+    while (cursor < text.len) {
+        const cur_byte = text[cursor];
+        if (!is_raw and cur_byte == '\\') {
+            cursor = @min(cursor + 2, text.len);
+            continue;
+        }
+        if (cur_byte == '"' and hasRepeatedSigByteAt(text, cursor + 1, '#', hash_count)) {
+            return cursor + 1 + hash_count;
+        }
+        if (is_fmt and !is_raw and cur_byte == '{' and depth < 16) {
+            if (cursor + 1 < text.len and text[cursor + 1] == '{') {
+                cursor += 2;
+                continue;
+            }
+            cursor = skipBalancedSigBraceHole(text, cursor + 1, depth + 1);
+            continue;
+        }
+        cursor += 1;
+    }
+    return text.len;
+}
+
 /// Splits a long single-line callable signature (`> max_cols`) across multiple indented lines for readable cards.
 fn appendWrappedSignatureLines(
     allocator: std.mem.Allocator,
@@ -4709,57 +4825,112 @@ fn appendWrappedSignatureLines(
         return;
     }
 
-    // Locate top-level `(` .. `)` parameter list outside `[…]` generic brackets:
+    // Locate top-level `(` .. `)` parameter list outside literals, `[…]` generics, and `{…}` braces:
     var bracket_depth: u32 = 0;
+    var brace_depth: u32 = 0;
+    var paren_depth: u32 = 0;
     var open_paren: ?usize = null;
     var close_paren: ?usize = null;
-    var paren_depth: u32 = 0;
-    for (sig, 0..) |ch_b, idx| {
-        if (ch_b == '[' and open_paren == null) {
+    var idx: usize = if (std.mem.startsWith(u8, sig, "pub("))
+        if (std.mem.indexOfScalar(u8, sig, ')')) |vis_close| vis_close + 1 else 0
+    else
+        0;
+    while (idx < sig.len) {
+        if (trySkipSignatureLiteral(sig, idx, 0)) |next_idx| {
+            idx = next_idx;
+            continue;
+        }
+        const ch_b = sig[idx];
+        if (ch_b == '[') {
             bracket_depth += 1;
-        } else if (ch_b == ']' and open_paren == null) {
+        } else if (ch_b == ']') {
             bracket_depth -|= 1;
-        } else if (ch_b == '(' and bracket_depth == 0) {
+        } else if (ch_b == '{') {
+            brace_depth += 1;
+        } else if (ch_b == '}') {
+            brace_depth -|= 1;
+        } else if (ch_b == '(' and (open_paren != null or (bracket_depth == 0 and brace_depth == 0))) {
             if (open_paren == null) open_paren = idx;
             paren_depth += 1;
         } else if (ch_b == ')' and open_paren != null) {
             paren_depth -|= 1;
-            if (paren_depth == 0) {
+            if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
                 close_paren = idx;
                 break;
             }
         }
+        idx += 1;
     }
 
-    if (open_paren == null or close_paren == null or close_paren.? <= open_paren.? + 1) {
+    if (open_paren == null or close_paren == null or close_paren.? <= open_paren.? + 1 or
+        std.mem.trim(u8, sig[open_paren.? + 1 .. close_paren.?], " \t").len == 0)
+    {
         try out_lines.append(allocator, try allocator.dupe(u8, sig));
         return;
     }
 
-    const op_i = open_paren.?;
-    const cl_i = close_paren.?;
-    try out_lines.append(allocator, try allocator.dupe(u8, sig[0 .. op_i + 1]));
+    const open_idx = open_paren.?;
+    const close_idx = close_paren.?;
+    try out_lines.append(allocator, try allocator.dupe(u8, sig[0 .. open_idx + 1]));
 
-    const inner = sig[op_i + 1 .. cl_i];
+    const inner = sig[open_idx + 1 .. close_idx];
+    var params: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer params.deinit(allocator);
+
     var piece_start: usize = 0;
-    var sub_b: u32 = 0;
-    var sub_p: u32 = 0;
-    for (inner, 0..) |ch_b, idx| {
-        if (ch_b == '[') sub_b += 1 else if (ch_b == ']') sub_b -|= 1;
-        if (ch_b == '(') sub_p += 1 else if (ch_b == ')') sub_p -|= 1;
-        if (ch_b == ',' and sub_b == 0 and sub_p == 0) {
-            const trimmed_param = std.mem.trim(u8, inner[piece_start..idx], " \t");
-            if (trimmed_param.len > 0) {
-                try out_lines.append(allocator, try std.fmt.allocPrint(allocator, "    {s},", .{trimmed_param}));
-            }
-            piece_start = idx + 1;
+    var sub_bracket: u32 = 0;
+    var sub_paren: u32 = 0;
+    var sub_brace: u32 = 0;
+    var inner_idx: usize = 0;
+    while (inner_idx < inner.len) {
+        if (trySkipSignatureLiteral(inner, inner_idx, 0)) |next_idx| {
+            inner_idx = next_idx;
+            continue;
         }
+        const ch_b = inner[inner_idx];
+        if (ch_b == '[') {
+            sub_bracket += 1;
+        } else if (ch_b == ']') {
+            sub_bracket -|= 1;
+        } else if (ch_b == '(') {
+            sub_paren += 1;
+        } else if (ch_b == ')') {
+            sub_paren -|= 1;
+        } else if (ch_b == '{') {
+            sub_brace += 1;
+        } else if (ch_b == '}') {
+            sub_brace -|= 1;
+        } else if (ch_b == ',' and sub_bracket == 0 and sub_paren == 0 and sub_brace == 0) {
+            const trimmed_param = std.mem.trim(u8, inner[piece_start..inner_idx], " \t");
+            if (trimmed_param.len > 0) {
+                try params.append(allocator, trimmed_param);
+            }
+            piece_start = inner_idx + 1;
+        }
+        inner_idx += 1;
     }
     const tail_param = std.mem.trim(u8, inner[piece_start..], " \t");
     if (tail_param.len > 0) {
-        try out_lines.append(allocator, try std.fmt.allocPrint(allocator, "    {s},", .{tail_param}));
+        try params.append(allocator, tail_param);
     }
-    try out_lines.append(allocator, try allocator.dupe(u8, sig[cl_i..]));
+
+    // Emit wrapped parameter lines, coalescing adjacent `/, *,` zone barriers per `corex fmt`:
+    var param_i: usize = 0;
+    while (param_i < params.items.len) : (param_i += 1) {
+        if (param_i + 1 < params.items.len and
+            std.mem.eql(u8, params.items[param_i], "/") and
+            std.mem.eql(u8, params.items[param_i + 1], "*"))
+        {
+            try out_lines.append(allocator, try allocator.dupe(u8, "    /, *,"));
+            param_i += 1;
+            continue;
+        }
+        try out_lines.append(
+            allocator,
+            try std.fmt.allocPrint(allocator, "    {s},", .{params.items[param_i]}),
+        );
+    }
+    try out_lines.append(allocator, try allocator.dupe(u8, sig[close_idx..]));
 }
 
 /// Formats the single-line human contract summary footer (`"✓ @no_alloc  •  ✓ @no_panic  •  …"`).
@@ -7895,4 +8066,73 @@ test "test_phase114h_equals_return_doc_and_compact_kw_arg_default_formatting" {
     const leg_entries = view.entriesForSymbol(leg_idx);
     try std.testing.expectEqual(CxdDocEntryKind.returns, leg_entries[0].kind);
     try std.testing.expectEqualStrings("Fallback status.", view.entryDoc(leg_entries[0]));
+}
+
+test "test_doc_engine_wrapped_signature_quotes_braces_and_zone_barriers" {
+    const allocator = std.testing.allocator;
+    const sample_src =
+        "pub struct Opts {\n" ++
+        "    pub a: u32 = 1,\n" ++
+        "    pub b: u32 = 2,\n" ++
+        "}\n" ++
+        "/| Formats `items` with quoted delimiter, paren, and struct-literal defaults.\n" ++
+        "pub fn format_items(\n" ++
+        "    items: &[str],\n" ++
+        "    /, *,\n" ++
+        "    sep: str = \",\",\n" ++
+        "    close_tok: str = \")\",\n" ++
+        "    raw_fence: str = r#\"(\" ) ,\"#,\n" ++
+        "    quote_ch: char = ')',\n" ++
+        "    opts: Opts = Opts { a: 1, b: 2 },\n" ++
+        "): (u32, u64)!IoError => .Ok((0_u32, 0_u64));\n";
+
+    var builder = CxdBuilder.init(allocator);
+    defer builder.deinit();
+    try indexModuleSourceIntoCxdBuilder(allocator, &builder, sample_src, "src/fmt_demo.cx", "fmt_demo", 0, false);
+    const cxd_bytes = try builder.finishAlloc(allocator, @splat(0));
+    defer allocator.free(cxd_bytes);
+    const view = try CxdView.parseAndValidate(cxd_bytes);
+
+    const fn_idx = view.findSymbolIndex("fmt_demo.format_items") orelse return error.TestUnexpectedResult;
+    const compact_sig = view.symbolSignature(fn_idx);
+    try std.testing.expect(compact_sig.len > 85);
+
+    var wrapped: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (wrapped.items) |line_str| allocator.free(line_str);
+        wrapped.deinit(allocator);
+    }
+    try appendWrappedSignatureLines(allocator, compact_sig, 85, &wrapped);
+
+    try std.testing.expectEqual(@as(usize, 9), wrapped.items.len);
+    try std.testing.expectEqualStrings("pub fn format_items(", wrapped.items[0]);
+    try std.testing.expectEqualStrings("    items: &[str],", wrapped.items[1]);
+    try std.testing.expectEqualStrings("    /, *,", wrapped.items[2]);
+    try std.testing.expectEqualStrings("    sep: str = \",\",", wrapped.items[3]);
+    try std.testing.expectEqualStrings("    close_tok: str = \")\",", wrapped.items[4]);
+    try std.testing.expectEqualStrings("    raw_fence: str = r#\"(\" ) ,\"#,", wrapped.items[5]);
+    try std.testing.expectEqualStrings("    quote_ch: char = ')',", wrapped.items[6]);
+    try std.testing.expectEqualStrings("    opts: Opts = Opts { a: 1, b: 2 },", wrapped.items[7]);
+    try std.testing.expectEqualStrings("): (u32, u64)!IoError", wrapped.items[8]);
+
+    // Verify `\"` escapes, bare `#*"…"#*` raw literals, and `'\\''` char escapes:
+    var raw_wrapped: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (raw_wrapped.items) |line_str| allocator.free(line_str);
+        raw_wrapped.deinit(allocator);
+    }
+    try appendWrappedSignatureLines(
+        allocator,
+        "pub(pkg) fn scan(src: str, /, *, esc: str = \"\\\"),\", bare_raw: str = #\"(),\"#, ch: char = '\\''): bool",
+        85,
+        &raw_wrapped,
+    );
+    try std.testing.expectEqual(@as(usize, 7), raw_wrapped.items.len);
+    try std.testing.expectEqualStrings("pub(pkg) fn scan(", raw_wrapped.items[0]);
+    try std.testing.expectEqualStrings("    src: str,", raw_wrapped.items[1]);
+    try std.testing.expectEqualStrings("    /, *,", raw_wrapped.items[2]);
+    try std.testing.expectEqualStrings("    esc: str = \"\\\"),\",", raw_wrapped.items[3]);
+    try std.testing.expectEqualStrings("    bare_raw: str = #\"(),\"#,", raw_wrapped.items[4]);
+    try std.testing.expectEqualStrings("    ch: char = '\\'',", raw_wrapped.items[5]);
+    try std.testing.expectEqualStrings("): bool", raw_wrapped.items[6]);
 }

@@ -279,7 +279,7 @@ pub struct PosixSpawnAttr {
 /| Dynamically resolved `posix_spawn_file_actions_addchdir_np` C-ABI function-pointer signature.
 type PosixSpawnAddChdirFn = extern "C" fn(*mut PosixSpawnFileActions, *u8): i32;
 
-/| Linux `x86_64` `epoll_event` record (`12` bytes at `align: 4`, matching packed `<sys/epoll.h>` without `E0441` hazards).
+/| Linux `x86_64` `epoll_event` record (`12` bytes at `align=4`, matching packed `<sys/epoll.h>` without `E0441` hazards).
 @cfg(target.arch != "aarch64") @repr(C, align=4) @derive(Copy)
 pub struct LinuxEpollEvent {
     /| Bitmask of monitored or triggered `EPOLL*` readiness flags.
@@ -290,7 +290,7 @@ pub struct LinuxEpollEvent {
     pub data_hi: u32,
 }
 
-/| Linux `aarch64` `epoll_event` record (`16` bytes at natural `align: 8`).
+/| Linux `aarch64` `epoll_event` record (`16` bytes at natural `align=8`).
 @cfg(target.arch == "aarch64") @repr(C, align=8) @derive(Copy)
 pub struct LinuxEpollEvent {
     /| Bitmask of monitored or triggered `EPOLL*` readiness flags.

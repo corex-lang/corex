@@ -14922,14 +14922,14 @@ pub const TypeChecker = struct {
                 self.pool.getTag(param_ty) == .refined_ty and
                 !self.pool.getFlags(param_ty).has_type_vars;
             const should_check_top_down = !param_ty.isError() and
-                !self.pool.getFlags(param_ty).has_type_vars and
                 (def_tag == .contextual_variant or
                     def_tag == .closure_expr or
                     def_tag == .array_lit or
-                    def_tag == .struct_lit or
-                    def_tag == .tuple_lit or
                     is_amp_array_lit or
-                    is_concrete_refined_param);
+                    (!self.pool.getFlags(param_ty).has_type_vars and
+                        (def_tag == .struct_lit or
+                            def_tag == .tuple_lit or
+                            is_concrete_refined_param)));
             if (!should_check_top_down and def_tag != .contextual_variant and def_tag != .closure_expr) {
                 const synth_def_ty = try self.synthExpr(spec.default_ast_node);
                 spec.default_type_id = synth_def_ty;
@@ -60529,6 +60529,8 @@ pub const TypeChecker = struct {
                             try self.interner.intern(label_text),
                             .none,
                             false,
+                            .let_mode,
+                            true,
                         );
                         has_mapping_error = true;
                         continue;
@@ -60615,6 +60617,8 @@ pub const TypeChecker = struct {
                             dup_param_name,
                             dup_callee_sym,
                             !(dup_param_idx < param_specs.len and param_specs[dup_param_idx].is_positional_only),
+                            .let_mode,
+                            true,
                         );
                         has_mapping_error = true;
                         continue;
@@ -60764,6 +60768,9 @@ pub const TypeChecker = struct {
         const was_checked_pass1 = try self.allocator.alloc(bool, mapped_slots.items.len);
         defer if (was_checked_pass1.len > 0) self.allocator.free(was_checked_pass1);
         @memset(was_checked_pass1, false);
+        const slot_had_error = try self.allocator.alloc(bool, mapped_slots.items.len);
+        defer if (slot_had_error.len > 0) self.allocator.free(slot_had_error);
+        @memset(slot_had_error, false);
 
         const has_trailing_variadic_args = sig.is_variadic and
             !has_any_named_arg and !has_any_default_param and !has_any_kw_only_param and
@@ -60794,6 +60801,10 @@ pub const TypeChecker = struct {
         }
 
         for (mapped_slots.items, 0..) |slot, slot_i| {
+            const errs_before: u32 = if (self.diagnostic_sink) |sink| sink.error_count else 0;
+            defer if (self.diagnostic_sink) |sink| {
+                if (sink.error_count > errs_before) slot_had_error[slot_i] = true;
+            };
             if (slot_i < slot_scopes.len) self.current_scope = slot_scopes[slot_i];
             const arg_id = slot.arg_ast_node;
             const wrapper_id = wrapper_nodes.items[slot_i];
@@ -60961,6 +60972,10 @@ pub const TypeChecker = struct {
         // Pass 2: Check contextual variants, closures, and trailing `@builder` blocks against instantiated parameter types:
         for (mapped_slots.items, 0..) |slot, slot_i| {
             if (was_checked_pass1[slot_i]) continue;
+            const errs_before: u32 = if (self.diagnostic_sink) |sink| sink.error_count else 0;
+            defer if (self.diagnostic_sink) |sink| {
+                if (sink.error_count > errs_before) slot_had_error[slot_i] = true;
+            };
             if (slot_i < slot_scopes.len) self.current_scope = slot_scopes[slot_i];
             const arg_id = slot.arg_ast_node;
             const wrapper_id = wrapper_nodes.items[slot_i];
@@ -61067,33 +61082,6 @@ pub const TypeChecker = struct {
                     if (!checked_ty.isError()) checked_ty else inst_param_ty,
                 );
             }
-        }
-
-        // Record `BodyKwArgBindRecord` entries and check `W0202` (`k=k` -> `k=`) on resolved `.named_arg` slots (`ADR-34A`):
-        for (mapped_slots.items, 0..) |slot, slot_i| {
-            if (!slot.is_named) continue;
-            const wrapper_id = wrapper_nodes.items[slot_i];
-            if (wrapper_id.isNone() or wrapper_id.asInt() >= self.ast_arena.countNodes()) continue;
-            const wrap_node = self.ast_arena.getNode(wrapper_id);
-            if (wrap_node.tag != .named_arg) continue;
-            const param_idx: usize = @as(usize, slot.param_index) + param_offset;
-            const label_text = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, wrap_node.main_token);
-            const param_name_id: StringId = if (param_idx < param_specs.len and !param_specs[param_idx].name.isNone())
-                param_specs[param_idx].name
-            else
-                try self.interner.intern(label_text);
-            const callee_param_sym: SymbolIndex = if (wrapper_id.asInt() < self.node_symbols.len)
-                self.node_symbols[wrapper_id.asInt()]
-            else
-                .none;
-            const is_non_pos_only = !(param_idx < param_specs.len and param_specs[param_idx].is_positional_only);
-            try self.recordResolvedKwArgBindAndLint(
-                wrapper_id,
-                slot.arg_ast_node,
-                param_name_id,
-                callee_param_sym,
-                is_non_pos_only,
-            );
         }
 
         if (has_trailing_variadic_args) {
@@ -61216,6 +61204,7 @@ pub const TypeChecker = struct {
                 const drop_arg_ty = try subst.apply(self.pool, final_sig.getParamType(0));
                 if (!drop_arg_ty.isError() and !self.isTypeProvenNonLinearForMemDrop(drop_arg_ty, 0)) {
                     did_reject_mem_drop = true;
+                    if (slot_had_error.len > 0) slot_had_error[0] = true;
                     const drop_span = if (args.len > 0)
                         self.getAstSubtreeSpan(args[0])
                     else if (explicit_type_args.len > 0)
@@ -61253,6 +61242,7 @@ pub const TypeChecker = struct {
                     param_offset,
                     param_specs,
                     mapped_slots.items,
+                    slot_had_error,
                 );
             }
             const is_generic_fn_callee = !final_sig.is_c_abi and !unwrapped_callee_sym.isNone() and blk_ex: {
@@ -61279,9 +61269,10 @@ pub const TypeChecker = struct {
                         if (optional_self_recv) |recv_node| err_span = self.getAstNodeSpan(recv_node);
                     } else if (chk_p >= param_offset) {
                         const target_rel: u32 = @intCast(chk_p - param_offset);
-                        for (mapped_slots.items) |m_slot| {
+                        for (mapped_slots.items, 0..) |m_slot, i| {
                             if (m_slot.param_index == target_rel) {
                                 err_span = self.getAstNodeSpan(m_slot.arg_ast_node);
+                                slot_had_error[i] = true;
                                 break;
                             }
                         }
@@ -61302,6 +61293,36 @@ pub const TypeChecker = struct {
                     );
                 }
             }
+        }
+
+        // Record `BodyKwArgBindRecord` entries and check `W0202` (`k=k` -> `k=`) on resolved `.named_arg` slots (`ADR-34A`):
+        const kw_sig = self.pool.getFnSignatureView(fn_ty).?;
+        for (mapped_slots.items, 0..) |slot, slot_i| {
+            if (!slot.is_named) continue;
+            const wrapper_id = wrapper_nodes.items[slot_i];
+            if (wrapper_id.isNone() or wrapper_id.asInt() >= self.ast_arena.countNodes()) continue;
+            const wrap_node = self.ast_arena.getNode(wrapper_id);
+            if (wrap_node.tag != .named_arg) continue;
+            const param_idx: usize = @as(usize, slot.param_index) + param_offset;
+            const label_text = symbol_resolver.extractTokenSlice(self.source, self.token_buffer, wrap_node.main_token);
+            const param_name_id: StringId = if (param_idx < param_specs.len and !param_specs[param_idx].name.isNone())
+                param_specs[param_idx].name
+            else
+                try self.interner.intern(label_text);
+            const callee_param_sym: SymbolIndex = if (wrapper_id.asInt() < self.node_symbols.len)
+                self.node_symbols[wrapper_id.asInt()]
+            else
+                .none;
+            const is_non_pos_only = !(param_idx < param_specs.len and param_specs[param_idx].is_positional_only);
+            try self.recordResolvedKwArgBindAndLint(
+                wrapper_id,
+                slot.arg_ast_node,
+                param_name_id,
+                callee_param_sym,
+                is_non_pos_only,
+                if (param_idx < kw_sig.paramCount()) kw_sig.getParamMode(param_idx) else .let_mode,
+                slot_had_error[slot_i],
+            );
         }
 
         // Record concrete instantiation tuple in `self.call_instantiations`:
@@ -61902,6 +61923,7 @@ pub const TypeChecker = struct {
         param_offset: usize,
         param_specs: []const symbol_resolver.FnParamSpec,
         mapped_slots: []const CallArgSlot,
+        slot_had_error: []bool,
     ) !void {
         if (mapped_slots.len == 0 or unwrapped_callee_sym.asInt() >= self.sym_table.symbols.items.len) return;
         const fn_sym = self.sym_table.getSymbol(unwrapped_callee_sym).*;
@@ -61922,7 +61944,7 @@ pub const TypeChecker = struct {
             .compare_exchange => 4,
         };
 
-        for (mapped_slots) |slot| {
+        for (mapped_slots, 0..) |slot, i| {
             const abs_param_idx: usize = param_offset + @as(usize, slot.param_index);
             const is_target_slot = if (abs_param_idx < param_specs.len and param_specs[abs_param_idx].name_text.len > 0)
                 std.mem.eql(u8, param_specs[abs_param_idx].name_text, target_param_name)
@@ -61936,6 +61958,7 @@ pub const TypeChecker = struct {
                 .store => (ord == .acquire or ord == .acq_rel),
             };
             if (!is_invalid) continue;
+            if (i < slot_had_error.len) slot_had_error[i] = true;
 
             const err_msg: []const u8 = switch (check_kind) {
                 .load => "atomic `load` cannot use `.Release` or `.AcqRel` ordering (`ADR-26F`); " ++
@@ -61962,6 +61985,8 @@ pub const TypeChecker = struct {
         param_name_id: StringId,
         callee_param_sym: SymbolIndex,
         is_non_pos_only: bool,
+        param_mode: ParamMode,
+        had_slot_error: bool,
     ) !void {
         if (named_arg_id.isNone() or named_arg_id.asInt() >= self.ast_arena.countNodes()) return;
         const named_node = self.ast_arena.getNode(named_arg_id);
@@ -61996,9 +62021,16 @@ pub const TypeChecker = struct {
         });
 
         // Check `W0202` (`RuleId.non_idiomatic_syntax = 13`): explicit `k=k` -> punned `k=`:
-        if (is_punned or !is_bare_ident_rhs or !is_non_pos_only) return;
+        if (is_punned or !is_bare_ident_rhs or !is_non_pos_only or had_slot_error) return;
+        if (param_mode == .set_mode) return;
         if (callee_param_sym.isNone() or caller_value_sym.isNone()) return;
-        if (self.getNodeType(val_id).isError()) return;
+        const arg_ty = self.getNodeType(val_id);
+        if (arg_ty.isError() or self.getNodeType(named_arg_id).isError()) return;
+        if (param_mode == .sink_mode and !self.isCopyType(arg_ty) and
+            self.isNamedPlaceRequiringCallSiteOwn(val_id))
+        {
+            return;
+        }
         if (named_node.rhs.tag != .token) return;
         const sep_tok = TokenIndex.fromInt(named_node.rhs.payload);
         if (sep_tok.isNone() or sep_tok.asInt() >= self.token_buffer.countTokens() or
@@ -62030,7 +62062,6 @@ pub const TypeChecker = struct {
         {
             return;
         }
-        const del_span = Span.init(self.file_id, eq_span.end_byte, rhs_span.end_byte);
         var msg_buf: [192]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &msg_buf,
@@ -62043,7 +62074,7 @@ pub const TypeChecker = struct {
             msg,
             "use punned `key=` keyword argument shorthand",
             "collapse `key=key` to `key=`",
-            del_span,
+            Span.init(self.file_id, eq_span.end_byte, rhs_span.end_byte),
             "",
         );
     }
@@ -62093,7 +62124,6 @@ pub const TypeChecker = struct {
                 key_span.start_byte,
                 @max(key_span.end_byte, eq_span.end_byte),
             );
-            const insert_span = Span.init(self.file_id, eq_span.end_byte, eq_span.end_byte);
             var rep_buf: [160]u8 = undefined;
             const rep_text = std.fmt.bufPrint(&rep_buf, "own {s}", .{binding_name}) catch "own ";
             try self.emitDiagnosticWithSingleFix(
@@ -62102,21 +62132,20 @@ pub const TypeChecker = struct {
                 msg,
                 "punned keyword argument cannot implicitly move a non-`Copy` binding; expand to `key=own key`",
                 "expand punned argument with explicit `own`",
-                insert_span,
+                Span.init(self.file_id, eq_span.end_byte, eq_span.end_byte),
                 rep_text,
             );
             return;
         }
 
         const arg_span = self.getAstSubtreeSpan(arg_id);
-        const insert_span = Span.init(arg_span.file_id, arg_span.start_byte, arg_span.start_byte);
         try self.emitDiagnosticWithSingleFix(
             .e0420_missing_call_site_own,
             arg_span,
             msg,
             "add `own` to move ownership into callee",
             "insert `own ` before moved argument",
-            insert_span,
+            Span.init(arg_span.file_id, arg_span.start_byte, arg_span.start_byte),
             "own ",
         );
     }
@@ -69482,7 +69511,7 @@ pub const TypeChecker = struct {
                 }
                 defer self.is_dominating_walrus_pos = saved_walrus;
 
-                // Pick the first non-`.None` element when later elements exist (`[_?; _] = [.None, .Some(v)]`, `[MED-1]`):
+                // Pick the first non-`.None` element when later elements exist (`[_?; _] = [.None, .Some(v)]`):
                 var anchor_idx: usize = 0;
                 for (elem_nodes, 0..) |raw_cand_el, cand_i| {
                     const cand_unw = self.unwrapGroupingParensExpr(NodeIndex.fromInt(raw_cand_el));

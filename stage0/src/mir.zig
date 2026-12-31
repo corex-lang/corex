@@ -2920,7 +2920,7 @@ const MirLowerer = struct {
     is_sast_subscript_body: bool = false,
     /// `true` when the active standalone `subscript` arm in `is_for_sast` mode is `inout`.
     is_sast_subscript_inout: bool = false,
-    /// Nesting depth inside synthetic `> 64`-element `@linear` array-unpack drop loops (`[CRIT-2]`).
+    /// Nesting depth inside synthetic `> 64`-element `@linear` array-unpack drop loops.
     in_synthetic_drop_loop_depth: u8 = 0,
 
     /// Releases all temporary lowering buffers owned by `self`.
@@ -11511,7 +11511,7 @@ const MirLowerer = struct {
         }
     }
 
-    /// Spills and immediately drops an evaluated non-`Copy` discarded expression statement (`[CRIT-3]`).
+    /// Spills and immediately drops an evaluated non-`Copy` discarded expression statement.
     fn emitDiscardedExprStmtDropIfNeeded(
         self: *MirLowerer,
         stmt_node: hir.HirNode,
@@ -11561,7 +11561,7 @@ const MirLowerer = struct {
         }, stmt_node.origin_token);
     }
 
-    /// Emits `AutoDrop` cleanups over `cur_place[start_idx .. end_idx]`, using a 4-block runtime loop when `> 64` (`[CRIT-2]`).
+    /// Emits `AutoDrop` cleanups over `cur_place[start_idx .. end_idx]`, using a 4-block runtime loop when `> 64`.
     fn emitBoundedUnboundArrayRangeDrops(
         self: *MirLowerer,
         cur_place: PlaceId,

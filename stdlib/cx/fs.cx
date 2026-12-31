@@ -950,7 +950,7 @@ const WIN32_ERROR_NO_MORE_FILES: u32 = 18;
 /| Win32 `ERROR_NOTIFY_ENUM_DIR` (`1022`) signaling `ReadDirectoryChangesW` buffer overflow (`rescan_required`).
 const WIN32_ERROR_NOTIFY_ENUM_DIR: u32 = 1_022;
 
-/| Maximum confined relative symbolic-link hops (`8`) resolved by `Dir.metadata_beneath(…, follow_symlinks: true)`.
+/| Maximum confined relative symbolic-link hops (`8`) resolved by `Dir.metadata_beneath(…, follow_symlinks=true)`.
 const MAX_BENEATH_SYMLINK_HOPS: usize = 8;
 
 /| Win32 `NT_CREATE_FILE` `FILE_WRITE_THROUGH` (`0x0000_0002`) synchronous write option.
@@ -14993,7 +14993,7 @@ fn path_lock_impl(path_bytes: &[u8], mode: LockMode, nonblocking: bool, /): File
     return os_file_lock_acquire(path_bytes, mode, nonblocking);
 }
 
-/| Monomorphic `Path.metadata` implementation (`follow_symlinks: false` performs `lstat`).
+/| Monomorphic `Path.metadata` implementation (`follow_symlinks=false` performs `lstat`).
 fn path_metadata_impl(path_bytes: &[u8], follow_symlinks: bool, /): Metadata!FsError {
     var sim_meta = Metadata {
         file_type: .RegularFile,
@@ -15247,7 +15247,7 @@ fn path_write_in_place_impl(
     }
 }
 
-/| Monomorphic `Path.mkdir` implementation (`parents: true, exist_ok: true` consolidates `create_dir_all`).
+/| Monomorphic `Path.mkdir` implementation (`parents=true, exist_ok=true` consolidates `create_dir_all`).
 fn path_mkdir_impl(
     path_bytes: &[u8],
     parents: bool,
@@ -15298,7 +15298,7 @@ fn path_mkdir_impl(
     return .Ok(());
 }
 
-/| Monomorphic `Path.unlink` implementation (`missing_ok: true` ignores `.NotFound`).
+/| Monomorphic `Path.unlink` implementation (`missing_ok=true` ignores `.NotFound`).
 fn path_unlink_impl(path_bytes: &[u8], missing_ok: bool, /): unit!FsError {
     var req = SimPathOpReq {
         path_ptr: path_bytes.as_ptr(),
@@ -17295,7 +17295,7 @@ impl Scoped for Mmap {
 }
 
 impl LoadedFile {
-    /| Borrows the loaded file bytes `&[u8]` (guaranteed NUL-terminated at `ptr[len]` when `nul_sentinel: true`).
+    /| Borrows the loaded file bytes `&[u8]` (guaranteed NUL-terminated at `ptr[len]` when `nul_sentinel=true`).
     @std_cap_boundary(clears=[unsafe_op]) @no_alloc @no_panic
     pub fn as_slice(&self): &[u8] {
         return match self {
@@ -17644,13 +17644,13 @@ impl Path | PathBuf {
         return path_write_in_place_impl(self.as_os_bytes(), data.as_bytes(), append, perms);
     }
 
-    /| Queries filesystem metadata for `self` (`follow_symlinks: false` performs `lstat`).
+    /| Queries filesystem metadata for `self` (`follow_symlinks=false` performs `lstat`).
     @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn metadata(&self, *, follow_symlinks: bool = true): Metadata!FsError {
         return path_metadata_impl(self.as_os_bytes(), follow_symlinks);
     }
 
-    /| Returns `true` when `self` exists on disk (`follow_symlinks: false` returns `true` on broken symlinks).
+    /| Returns `true` when `self` exists on disk (`follow_symlinks=false` returns `true` on broken symlinks).
     @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque]) @must_use
     pub fn exists(&self, *, follow_symlinks: bool = true): bool {
         return path_metadata_impl(self.as_os_bytes(), follow_symlinks) is .Ok(_);
@@ -17683,7 +17683,7 @@ impl Path | PathBuf {
         return false;
     }
 
-    /| Creates a directory at `self` (`parents: true` and `exist_ok: true` consolidates `create_dir_all`).
+    /| Creates a directory at `self` (`parents=true` and `exist_ok=true` consolidates `create_dir_all`).
     @std_cap_boundary(emits=[fs, blocking_sync], clears=[alloc, ffi, unsafe_op, indirect_opaque])
     pub fn mkdir(
         &self,
@@ -17695,7 +17695,7 @@ impl Path | PathBuf {
         return path_mkdir_impl(self.as_os_bytes(), parents, exist_ok, perms);
     }
 
-    /| Unlinks a file or symlink at `self` (`missing_ok: true` ignores `.NotFound`).
+    /| Unlinks a file or symlink at `self` (`missing_ok=true` ignores `.NotFound`).
     @std_cap_boundary(emits=[fs, blocking_sync], clears=[ffi, unsafe_op, indirect_opaque])
     pub fn unlink(&self, *, missing_ok: bool = false): unit!FsError {
         return path_unlink_impl(self.as_os_bytes(), missing_ok);
@@ -17735,7 +17735,7 @@ impl Path | PathBuf {
         return path_copy_tree_to_impl(self.as_path(), dst, options);
     }
 
-    /| Atomically renames `self` to `dst` (`cross_device_fallback: true` copies and removes on `EXDEV`).
+    /| Atomically renames `self` to `dst` (`cross_device_fallback=true` copies and removes on `EXDEV`).
     @std_cap_boundary(emits=[fs, blocking_sync], clears=[alloc, ffi, unsafe_op, indirect_opaque])
     pub fn rename_to(
         &self,

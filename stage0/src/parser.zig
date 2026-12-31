@@ -14236,6 +14236,14 @@ pub const Parser = struct {
                 break :blk count;
             },
             .tuple_pat, .slice_pat, .struct_pat, .variant_pat => blk: {
+                if (self.ast.isRepeatSlicePat(pat_id)) {
+                    break :blk self.countBoundPatternIdents(
+                        NodeIndex.fromInt(node.lhs.payload),
+                        ast_limit,
+                        has_hole,
+                        depth + 1,
+                    );
+                }
                 var count: u32 = 0;
                 for (self.getParserAstExtraSlice(pat_id, ast_limit, false)) |raw_child| {
                     count += self.countBoundPatternIdents(
@@ -16985,7 +16993,7 @@ pub const Parser = struct {
         }, walrus_cst);
     }
 
-    /// Returns `true` when `expr_id` is an error-free `.walrus_expr` with a non-hole RHS initializer (`[MED-3]`).
+    /// Returns `true` when `expr_id` is an error-free `.walrus_expr` with a non-hole RHS initializer.
     fn isCompleteBareWalrusForWrapFix(self: *const Parser, expr_id: NodeIndex) bool {
         if (expr_id.isNone() or expr_id.asInt() >= self.ast.countNodes()) return false;
         const w_cst = self.ast.getCstOrigin(expr_id);
@@ -17252,8 +17260,11 @@ pub const Parser = struct {
         if (self.ast.getNode(dim_node).tag == .expr_hole) {
             has_dim_err.* = true;
         }
-        const dim_end_byte = self.prevNonCarrierTokenEndByte(dim_start_byte);
-        out_span.* = Span.init(self.file_id, dim_start_byte, @max(dim_start_byte, dim_end_byte));
+        out_span.* = Span.init(
+            self.file_id,
+            dim_start_byte,
+            @max(dim_start_byte, self.prevNonCarrierTokenEndByte(dim_start_byte)),
+        );
         return dim_node;
     }
 

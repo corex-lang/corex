@@ -2036,7 +2036,7 @@ impl SimWorld {
         return .Ok(own target);
     }
 
-    /| Resolves confined relative symlinks strictly beneath `base_dir` (`Dir.metadata_beneath(…, follow_symlinks: true)`).
+    /| Resolves confined relative symlinks strictly beneath `base_dir` (`Dir.metadata_beneath(…, follow_symlinks=true)`).
     fn resolve_confined_follow_symlinks(&self, base_dir: str, rel_str: str, /): String!i64 {
         var cur_path: String = normalize_sim_virtual_path(base_dir, rel_str);
         var hops: usize = 0;

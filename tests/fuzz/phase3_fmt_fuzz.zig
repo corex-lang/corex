@@ -38,6 +38,7 @@ const FMT_SEED_ITEMS = [_][]const u8{
     "use cx/mem.{size_of, align_of,};\n",
     "const MAX_LIMIT: usize = 0x1000u64;\n",
     "const MIN_LIMIT: usize = 16_usize;\n",
+    "const INF_LUT: [u32; _] = [10_u32, 20_u32, 30_u32];\n",
     "pub(pkg) type Port = u16;\n",
     "pub struct Point[T = i32] { pub(super) x: T = 0, pub y: T, }\n",
     "pub enum Status { Idle, Active(u32), Failed { code: i32, }, }\n",
@@ -69,6 +70,13 @@ const FMT_SEED_ITEMS = [_][]const u8{
         "    return seed_u32 as? u16;\n" ++
         "}\n",
     "@no_panic @must_use @no_alloc\npub fn scale_val(val: i32, /, *, factor: i32 = 2): i32 => val * factor;\n",
+    "pub fn dr34_pun_and_arrays(loc: u32, val: u8, /): u32 {\n" ++
+        "    let zero_pad: [u8; 4] = [0_u8; _];\n" ++
+        "    let pair_rep: [u8; 2] = [val; 2];\n" ++
+        "    let tag_s = f\"{foo(scale = 2_u32, loc = )=}\";\n" ++
+        "    _ = (pair_rep, tag_s);\n" ++
+        "    return match zero_pad { [0_u8; 4] => foo(loc=), [1_u8; _] => 2_u32, _ => 0_u32 };\n" ++
+        "}\n",
     "@derive(Copy, Equatable, Debug)\n@repr(zero_pad=true, align=.CacheLine, packed=4, C)\n@cfg(target.ptr_width == 64)\n" ++
         "pub struct DmaSlot { /| Physical address.\n pub dma_addr: u64, }\n",
     "@link(section=\".text.hot\", name=\"cx_fast_hook\")\nextern \"C\" fn fast_hook(code: i32): i32;\n",

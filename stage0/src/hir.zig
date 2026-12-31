@@ -14348,8 +14348,10 @@ const HirLowerer = struct {
         const effective_target_ty = if (!target_ty.isError()) target_ty else self.nodeType(expr_id);
         const resolved_target_ty = self.concreteType(effective_target_ty);
         var arr_ty = self.pool.unwrapUnderlyingType(resolved_target_ty);
+        var use_unwrapped_arr_ty = false;
         if (self.pool.getTag(arr_ty) == .ref_ty or self.pool.getTag(arr_ty) == .mut_ref_ty) {
             arr_ty = self.pool.unwrapUnderlyingType(TypeId.fromInt(self.pool.getNode(arr_ty).lhs));
+            use_unwrapped_arr_ty = true;
         }
         if (elem_nodes.len == 2 and
             self.pool.getTag(arr_ty) != .array_ty and
@@ -14359,9 +14361,10 @@ const HirLowerer = struct {
             arr_ty = self.pool.unwrapUnderlyingType(
                 self.concreteType(self.nodeType(NodeIndex.fromInt(elem_nodes[1]))),
             );
+            use_unwrapped_arr_ty = true;
         }
         const ty_node = self.pool.getNode(arr_ty);
-        const out_arr_ty = if (!resolved_target_ty.isError()) resolved_target_ty else arr_ty;
+        const is_slice_target = ty_node.tag == .slice_ty or ty_node.tag == .soa_slice_ty;
         const elem_ty = if (ty_node.tag == .array_ty or ty_node.tag == .slice_ty or
             ty_node.tag == .soa_array_ty or ty_node.tag == .soa_slice_ty)
             TypeId.fromInt(ty_node.lhs)
@@ -14393,6 +14396,12 @@ const HirLowerer = struct {
                 (if (cnt_val == .int_val and cnt_val.int_val >= 0) @intCast(cnt_val.int_val) else 0)
             else
                 0;
+            const out_arr_ty = if (is_slice_target and !elem_ty.isError())
+                try self.pool.internArray(elem_ty, repeat_count, ty_node.tag == .soa_slice_ty)
+            else if (!resolved_target_ty.isError() and !use_unwrapped_arr_ty)
+                resolved_target_ty
+            else
+                arr_ty;
             const is_non_copy_elem = !elem_ty.isError() and
                 type_system.classifyOwnershipTier(self.pool, self.sym_table, elem_ty) != .copy_tier;
             if (is_symbolic_len and !has_concrete_repeat and is_non_copy_elem) {
@@ -14455,6 +14464,12 @@ const HirLowerer = struct {
             }, expr_id);
         }
 
+        const out_arr_ty = if (is_slice_target and !elem_ty.isError())
+            try self.pool.internArray(elem_ty, @intCast(elem_nodes.len), ty_node.tag == .soa_slice_ty)
+        else if (!resolved_target_ty.isError() and !use_unwrapped_arr_ty)
+            resolved_target_ty
+        else
+            arr_ty;
         var lowered_elems: std.ArrayListUnmanaged(u32) = .empty;
         defer lowered_elems.deinit(self.allocator);
         for (elem_nodes) |raw_elem| {
@@ -15301,10 +15316,29 @@ const HirLowerer = struct {
                 tok,
             );
         }
+        const is_range_index_inner = blk_rng_idx: {
+            const inner_ast = self.ast_arena.getNode(inner_id);
+            if (inner_ast.tag != .index_expr or inner_ast.rhs.tag != .node) break :blk_rng_idx false;
+            break :blk_rng_idx self.extractRangeAstInfo(NodeIndex.fromInt(inner_ast.rhs.payload)) != null;
+        };
         const inner_expected_ty: TypeId = if (op_kind == .minus or op_kind == .tilde or op_kind == .bang)
             target_ty
-        else
-            .err_ty;
+        else if (op_kind == .amp and !has_raw and !is_range_index_inner and !target_ty.isError()) blk_amp_pt: {
+            const unw_target = self.pool.unwrapUnderlyingType(self.concreteType(target_ty));
+            const unw_tag = self.pool.getTag(unw_target);
+            if ((unw_tag == .ref_ty or unw_tag == .mut_ref_ty) and !self.pool.isDynTraitPointee(unw_target)) {
+                const inner_tag = self.ast_arena.getNode(inner_id).tag;
+                if (self.nodeType(inner_id).isError() or
+                    inner_tag == .array_lit or
+                    inner_tag == .contextual_variant or
+                    inner_tag == .struct_lit or
+                    inner_tag == .tuple_lit)
+                {
+                    break :blk_amp_pt TypeId.fromInt(self.pool.getNode(unw_target).lhs);
+                }
+            }
+            break :blk_amp_pt .err_ty;
+        } else .err_ty;
         const saved_imm_borrow = self.is_imm_borrow_place_ctx;
         if (op_kind == .amp and !is_mut_borrow_op) {
             self.is_imm_borrow_place_ctx = true;
@@ -15374,11 +15408,6 @@ const HirLowerer = struct {
                     try self.pool.internOutRef(inner_node.type_id)
                 else
                     try self.pool.internRef(inner_node.type_id, is_mut_borrow_op);
-                const is_range_index_inner = blk_rng_idx: {
-                    const inner_ast = self.ast_arena.getNode(inner_id);
-                    if (inner_ast.tag != .index_expr or inner_ast.rhs.tag != .node) break :blk_rng_idx false;
-                    break :blk_rng_idx self.extractRangeAstInfo(NodeIndex.fromInt(inner_ast.rhs.payload)) != null;
-                };
                 const unwrapped_inner_ty = self.pool.unwrapUnderlyingType(inner_node.type_id);
                 const unwrapped_target_ty = if (!target_ty.isError())
                     self.pool.unwrapUnderlyingType(target_ty)
@@ -20026,12 +20055,16 @@ const HirLowerer = struct {
         const saved_scope = self.current_scope;
         const saved_mut_ctx = self.is_mut_lvalue_ctx;
         const saved_lex_file = self.active_lexical_file_id;
+        const saved_unspec_gen = self.is_in_unspecialized_generic_fn;
         self.active_name_to_local = .empty;
         self.active_comptime_vals = .empty;
         self.active_zip_bindings = .empty;
         self.current_scope = callee_scope;
         self.is_mut_lvalue_ctx = false;
         self.active_lexical_file_id = if (!spec.decl_file_id.isNone()) spec.decl_file_id else self.store.file_id;
+        if (!concrete_param_ty.isError() and !self.pool.getFlags(concrete_param_ty).has_type_vars) {
+            self.is_in_unspecialized_generic_fn = false;
+        }
         defer {
             self.active_name_to_local.deinit(self.allocator);
             self.active_comptime_vals.deinit(self.allocator);
@@ -20042,6 +20075,7 @@ const HirLowerer = struct {
             self.current_scope = saved_scope;
             self.is_mut_lvalue_ctx = saved_mut_ctx;
             self.active_lexical_file_id = saved_lex_file;
+            self.is_in_unspecialized_generic_fn = saved_unspec_gen;
         }
 
         // Bind earlier evaluated parameter slots (`0 .. full_param_idx`) so `hi: i32 = lo + 10` resolves `lo`:

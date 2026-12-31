@@ -4829,6 +4829,90 @@ fn computeHirStoreFingerprintCached(
             }
         }
     }
+    hasher.updateU32(@intCast(store.patterns.items.len));
+    for (store.patterns.items) |pat| {
+        hashTypeCanonicalCached(&hasher, cache_opt, pool, sym_table, pat.type_id);
+        switch (pat.kind) {
+            .wildcard => hasher.updateU8(0),
+            .bind => |bind_pat| {
+                hasher.updateU8(1);
+                hasher.updateU32(bind_pat.local_id);
+                hasher.updateU8(@intFromBool(bind_pat.is_mut));
+                hasher.updateU8(@intFromBool(bind_pat.is_ref));
+            },
+            .lit_bool => |flag| {
+                hasher.updateU8(2);
+                hasher.updateU8(@intFromBool(flag));
+            },
+            .lit_int_range => |int_range| {
+                hasher.updateU8(3);
+                const min_bits: u128 = @bitCast(int_range.min_val);
+                hasher.updateU64(@truncate(min_bits));
+                hasher.updateU64(@truncate(min_bits >> 64));
+                const max_bits: u128 = @bitCast(int_range.max_val);
+                hasher.updateU64(@truncate(max_bits));
+                hasher.updateU64(@truncate(max_bits >> 64));
+            },
+            .lit_float => |float_val| {
+                hasher.updateU8(4);
+                hasher.updateU64(@bitCast(float_val));
+            },
+            .lit_str => |str_sym| {
+                hasher.updateU8(5);
+                hashSymbolTextCanonical(&hasher, interner, str_sym);
+            },
+            .tuple => |tuple_pat| {
+                hasher.updateU8(6);
+                hasher.updateU32(tuple_pat.sub_start);
+                hasher.updateU32(tuple_pat.sub_len);
+            },
+            .struct_pat => |struct_pat| {
+                hasher.updateU8(7);
+                hasher.updateU32(struct_pat.field_start);
+                hasher.updateU32(struct_pat.field_len);
+            },
+            .variant => |variant_pat| {
+                hasher.updateU8(8);
+                hasher.updateU32(variant_pat.tag_ordinal);
+                hashTypeCanonicalCached(&hasher, cache_opt, pool, sym_table, variant_pat.payload_ty);
+                hasher.updateU32(variant_pat.sub_start);
+                hasher.updateU32(variant_pat.sub_len);
+            },
+            .or_pat => |or_pat| {
+                hasher.updateU8(9);
+                hasher.updateU32(or_pat.lhs_pat);
+                hasher.updateU32(or_pat.rhs_pat);
+            },
+            .at_pat => |at_pat| {
+                hasher.updateU8(10);
+                hasher.updateU32(at_pat.local_id);
+                hasher.updateU8(@intFromBool(at_pat.is_mut));
+                hasher.updateU8(@intFromBool(at_pat.is_ref));
+                hasher.updateU32(at_pat.sub_pat);
+            },
+            .slice_pat => |slice_pat| {
+                hasher.updateU8(11);
+                hasher.updateU32(slice_pat.prefix_start);
+                hasher.updateU16(slice_pat.prefix_len);
+                hasher.updateU16(slice_pat.suffix_len);
+                hasher.updateU8(@intFromBool(slice_pat.has_rest));
+                hasher.updateU32(slice_pat.rest_local_id);
+                hasher.updateU8(@intFromBool(slice_pat.is_rest_mut));
+                hasher.updateU8(@intFromBool(slice_pat.is_rest_ref));
+            },
+            .repeat_pat => |repeat_pat| {
+                hasher.updateU8(12);
+                hasher.updateU32(repeat_pat.sub_pat);
+                hasher.updateU32(repeat_pat.count);
+            },
+        }
+    }
+    hasher.updateU32(@intCast(store.match_arms.items.len));
+    for (store.match_arms.items) |match_arm| {
+        hasher.updateU32(match_arm.pat_idx);
+        hasher.updateU32(match_arm.guard_hir.asInt());
+        hasher.updateU32(match_arm.body_hir.asInt());
+    }
     hasher.updateU32(@intCast(store.locals.items.len));
     for (store.locals.items) |loc_decl| {
         hashSymbolTextCanonical(&hasher, interner, loc_decl.name);
@@ -5080,6 +5164,52 @@ fn computeMirBundleFingerprint(
                     hasher.updateU32(body_item.extra_args.items[edge.args_start + arg_i]);
                 }
             }
+        }
+        hasher.updateU32(@intCast(body_item.places.items.len));
+        for (body_item.places.items) |pl| {
+            hasher.updateU64(@bitCast(pl));
+        }
+        hasher.updateU32(@intCast(body_item.projections.items.len));
+        for (body_item.projections.items) |proj| {
+            hasher.updateU8(@backingInt(proj.kind));
+            hasher.updateU32(proj.payload);
+        }
+        hasher.updateU32(@intCast(body_item.switch_values.items.len));
+        for (body_item.switch_values.items) |sw_val| {
+            const raw_sw: u128 = @bitCast(sw_val);
+            hasher.updateU64(@truncate(raw_sw));
+            hasher.updateU64(@truncate(raw_sw >> 64));
+        }
+        hasher.updateU32(@intCast(body_item.calls.items.len));
+        for (body_item.calls.items) |cs| {
+            hasher.updateU32(cs.callee_val.asInt());
+            hasher.updateU32(cs.direct_def_id.asInt());
+            hasher.updateU16(cs.args_len);
+            for (0..cs.args_len) |arg_i| {
+                if (cs.args_start + arg_i < body_item.extra_args.items.len) {
+                    hasher.updateU32(body_item.extra_args.items[cs.args_start + arg_i]);
+                }
+                if (cs.modes_start + arg_i < body_item.call_arg_modes.items.len) {
+                    hasher.updateU8(@backingInt(body_item.call_arg_modes.items[cs.modes_start + arg_i]));
+                }
+            }
+            hasher.updateU16(cs.type_args_len);
+            for (0..cs.type_args_len) |ta_i| {
+                if (cs.type_args_start + ta_i < body_item.extra_args.items.len) {
+                    hashTypeCanonical(
+                        &hasher,
+                        pool,
+                        sym_table,
+                        TypeId.fromInt(body_item.extra_args.items[cs.type_args_start + ta_i]),
+                    );
+                }
+            }
+            hashTypeCanonical(&hasher, pool, sym_table, cs.ret_ty);
+            hasher.updateU8(@intFromBool(cs.is_callee_contextless));
+            hasher.updateU8(@intFromBool(cs.is_abort_on_panic));
+            hasher.updateU8(@intFromBool(cs.is_c_variadic));
+            hasher.updateU8(@intFromBool(cs.is_unsafe_call));
+            hasher.updateU16(cs.fixed_arity);
         }
         hasher.updateU32(@intCast(body_item.consts.items.len));
         for (body_item.consts.items) |mc| {
@@ -19575,7 +19705,9 @@ pub const CompilerDb = struct {
                                                     {
                                                         continue;
                                                     }
-                                                    const ckind = scan_parsed.token_buffer.getToken(clf.token).kind;
+                                                    const ctok = scan_parsed.token_buffer.getToken(clf.token);
+                                                    if (ctok.flags.is_synthesized) continue;
+                                                    const ckind = ctok.kind;
                                                     if (p_depth == 1 and bk_depth == 0 and br_depth == 0) {
                                                         if (!pending_lbl_tok.isNone()) {
                                                             const lbl_tok = pending_lbl_tok;
@@ -19593,7 +19725,12 @@ pub const CompilerDb = struct {
                                                                 var edit_end = arg_sp.end_byte;
                                                                 var kw_repl_id = new_name_id;
                                                                 if (ckind == .eq) {
-                                                                    const next_real_idx = clf.token.asInt() + 1;
+                                                                    var next_real_idx = clf.token.asInt() + 1;
+                                                                    while (next_real_idx < tok_count and
+                                                                        scan_parsed.token_buffer.getToken(
+                                                                            TokenIndex.fromInt(next_real_idx),
+                                                                        ).flags.is_synthesized) : (next_real_idx += 1)
+                                                                    {}
                                                                     const is_punned_kw = next_real_idx < tok_count and blk_pun_kw: {
                                                                         const next_kind = scan_parsed.token_buffer.getToken(
                                                                             TokenIndex.fromInt(next_real_idx),

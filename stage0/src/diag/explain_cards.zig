@@ -1,7 +1,7 @@
 //! Diagnostic Rule Contracts & Canonical `.cx` Rewrite Cards (`--explain`)
 //!
 //! Implements `< 2 ms` zero-daemon `--explain=<code_or_slug>` card lookup and rendering (`ADR-28A`,
-//! `DR-28` Section 2.1) across all 251 CoreX `DiagnosticCode` entries (`E0001`–`W0501`), supporting
+//! `DR-28` Section 2.1) across every CoreX `DiagnosticCode` entry in `DIAGNOSTIC_CATALOG`, supporting
 //! both monochrome/ANSI rounded Unicode terminal cards and machine-readable JSON objects.
 //!
 //! Every entry in `EXPLAIN_CARDS` is verified 1-to-1 at `comptime` against `DIAGNOSTIC_CATALOG` for
@@ -69,7 +69,7 @@ pub const EXPLAIN_SUGGESTION_MIN_SCORE: f64 = 0.78;
 
 /// Complete 1-to-1 catalog of `--explain` cards indexed by `@backingInt(DiagnosticCode)`.
 pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
-    // E00xx; CLI, Workspace, Manifest & VFS (indices 0..24):
+    // E00xx; CLI, Workspace, Manifest & VFS:
     .{
         .code = .e0001_unknown_cli_flag,
         .bad_cx = "// CLI: corex check --unknown-flag src/main.cx",
@@ -196,7 +196,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "use external_pkg/codec.encode;",
     },
 
-    // E01xx; Lexical Scanning, UTF-8 & Literal Rules (indices 25..35):
+    // E01xx; Lexical Scanning, UTF-8 & Literal Rules:
     .{
         .code = .e0101_invalid_utf8_sequence,
         .bad_cx = "// Source file saved with raw Latin-1 / invalid UTF-8 bytes.",
@@ -253,7 +253,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "/| Resets parser state.\n// Line comment:\npub fn reset() {}",
     },
 
-    // E02xx; Syntax Parsing, Recovery & Casing (indices 36..88):
+    // E02xx; Syntax Parsing, Recovery & Casing:
     .{
         .code = .e0201_unexpected_token,
         .bad_cx = "pub fn add(lhs: u32, rhs: u32, /): u32 => lhs + * rhs;",
@@ -540,7 +540,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub type Mat2x3 = [[f32; 3]; 2];",
     },
 
-    // E03xx; MIR SAST Memory, Ownership, Capabilities & Exclusivity (indices 89..113):
+    // E03xx; MIR SAST Memory, Ownership, Capabilities & Exclusivity:
     .{
         .code = .e0301_use_after_free,
         .bad_cx = "pub fn bad_read(box_ptr: own OwnPtr[u32], /): u32 {\n    box_ptr.free();\n    return box_ptr.as_ref().*;\n}",
@@ -727,7 +727,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "// Alternate `context.scratch[0]` and `context.scratch[1]` across output vs. temporary scratch scopes.",
     },
 
-    // E04xx; Type System, Inference, Traits, Bounds & Error Semantics (indices 114..173):
+    // E04xx; Type System, Inference, Traits, Bounds & Error Semantics:
     .{
         .code = .e0400_ambiguous_overload,
         .bad_cx = "// Calling an overloaded group where two candidates match the argument coercions equally.",
@@ -1056,7 +1056,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn zero_pair(): [u8; 2] {\n    let buf: [u8; 2] = [0_u8; _];\n    return buf;\n}",
     },
 
-    // E05xx; Comptime Virtual Machine & MIR Lowering (indices 174..184):
+    // E05xx; Comptime Virtual Machine & MIR Lowering:
     .{
         .code = .e0501_comptime_step_limit_exceeded,
         .bad_cx = "pub const INF: u32 = comptime { var n = 0_u32; loop { n +%= 1; } };",
@@ -1113,7 +1113,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub enum Kind { A, B }\npub fn first_variant(): str => @variant_name[Kind](0);",
     },
 
-    // W00xx; Subsystem & Suppression Warnings (indices 185..188):
+    // W00xx; Subsystem & Suppression Warnings:
     .{
         .code = .w0001_deprecated_cli_option,
         .bad_cx = "// CLI: passing a deprecated command-line flag alias.",
@@ -1135,7 +1135,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "@expect(W0501, reason=\"hot dispatch table\")\npub fn dispatch() {}",
     },
 
-    // W01xx; Lexical & Unicode Security Warnings (indices 189..198):
+    // W01xx; Lexical & Unicode Security Warnings:
     .{
         .code = .w0101_redundant_escape_sequence,
         .bad_cx = "pub const TAG: str = \"core\\x\";",
@@ -1187,7 +1187,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "// Run `corex fmt` to wrap code within 100 columns and docstrings within 150 columns.",
     },
 
-    // W02xx; Casing, Idioms, Docstring Order & Import Locality (indices 199..218):
+    // W02xx; Casing, Idioms, Docstring Order & Import Locality:
     .{
         .code = .w0201_non_canonical_identifier_case,
         .bad_cx = "pub struct packet_header { pub MaxSize: u32 }",
@@ -1299,7 +1299,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn is_matching_tag(tag: u8, ok: bool, /): bool => match tag {\n    (1\n    | 2) where ok => true,\n    _ => false,\n};",
     },
 
-    // W03xx; MIR Dataflow, Simulation & Performance Warnings (indices 219..227):
+    // W03xx; MIR Dataflow, Simulation & Performance Warnings:
     .{
         .code = .w0308_unused_region_allocation,
         .bad_cx = "pub fn noop() { var arena = Arena.new(); arena.release(); }",
@@ -1346,7 +1346,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub fn always_ok(): u32!IoError => .Ok(0_u32);",
     },
 
-    // W04xx; Semantic Hygiene, Simplifications & Doc Contracts (indices 228..249):
+    // W04xx; Semantic Hygiene, Simplifications & Doc Contracts:
     .{
         .code = .w0401_unreachable_pattern_arm,
         .bad_cx = "pub fn bucket(tag: u8, /): u8 => match tag { _ => 0, 1 => 1 };",
@@ -1491,7 +1491,7 @@ pub const EXPLAIN_CARDS = [diag.DIAGNOSTIC_CATALOG.len]ExplainCardSpec{
         .good_cx = "pub bit_field PacketWord: u16 { pub kind: u8, pub flags: u8 }",
     },
 
-    // W05xx; MIR Optimizer Cost Warnings (index 250):
+    // W05xx; MIR Optimizer Cost Warnings:
     .{
         .code = .w0501_inlining_budget_exceeded,
         .bad_cx = "@inline\npub fn huge_parser_table() {\n    // Body exceeds MIR inlining instruction budget.\n}",
@@ -1675,7 +1675,7 @@ pub fn lookupExplainCard(raw_selector: []const u8) ?ExplainCardView {
     return getExplainCard(resolveExplainSelector(raw_selector) orelse return null);
 }
 
-/// Computes the top Jaro–Winkler match (`>= 0.78`) across all 251 diagnostic codes and 64 lint slugs (`0` heap allocs).
+/// Computes the top Jaro–Winkler match (`>= 0.78`) across `DIAGNOSTIC_CATALOG` and `DIAGNOSTIC_LINT_CATALOG` (`0` heap allocs).
 pub fn suggestClosestExplainSelector(raw_selector: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, raw_selector, " \t\r\n");
     if (trimmed.len == 0 or trimmed.len > 64) return null;
@@ -1915,8 +1915,8 @@ pub fn renderExplainCard(
 
 // ---------------------------------------- TESTS ----------------------------------------
 
-test "test_explain_cards_complete_251_coverage_tty_json_and_typo_hints" {
-    try std.testing.expectEqual(@as(usize, 251), EXPLAIN_CARDS.len);
+test "test_explain_cards_complete_catalog_coverage_tty_json_and_typo_hints" {
+    try std.testing.expectEqual(diag.DIAGNOSTIC_CATALOG.len, EXPLAIN_CARDS.len);
 
     // [1] Verify selector lookup across code, slug, and combined `W0xxx/slug`:
     try std.testing.expectEqual(
@@ -1944,7 +1944,7 @@ test "test_explain_cards_complete_251_coverage_tty_json_and_typo_hints" {
         resolveExplainSelector("E0022").?,
     );
 
-    // [2] Verify every single one of the 251 cards renders cleanly in both TTY and valid JSON:
+    // [2] Verify every card in `DIAGNOSTIC_CATALOG` renders cleanly in TTY, JSON, and SARIF:
     for (diag.DIAGNOSTIC_CATALOG) |descriptor| {
         var tty_buf: [8192]u8 = undefined;
         var tty_writer = std.Io.Writer.fixed(&tty_buf);

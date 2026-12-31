@@ -1576,7 +1576,7 @@ const EnclosingAttrCstContext = struct {
     rparen_tok: TokenIndex,
 };
 
-/// Resolved `@attribute(key: …)` schema argument key hit at a cursor or semantic token.
+/// Resolved `@attribute(key=val)` schema argument key hit at a cursor or semantic token.
 const ResolvedAttrArgKeyHit = struct {
     /// Resolved `.field_sym` inside `schema_sym.target_scope`.
     field_sym: SymbolIndex,
@@ -1864,7 +1864,7 @@ const SPECIAL_TOK_CFG_PROP: u8 = 3;
 const SPECIAL_TOK_CFG_FN: u8 = 4;
 /// `@cfg(cfg.feature.<name>)` feature identifier token tag in `tok_special`.
 const SPECIAL_TOK_CFG_FEAT_MEMBER: u8 = 5;
-/// `@attr(key: value)` named argument key token tag in `tok_special`.
+/// `@attr(key=val)` named argument key token tag in `tok_special`.
 const SPECIAL_TOK_ATTR_PROP: u8 = 6;
 /// Unresolved outer nominal enum prefix in `use …StatusCode.Ok;` (`DR-33`) token tag in `tok_special`.
 const SPECIAL_TOK_USE_ENUM: u8 = 7;
@@ -1872,7 +1872,7 @@ const SPECIAL_TOK_USE_ENUM: u8 = 7;
 const SPECIAL_TOK_USE_ENUM_STD: u8 = 8;
 /// Custom method-backed operator token (`/`, `/=`, `|`, `|=`, `subscript` `[` and `]`) styled as `SEM_TOK_METHOD`.
 const SPECIAL_TOK_CUSTOM_OP_METHOD: u8 = 9;
-/// Declaration `@cfg(…)` attribute name token inside CST `.attribute` preserved on `SEM_TOK_DECORATOR`.
+/// Declaration `@<attr>` attribute name token inside CST `.attribute` preserved on `SEM_TOK_DECORATOR`.
 const SPECIAL_TOK_CFG_ATTR_NAME: u8 = 10;
 /// Untyped CST `.call_arg` `key=` / `key=val` parameter label token styled as `SEM_TOK_PARAMETER`.
 const SPECIAL_TOK_CALL_KW_ARG: u8 = 11;
@@ -1899,7 +1899,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "cfg",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "@cfg(cfg.<key>)",
+            .signature = "mod cfg",
             .summary = "Compile-time build configuration and package feature namespace inside `@cfg(…)` predicates.",
         },
     },
@@ -1907,7 +1907,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "core",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "@cfg(core.<key>)",
+            .signature = "mod core",
             .summary = "Built-in root namespace qualifier inside `@cfg(…)` predicates.",
         },
     },
@@ -1939,7 +1939,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "feature",
         CfgKeySpec{
             .kind = .feature_selector,
-            .signature = "cfg.feature.<name>: bool",
+            .signature = "fn cfg.feature(name: str): bool",
             .summary = "Evaluates to `true` when declared `corex.toml` feature `<name>` is enabled " ++
                 "(`cfg.feature.<name>` or `cfg.feature(\"<name>\")`).",
         },
@@ -1980,7 +1980,7 @@ const CFG_KEY_SPEC_MAP = std.StaticStringMap(CfgKeySpec).initComptime(.{
         "target",
         CfgKeySpec{
             .kind = .namespace,
-            .signature = "@cfg(target.<key>)",
+            .signature = "mod target",
             .summary = "Compile-time target platform descriptor namespace (`os`, `arch`, `abi`, " ++
                 "`endian`, `ptr_width`, `cpu_has`) inside `@cfg(…)` predicates.",
         },
@@ -2057,6 +2057,15 @@ const RETIRED_BUILTIN_ATTR_SET = std.StaticStringMap(void).initComptime(.{
     .{ "packed", {} },
     .{ "repr_c", {} },
     .{ "zero_pad", {} },
+});
+
+/// $O(1)$ set of symbol-referencing built-in `@attribute`s whose arguments resolve to live declarations first.
+const SYMBOL_ARG_BUILTIN_ATTR_SET = std.StaticStringMap(void).initComptime(.{
+    .{ "byte_len", {} },
+    .{ "derive", {} },
+    .{ "free_with", {} },
+    .{ "ifunc", {} },
+    .{ "slice_len", {} },
 });
 
 /// $O(1)$ lookup set of root module and `stdlib/cx/lib.cx` prelude identifiers triggering on-demand `std_core` mounting.
@@ -2483,11 +2492,11 @@ const BUILTIN_CFG_PREDICATE_ATOMS = [_]BuiltinAttrAtomSpec{
     .{ .label = "cfg.fuzz_mode", .signature = "cfg.fuzz_mode: bool", .summary = "Evaluates to `true` under `--fuzz` instrumentation." },
     .{
         .label = "cfg.feature",
-        .signature = "cfg.feature.<name>: bool",
+        .signature = "fn cfg.feature(name: str): bool",
         .summary = "Queries declared `corex.toml` feature flag enablement.",
         .insert_text = "cfg.feature.$0",
     },
-    .{ .label = "not", .signature = "not <predicate>", .summary = "Boolean negation operator inside `@cfg(…)` predicates." },
+    .{ .label = "not", .signature = "not expr: bool", .summary = "Boolean negation operator inside `@cfg(…)` predicates." },
 };
 
 /// Stack budget atoms suggested inside `@max_stack(…)`.
@@ -3954,7 +3963,7 @@ const INTRINSIC_HOVER_MAP = std.StaticStringMap(HoverDocSpec).initComptime(.{
 });
 
 comptime {
-    @setEvalBranchQuota(16_384);
+    @setEvalBranchQuota(100_000);
     if (BUILTIN_ATTRIBUTE_SPECS_MAP.keys().len != type_system.BUILTIN_ATTRIBUTE_MAP.keys().len) {
         @compileError("BUILTIN_ATTRIBUTE_SPECS_MAP drifted from type_system.BUILTIN_ATTRIBUTE_MAP");
     }
@@ -3979,6 +3988,36 @@ comptime {
     for (INTRINSIC_HOVER_MAP.keys()) |hover_intr_key| {
         if (!type_system.INTRINSIC_NAME_MAP.has(hover_intr_key)) {
             @compileError("Unknown LSP hover intrinsic @" ++ hover_intr_key);
+        }
+    }
+    for (BUILTIN_ATTRIBUTE_SPECS) |attr_spec| {
+        if (!hasNoBnfAnglePlaceholder(attr_spec.signature)) {
+            @compileError("BNF `<…>` placeholder forbidden in BUILTIN_ATTRIBUTE_SPECS signature for @" ++ attr_spec.name);
+        }
+        for (attr_spec.keys) |key_spec| {
+            if (!hasNoBnfAnglePlaceholder(key_spec.type_display)) {
+                @compileError("BNF `<…>` placeholder forbidden in BUILTIN_ATTRIBUTE_SPECS key type_display: " ++ key_spec.name);
+            }
+            for (key_spec.value_atoms) |val_atom| {
+                if (!hasNoBnfAnglePlaceholder(val_atom.signature)) {
+                    @compileError("BNF `<…>` placeholder forbidden in BUILTIN_ATTRIBUTE_SPECS value_atoms signature: " ++ val_atom.label);
+                }
+            }
+        }
+        for (attr_spec.atoms) |atom_spec| {
+            if (!hasNoBnfAnglePlaceholder(atom_spec.signature)) {
+                @compileError("BNF `<…>` placeholder forbidden in BUILTIN_ATTRIBUTE_SPECS atom signature: " ++ atom_spec.label);
+            }
+        }
+    }
+    for (CFG_KEY_SPEC_MAP.keys(), CFG_KEY_SPEC_MAP.values()) |cfg_key, cfg_spec| {
+        if (!hasNoBnfAnglePlaceholder(cfg_spec.signature)) {
+            @compileError("BNF `<…>` placeholder forbidden in CFG_KEY_SPEC_MAP signature: " ++ cfg_key);
+        }
+    }
+    for (INTRINSIC_HOVER_MAP.keys(), INTRINSIC_HOVER_MAP.values()) |intr_key, intr_spec| {
+        if (!hasNoBnfAnglePlaceholder(intr_spec.signature)) {
+            @compileError("BNF `<…>` placeholder forbidden in INTRINSIC_HOVER_MAP signature for @" ++ intr_key);
         }
     }
 }
@@ -4054,6 +4093,17 @@ const CAPABILITY_DISPLAY_TABLE = [_]CapabilityDisplayEntry{
 };
 
 // -------------------------------------- INTERNALS --------------------------------------
+
+/// Returns `true` when `sig` contains zero `<` characters unless part of `<=` or `<<` (forbidding `<…>` BNF placeholders).
+fn hasNoBnfAnglePlaceholder(sig: []const u8) bool {
+    for (sig, 0..) |byte_val, i| {
+        if (byte_val != '<') continue;
+        const is_shift_or_le = (i + 1 < sig.len and (sig[i + 1] == '=' or sig[i + 1] == '<')) or
+            (i > 0 and sig[i - 1] == '<');
+        if (!is_shift_or_le) return false;
+    }
+    return true;
+}
 
 // ------------ Non-Backtracking JSON-RPC 2.0 Codec -------------
 
@@ -9256,7 +9306,7 @@ fn classifyCfgPredicateTokensInRange(
     }
 }
 
-/// Classifies `test`/`bench`/`mod` item introducers, `@cfg(…)` tokens, `@attr(key: val)` keys, and lint rule selectors.
+/// Classifies `test`/`bench`/`mod` item introducers, `@cfg(…)` tokens, `@attr(key=val)` keys, and lint rule selectors.
 fn appendLintAttrSelectorSemanticSpans(
     arena_alloc: std.mem.Allocator,
     src: []const u8,
@@ -9399,7 +9449,7 @@ fn appendLintAttrSelectorSemanticSpans(
             }
         }
 
-        if (std.mem.eql(u8, attr_name, "cfg") and !attr_name_tok.isNone() and attr_name_tok.asInt() < tok_count) {
+        if (!attr_name_tok.isNone() and attr_name_tok.asInt() < tok_count) {
             tok_special[attr_name_tok.asInt()] = SPECIAL_TOK_CFG_ATTR_NAME;
         }
 
@@ -9496,7 +9546,7 @@ fn appendLintAttrSelectorSemanticSpans(
                 }
             }
         }
-        idx = sub_end;
+        idx += 1;
     }
 
     // Also classify inline `@cfg(…)` predicate tokens in expression and `type`/`const` `if @cfg(…) => A else B` position:
@@ -12113,6 +12163,25 @@ fn computeSemanticTokensData(
         if (file_st.ast_fingerprint.low == parsed_art.ast_fingerprint.low and
             file_st.ast_fingerprint.high == parsed_art.ast_fingerprint.high)
         {
+            const file_ast_limit = @min(
+                file_st.ast_end,
+                @as(u32, @intCast(parsed_art.ast_arena.countNodes())),
+            );
+            for (file_st.kw_arg_binds) |kw_bind| {
+                const abs_raw = file_st.ast_start + kw_bind.rel_named_arg_node;
+                if (abs_raw >= file_ast_limit) continue;
+                const kw_node = parsed_art.ast_arena.getNode(NodeIndex.fromInt(abs_raw));
+                if (kw_node.tag != .named_arg) continue;
+                if (kw_node.rhs.tag == .token and kw_node.rhs.payload < tok_count) {
+                    tok_skip[kw_node.rhs.payload] = true;
+                }
+                if (!kw_node.main_token.isNone() and kw_node.main_token.asInt() < tok_count and
+                    !kw_bind.callee_param_sym.isNone() and
+                    canTokenBindSymbolSemanticStyle(&parsed_art.token_buffer, kw_node.main_token.asInt()))
+                {
+                    tok_symbols[kw_node.main_token.asInt()] = kw_bind.callee_param_sym;
+                }
+            }
             for (file_st.attr_key_tokens) |akt| {
                 if (akt.field_sym_idx.isNone() or akt.field_sym_idx.asInt() >= session.db.symbol_table.countSymbols()) {
                     continue;
@@ -12317,8 +12386,9 @@ fn computeSemanticTokensData(
         if (is_prev_at and isIdentifierOrKeywordToken(tok_rec.kind)) {
             is_prev_at = false;
             const is_reified_type = std.mem.eql(u8, lexeme, "Type");
-            const is_cfg_decl_attr = tok_special[tok_i] == SPECIAL_TOK_CFG_ATTR_NAME;
-            const is_callable_intr = !is_reified_type and !is_cfg_decl_attr and isCallableIntrinsicName(lexeme);
+            const is_callable_intr = !is_reified_type and
+                tok_special[tok_i] != SPECIAL_TOK_CFG_ATTR_NAME and
+                isCallableIntrinsicName(lexeme);
             const attr_type: u32 = if (is_reified_type)
                 SEM_TOK_TYPE
             else if (is_callable_intr)
@@ -12352,11 +12422,6 @@ fn computeSemanticTokensData(
                 }
                 parsed_art = session.db.parsed_artifacts.getPtr(file_id.asInt()) orelse return &.{};
             }
-            const prop_mods: u32 = if (!tok_symbols[tok_i].isNone())
-                classifySymbolSemanticStyle(session, tok_symbols[tok_i], false).mod_bits |
-                    SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i]
-            else
-                SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i];
             try appendSplitSemanticSpan(
                 arena_alloc,
                 src,
@@ -12364,8 +12429,12 @@ fn computeSemanticTokensData(
                 session.position_encoding,
                 tok_start,
                 tok_end,
-                SEM_TOK_PROPERTY,
-                prop_mods,
+                SEM_TOK_PARAMETER,
+                if (!tok_symbols[tok_i].isNone())
+                    (classifySymbolSemanticStyle(session, tok_symbols[tok_i], false).mod_bits & ~SEM_MOD_DEFAULT_LIB) |
+                        SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i]
+                else
+                    SEM_MOD_ATTRIBUTE | tok_extra_mods[tok_i],
                 range_opt,
                 &raw_tokens,
             );
@@ -13724,7 +13793,7 @@ fn findEnclosingAttributeCstForToken(
     return null;
 }
 
-/// Resolves an `@attribute(key: …)` argument key token via `attr_key_tokens` side-tables + live CST Early-Cutoff fallback.
+/// Resolves an `@attribute(key=val)` argument key token via `attr_key_tokens` side-tables + live CST Early-Cutoff fallback.
 fn resolveAttributeArgKeyAtToken(
     session: *LspSession,
     file_id: FileId,
@@ -14765,14 +14834,15 @@ fn resolveCursorTarget(
     if (tok_idx.asInt() > 0 and
         parsed_art.token_buffer.getToken(TokenIndex.fromInt(tok_idx.asInt() - 1)).kind == .at)
     {
-        if (!INTRINSIC_HOVER_MAP.has(tok_lex) and !BUILTIN_ATTRIBUTE_SPECS_MAP.has(tok_lex)) {
-            const attr_ctx_opt = findEnclosingAttributeCstForToken(
-                src,
-                &parsed_art.token_buffer,
-                &parsed_art.cst_arena,
-                .none,
-                tok_idx,
-            );
+        const attr_ctx_opt = findEnclosingAttributeCstForToken(
+            src,
+            &parsed_art.token_buffer,
+            &parsed_art.cst_arena,
+            .none,
+            tok_idx,
+        );
+        const is_decl_attr_name = if (attr_ctx_opt) |ctx| (ctx.attr_name_tok == tok_idx) else false;
+        if ((is_decl_attr_name or !INTRINSIC_HOVER_MAP.has(tok_lex)) and !BUILTIN_ATTRIBUTE_SPECS_MAP.has(tok_lex)) {
             const annotated_kind = if (attr_ctx_opt) |ctx|
                 parentCstKindToAnnotatedSymbolKind(ctx.parent_cst_kind)
             else
@@ -15703,9 +15773,10 @@ fn renderMarkdownMathForLsp(arena_alloc: std.mem.Allocator, raw_md: []const u8) 
             continue;
         }
 
-        // [5] Single-line inline math `$…$` (Pandoc/KaTeX non-whitespace & currency boundary guards):
+        // [5] Single-line inline math `$…$` (Pandoc/KaTeX non-whitespace, identifier, & currency boundary guards):
         if (ch_val == '$') {
-            const has_valid_open_prev = cursor == 0 or !std.ascii.isAlphanumeric(raw_md[cursor - 1]);
+            const has_valid_open_prev = cursor == 0 or
+                (!std.ascii.isAlphanumeric(raw_md[cursor - 1]) and raw_md[cursor - 1] != '_');
             const has_valid_open_next = cursor + 1 < raw_md.len and
                 raw_md[cursor + 1] != ' ' and
                 raw_md[cursor + 1] != '\t' and
@@ -15722,10 +15793,11 @@ fn renderMarkdownMathForLsp(arena_alloc: std.mem.Allocator, raw_md: []const u8) 
                     }
                     if (raw_md[close_pos] == '`') break;
                     if (raw_md[close_pos] == '$') {
-                        const prev_non_space = raw_md[close_pos - 1] != ' ' and raw_md[close_pos - 1] != '\t';
-                        const next_non_currency = close_pos + 1 >= raw_md.len or
-                            (raw_md[close_pos + 1] != '$' and !std.ascii.isDigit(raw_md[close_pos + 1]));
-                        if (prev_non_space and next_non_currency) {
+                        const has_valid_close_next = close_pos + 1 >= raw_md.len or
+                            (raw_md[close_pos + 1] != '$' and
+                                !std.ascii.isAlphanumeric(raw_md[close_pos + 1]) and
+                                raw_md[close_pos + 1] != '_');
+                        if (raw_md[close_pos - 1] != ' ' and raw_md[close_pos - 1] != '\t' and has_valid_close_next) {
                             found_inline_close = close_pos;
                         }
                         break;
@@ -17738,6 +17810,7 @@ fn tryBuildBuiltinAttrArgHover(
     token_buffer: *const TokenBuffer,
     cst_arena: *const LosslessCstArena,
     tok_idx: TokenIndex,
+    should_skip_symbol_arg_attrs: bool,
 ) !?struct { span: Span, markdown: []const u8 } {
     const tok_count = token_buffer.countTokens();
     if (tok_idx.isNone() or tok_idx.asInt() >= tok_count) return null;
@@ -17750,6 +17823,7 @@ fn tryBuildBuiltinAttrArgHover(
     ) orelse return null;
     if (attr_ctx.attr_name.len == 0 or attr_ctx.lparen_tok.isNone()) return null;
     if (std.mem.eql(u8, attr_ctx.attr_name, "cfg")) return null;
+    if (should_skip_symbol_arg_attrs and SYMBOL_ARG_BUILTIN_ATTR_SET.has(attr_ctx.attr_name)) return null;
 
     const attr_spec = BUILTIN_ATTRIBUTE_SPECS_MAP.get(attr_ctx.attr_name) orelse return null;
     if (attr_spec.category != .parameterized) return null;
@@ -17839,14 +17913,16 @@ fn tryBuildBuiltinAttrArgHover(
         }
     }
 
-    for (attr_spec.atoms) |atom_spec| {
-        if (!std.mem.eql(u8, atom_spec.label, atom_query)) continue;
-        const atom_md = try std.fmt.allocPrint(
-            arena_alloc,
-            "```corex\n{s}\n```\n\n{s}",
-            .{ atom_spec.signature, atom_spec.summary },
-        );
-        return .{ .span = full_atom_span, .markdown = atom_md };
+    if (seg_key_name == null) {
+        for (attr_spec.atoms) |atom_spec| {
+            if (!std.mem.eql(u8, atom_spec.label, atom_query)) continue;
+            const atom_md = try std.fmt.allocPrint(
+                arena_alloc,
+                "```corex\n{s}\n```\n\n{s}",
+                .{ atom_spec.signature, atom_spec.summary },
+            );
+            return .{ .span = full_atom_span, .markdown = atom_md };
+        }
     }
     return null;
 }
@@ -17977,6 +18053,24 @@ fn handleHoverRequest(
         const raw_tok = findTokenAtCursorByte(&parsed_cst.token_buffer, cursor_byte);
         const tok_count = parsed_cst.token_buffer.countTokens();
         if (!raw_tok.isNone() and raw_tok.asInt() < tok_count) {
+            if (try tryBuildBuiltinAttrArgHover(
+                arena_alloc,
+                fid,
+                live_src,
+                &parsed_cst.token_buffer,
+                &parsed_cst.cst_arena,
+                raw_tok,
+                true,
+            )) |attr_arg_hover| {
+                return writeMarkdownHoverFrame(
+                    session,
+                    fid,
+                    attr_arg_hover.span,
+                    attr_arg_hover.markdown,
+                    out_writer,
+                    rpc_id,
+                );
+            }
             const cur_rec = parsed_cst.token_buffer.getToken(raw_tok);
             switch (cur_rec.kind) {
                 .int_lit => {
@@ -18398,13 +18492,25 @@ fn handleHoverRequest(
                     );
                     return writeMarkdownHoverFrame(session, fid, full_at_span, reified_md, out_writer, rpc_id);
                 }
-                if (INTRINSIC_HOVER_MAP.get(name_lex)) |doc_spec| {
-                    const doc_md = try std.fmt.allocPrint(
-                        arena_alloc,
-                        "```corex\n{s}\n```\n\n{s}",
-                        .{ doc_spec.signature, doc_spec.summary },
-                    );
-                    return writeMarkdownHoverFrame(session, fid, full_at_span, doc_md, out_writer, rpc_id);
+                const is_decl_attr_name = if (findEnclosingAttributeCstForToken(
+                    live_src,
+                    &parsed_cst.token_buffer,
+                    &parsed_cst.cst_arena,
+                    .none,
+                    name_tok,
+                )) |encl_attr|
+                    (encl_attr.attr_name_tok == name_tok)
+                else
+                    false;
+                if (!is_decl_attr_name) {
+                    if (INTRINSIC_HOVER_MAP.get(name_lex)) |doc_spec| {
+                        const doc_md = try std.fmt.allocPrint(
+                            arena_alloc,
+                            "```corex\n{s}\n```\n\n{s}",
+                            .{ doc_spec.signature, doc_spec.summary },
+                        );
+                        return writeMarkdownHoverFrame(session, fid, full_at_span, doc_md, out_writer, rpc_id);
+                    }
                 }
                 if (BUILTIN_ATTRIBUTE_SPECS_MAP.get(name_lex)) |attr_spec| {
                     const attr_md = try std.fmt.allocPrint(
@@ -18478,6 +18584,7 @@ fn handleHoverRequest(
                     &parsed_art.token_buffer,
                     &parsed_art.cst_arena,
                     target.token_index,
+                    false,
                 )) |attr_arg_hover| {
                     return writeMarkdownHoverFrame(
                         session,
@@ -20692,7 +20799,7 @@ fn collectSymbolOccurrencesInFile(
             }
         }
 
-        // Scan `@attr(key: …)` schema argument key occurrences before `getDefSideTables` (covers bodyless `struct`/`enum` items):
+        // Scan `@attr(key=val)` schema argument key occurrences before `getDefSideTables` (covers bodyless `struct`/`enum` items):
         if (only_def_id.isNone() and !target_owner_schema.isNone()) {
             try collectAttributeSchemaKeyHitsInCst(
                 session,
@@ -21049,7 +21156,7 @@ fn collectSymbolOccurrencesInFile(
     }
 }
 
-/// Scans `.attribute` CST nodes inside `entry.cst_node` for `@Schema(key: …)` occurrences belonging strictly to `target_owner_schema`.
+/// Scans `.attribute` CST nodes inside `entry.cst_node` for `@Schema(key=val)` occurrences belonging strictly to `target_owner_schema`.
 fn collectAttributeSchemaKeyHitsInCst(
     session: *LspSession,
     arena_alloc: std.mem.Allocator,
@@ -22014,8 +22121,6 @@ fn collectNamedArgCallSiteHitsInFile(
     );
     var parsed_art = session.db.parsed_artifacts.getPtr(scan_fid.asInt()) orelse return;
     const mod_scope = session.db.symbol_table.file_module_scopes.get(scan_fid.asInt()) orelse ScopeId.none;
-
-    if (std.mem.indexOf(u8, source, param_name) == null) return;
 
     const scanOneSideTable = struct {
         fn run(
@@ -24619,17 +24724,22 @@ fn findNestedFmtStringEndInHole(slice: []const u8, f_idx: usize, depth: u8) ?usi
     return slice.len;
 }
 
-/// Bounded recursive worker checking whether `rel_cursor` sits inside an active `{…}` hole of `fmt_lexeme`.
-fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, depth: u8) bool {
-    if (depth >= 16) return false;
+/// Bounded recursive worker locating the innermost `{…}` hole slice in `fmt_lexeme` enclosing `rel_cursor`.
+fn extractActiveFmtHoleSliceBounds(
+    fmt_lexeme: []const u8,
+    rel_cursor: usize,
+    depth: u8,
+) ?struct { start: usize, end: usize } {
+    if (depth >= 16) return null;
     const body_info = lexer.extractStringBodyInfo(.fmt_string_lit, fmt_lexeme);
     const body_start: usize = @min(@as(usize, body_info.body_start), fmt_lexeme.len);
     const body_end: usize = @min(@as(usize, body_info.body_end), fmt_lexeme.len);
-    if (rel_cursor < body_start or rel_cursor > body_end) return false;
+    if (rel_cursor < body_start or rel_cursor > body_end) return null;
 
     const body_limit_slice = fmt_lexeme[0..body_end];
     const scan_limit = @min(rel_cursor, body_end);
     var brace_depth: u32 = 0;
+    var hole_start: usize = body_start;
     var idx: usize = body_start;
     while (idx < scan_limit) {
         const ch_val = fmt_lexeme[idx];
@@ -24644,6 +24754,7 @@ fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, d
                     continue;
                 }
                 brace_depth = 1;
+                hole_start = idx + 1;
             } else if (ch_val == '}' and idx + 1 < body_end and fmt_lexeme[idx + 1] == '}') {
                 idx = @min(idx + 2, scan_limit);
                 continue;
@@ -24656,7 +24767,12 @@ fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, d
             {
                 if (findNestedFmtStringEndInHole(body_limit_slice, idx, depth + 1)) |nested_end| {
                     if (rel_cursor < nested_end) {
-                        return isCursorInsideFmtStringHoleDepth(fmt_lexeme[idx..nested_end], rel_cursor - idx, depth + 1);
+                        const sub_bounds = extractActiveFmtHoleSliceBounds(
+                            fmt_lexeme[idx..nested_end],
+                            rel_cursor - idx,
+                            depth + 1,
+                        ) orelse return null;
+                        return .{ .start = idx + sub_bounds.start, .end = idx + sub_bounds.end };
                     }
                     idx = @min(nested_end, scan_limit);
                     continue;
@@ -24666,7 +24782,7 @@ fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, d
                 idx + 1 < body_end and (fmt_lexeme[idx + 1] == '"' or fmt_lexeme[idx + 1] == '#'))
             {
                 if (skipRawQuotedInFmtHole(body_limit_slice, idx + 1)) |raw_span| {
-                    if (rel_cursor > raw_span.body_open and rel_cursor < raw_span.lit_end) return false;
+                    if (rel_cursor > raw_span.body_open and rel_cursor < raw_span.lit_end) return null;
                     idx = @min(raw_span.lit_end, scan_limit);
                     continue;
                 }
@@ -24676,25 +24792,25 @@ fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, d
             {
                 if (fmt_lexeme[idx + 1] == '\'' or fmt_lexeme[idx + 1] == '"') {
                     const lit_end = skipPlainQuotedInFmtHole(body_limit_slice, idx + 2, fmt_lexeme[idx + 1]);
-                    if (rel_cursor > idx + 1 and rel_cursor < lit_end) return false;
+                    if (rel_cursor > idx + 1 and rel_cursor < lit_end) return null;
                     idx = @min(lit_end, scan_limit);
                     continue;
                 } else if (fmt_lexeme[idx + 1] == 'r') {
                     if (skipRawQuotedInFmtHole(body_limit_slice, idx + 2)) |raw_span| {
-                        if (rel_cursor > raw_span.body_open and rel_cursor < raw_span.lit_end) return false;
+                        if (rel_cursor > raw_span.body_open and rel_cursor < raw_span.lit_end) return null;
                         idx = @min(raw_span.lit_end, scan_limit);
                         continue;
                     }
                 }
             } else if (ch_val == '"' or ch_val == '\'') {
                 const lit_end = skipPlainQuotedInFmtHole(body_limit_slice, idx + 1, ch_val);
-                if (rel_cursor > idx and rel_cursor < lit_end) return false;
+                if (rel_cursor > idx and rel_cursor < lit_end) return null;
                 idx = @min(lit_end, scan_limit);
                 continue;
             } else if (ch_val == '/' and idx + 1 < body_end and fmt_lexeme[idx + 1] == '/') {
                 var cmt_end = idx + 2;
                 while (cmt_end < body_end and fmt_lexeme[cmt_end] != '\n' and fmt_lexeme[cmt_end] != '\r') : (cmt_end += 1) {}
-                if (rel_cursor <= cmt_end) return false;
+                if (rel_cursor <= cmt_end) return null;
                 idx = @min(cmt_end, scan_limit);
                 continue;
             }
@@ -24707,7 +24823,66 @@ fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, d
             idx += 1;
         }
     }
-    return brace_depth > 0;
+    if (brace_depth == 0) return null;
+
+    var tail_idx: usize = idx;
+    while (tail_idx < body_end and brace_depth > 0) {
+        const tail_ch = fmt_lexeme[tail_idx];
+        if (tail_ch == 'f' and
+            (tail_idx == body_start or !isFmtIdentContinueByte(fmt_lexeme[tail_idx - 1])) and
+            tail_idx + 1 < body_end and (fmt_lexeme[tail_idx + 1] == '"' or fmt_lexeme[tail_idx + 1] == '#'))
+        {
+            if (findNestedFmtStringEndInHole(body_limit_slice, tail_idx, depth + 1)) |nested_end| {
+                tail_idx = nested_end;
+                continue;
+            }
+        } else if (tail_ch == 'r' and
+            (tail_idx == body_start or !isFmtIdentContinueByte(fmt_lexeme[tail_idx - 1])) and
+            tail_idx + 1 < body_end and (fmt_lexeme[tail_idx + 1] == '"' or fmt_lexeme[tail_idx + 1] == '#'))
+        {
+            if (skipRawQuotedInFmtHole(body_limit_slice, tail_idx + 1)) |raw_span| {
+                tail_idx = raw_span.lit_end;
+                continue;
+            }
+        } else if (tail_ch == 'b' and
+            (tail_idx == body_start or !isFmtIdentContinueByte(fmt_lexeme[tail_idx - 1])) and
+            tail_idx + 1 < body_end)
+        {
+            if (fmt_lexeme[tail_idx + 1] == '\'' or fmt_lexeme[tail_idx + 1] == '"') {
+                tail_idx = skipPlainQuotedInFmtHole(body_limit_slice, tail_idx + 2, fmt_lexeme[tail_idx + 1]);
+                continue;
+            } else if (fmt_lexeme[tail_idx + 1] == 'r') {
+                if (skipRawQuotedInFmtHole(body_limit_slice, tail_idx + 2)) |raw_span| {
+                    tail_idx = raw_span.lit_end;
+                    continue;
+                }
+            }
+        } else if (tail_ch == '"' or tail_ch == '\'') {
+            tail_idx = skipPlainQuotedInFmtHole(body_limit_slice, tail_idx + 1, tail_ch);
+            continue;
+        } else if (tail_ch == '/' and tail_idx + 1 < body_end and fmt_lexeme[tail_idx + 1] == '/') {
+            tail_idx += 2;
+            while (tail_idx < body_end and fmt_lexeme[tail_idx] != '\n' and fmt_lexeme[tail_idx] != '\r') : (tail_idx += 1) {}
+            continue;
+        }
+
+        if (tail_ch == '{') {
+            brace_depth += 1;
+            tail_idx += 1;
+        } else if (tail_ch == '}') {
+            brace_depth -= 1;
+            if (brace_depth == 0) return .{ .start = hole_start, .end = tail_idx };
+            tail_idx += 1;
+        } else {
+            tail_idx += 1;
+        }
+    }
+    return .{ .start = hole_start, .end = body_end };
+}
+
+/// Bounded recursive worker checking whether `rel_cursor` sits inside an active `{…}` hole of `fmt_lexeme`.
+fn isCursorInsideFmtStringHoleDepth(fmt_lexeme: []const u8, rel_cursor: usize, depth: u8) bool {
+    return extractActiveFmtHoleSliceBounds(fmt_lexeme, rel_cursor, depth) != null;
 }
 
 /// Returns `true` when `cursor_byte` sits inside the `(…)` selector list of `@expect(…)` or `@allow(…)`.
@@ -26565,7 +26740,7 @@ fn populateBuiltinCfgPredicateCompletions(
             .{ .name = "test_mode", .detail = "cfg.test_mode: bool", .ins = null },
             .{ .name = "sim_mode", .detail = "cfg.sim_mode: bool", .ins = null },
             .{ .name = "fuzz_mode", .detail = "cfg.fuzz_mode: bool", .ins = null },
-            .{ .name = "feature", .detail = "cfg.feature.<name>: bool", .ins = "feature.$0" },
+            .{ .name = "feature", .detail = "fn cfg.feature(name: str): bool", .ins = "feature.$0" },
         }, 0..) |prop, ord| {
             try appendUniqueCompletion(arena_alloc, seen_labels, out_items, prefix, .{
                 .label = prop.name,
@@ -28041,10 +28216,39 @@ fn detectCallArgCompletionContext(
     entries: []const query_db.ItemTreeEntry,
     parsed_art_init: *const query_db.ParsedCstArtifact,
     cursor_byte_usize: usize,
+    is_inside_fmt_hole: bool,
 ) !?CallArgCompletionContext {
-    const cursor_byte: u32 = @intCast(@min(cursor_byte_usize, src.len));
+    const clamped_cursor_usize: usize = @min(cursor_byte_usize, src.len);
+    const cursor_byte: u32 = @intCast(clamped_cursor_usize);
     var parsed_art = parsed_art_init;
-    const tok_count = parsed_art.token_buffer.countTokens();
+
+    var hole_tok_buf = TokenBuffer.init(arena_alloc);
+    var active_src: []const u8 = src;
+    var active_cursor: u32 = cursor_byte;
+    var base_byte_off: u32 = 0;
+    if (is_inside_fmt_hole) {
+        const fmt_tok = findTokenAtCursorByte(&parsed_art.token_buffer, cursor_byte);
+        if (fmt_tok.isNone() or fmt_tok.asInt() >= parsed_art.token_buffer.countTokens()) return null;
+        const fmt_rec = parsed_art.token_buffer.getToken(fmt_tok);
+        if (fmt_rec.kind != .fmt_string_lit) return null;
+        const fmt_start: usize = fmt_rec.byte_offset;
+        const fmt_end: usize = @min(@as(usize, fmt_rec.byte_offset +| fmt_rec.byte_len), src.len);
+        if (clamped_cursor_usize <= fmt_start or clamped_cursor_usize >= fmt_end) return null;
+        const hole_rel = extractActiveFmtHoleSliceBounds(
+            src[fmt_start..fmt_end],
+            clamped_cursor_usize - fmt_start,
+            0,
+        ) orelse return null;
+        const abs_hole_start = fmt_start + hole_rel.start;
+        const abs_hole_end = @min(fmt_start + hole_rel.end, src.len);
+        if (clamped_cursor_usize < abs_hole_start or clamped_cursor_usize > abs_hole_end) return null;
+        active_src = src[abs_hole_start..abs_hole_end];
+        active_cursor = @intCast(clamped_cursor_usize - abs_hole_start);
+        base_byte_off = @intCast(abs_hole_start);
+        try lexer.tokenize(active_src, fid, &hole_tok_buf, null, null);
+    }
+    const active_tok_buf: *const TokenBuffer = if (is_inside_fmt_hole) &hole_tok_buf else &parsed_art.token_buffer;
+    const tok_count = active_tok_buf.countTokens();
 
     var open_paren_tok: TokenIndex = .none;
     {
@@ -28053,9 +28257,9 @@ fn detectCallArgCompletionContext(
         var idx: usize = 0;
         while (idx < tok_count) : (idx += 1) {
             const t_id = TokenIndex.fromInt(@intCast(idx));
-            const t_rec = parsed_art.token_buffer.getToken(t_id);
+            const t_rec = active_tok_buf.getToken(t_id);
             if (t_rec.flags.is_synthesized or t_rec.kind == .eof) continue;
-            if (t_rec.byte_offset >= cursor_byte) break;
+            if (t_rec.byte_offset >= active_cursor) break;
             if (t_rec.kind == .lparen) {
                 if (stack_len < paren_stack.len) {
                     paren_stack[stack_len] = t_id;
@@ -28080,7 +28284,7 @@ fn detectCallArgCompletionContext(
         while (back_idx > 0) {
             back_idx -= 1;
             const prev_id = TokenIndex.fromInt(@intCast(back_idx));
-            const prev_kind = parsed_art.token_buffer.getToken(prev_id).kind;
+            const prev_kind = active_tok_buf.getToken(prev_id).kind;
             if (prev_kind == .rbracket) {
                 generic_brack_depth += 1;
                 continue;
@@ -28091,7 +28295,7 @@ fn detectCallArgCompletionContext(
             }
             if (isUserIdentifierToken(prev_kind)) {
                 if (back_idx > 0) {
-                    const before_callee = parsed_art.token_buffer.getToken(TokenIndex.fromInt(@intCast(back_idx - 1))).kind;
+                    const before_callee = active_tok_buf.getToken(TokenIndex.fromInt(@intCast(back_idx - 1))).kind;
                     if (before_callee == .kw_fn or before_callee == .kw_struct or
                         before_callee == .kw_subscript or before_callee == .at)
                     {
@@ -28106,7 +28310,7 @@ fn detectCallArgCompletionContext(
     }
     if (ident_before_paren.isNone()) return null;
 
-    // Scan tokens inside `( … cursor_byte )` to determine active slot mode and already-supplied kwargs:
+    // Scan tokens inside `( … active_cursor )` to determine active slot mode and already-supplied kwargs:
     var supplied_keys: std.ArrayListUnmanaged([]const u8) = .empty;
     var preceding_pos_count: usize = 0;
     var slot_toks: [8]TokenIndex = undefined;
@@ -28119,17 +28323,17 @@ fn detectCallArgCompletionContext(
         var t_cur: usize = open_paren_tok.asInt() + 1;
         while (t_cur < tok_count) : (t_cur += 1) {
             const t_id = TokenIndex.fromInt(@intCast(t_cur));
-            const t_rec = parsed_art.token_buffer.getToken(t_id);
+            const t_rec = active_tok_buf.getToken(t_id);
             if (t_rec.flags.is_synthesized or t_rec.kind == .eof) continue;
-            if (t_rec.byte_offset >= cursor_byte) break;
+            if (t_rec.byte_offset >= active_cursor) break;
             if (depth_p == 0 and depth_b == 0 and depth_c == 0 and t_rec.kind == .comma) {
                 if (slot_tok_len >= 2 and
-                    isUserIdentifierToken(parsed_art.token_buffer.getToken(slot_toks[0]).kind) and
-                    parsed_art.token_buffer.getToken(slot_toks[1]).kind == .eq)
+                    isUserIdentifierToken(active_tok_buf.getToken(slot_toks[0]).kind) and
+                    active_tok_buf.getToken(slot_toks[1]).kind == .eq)
                 {
                     try supplied_keys.append(
                         arena_alloc,
-                        symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, slot_toks[0]),
+                        symbol_resolver.extractTokenSlice(active_src, active_tok_buf, slot_toks[0]),
                     );
                 } else if (slot_tok_len > 0 or slot_overflow) {
                     preceding_pos_count += 1;
@@ -28158,35 +28362,35 @@ fn detectCallArgCompletionContext(
                 slot_overflow = true;
             }
         }
-        // Also collect named kwargs in trailing sibling arguments AFTER `cursor_byte` up to matching `)`:
+        // Also collect named kwargs in trailing sibling arguments AFTER `active_cursor` up to matching `)`:
         var after_toks: [2]TokenIndex = undefined;
         var after_len: usize = 0;
         var saw_comma_after = false;
         while (t_cur < tok_count) : (t_cur += 1) {
             const t_id = TokenIndex.fromInt(@intCast(t_cur));
-            const t_rec = parsed_art.token_buffer.getToken(t_id);
+            const t_rec = active_tok_buf.getToken(t_id);
             if (t_rec.flags.is_synthesized or t_rec.kind == .eof) continue;
             if (depth_p == 0 and depth_b == 0 and depth_c == 0) {
                 if (t_rec.kind == .rparen) {
                     if (saw_comma_after and after_len >= 2 and
-                        isUserIdentifierToken(parsed_art.token_buffer.getToken(after_toks[0]).kind) and
-                        parsed_art.token_buffer.getToken(after_toks[1]).kind == .eq)
+                        isUserIdentifierToken(active_tok_buf.getToken(after_toks[0]).kind) and
+                        active_tok_buf.getToken(after_toks[1]).kind == .eq)
                     {
                         try supplied_keys.append(
                             arena_alloc,
-                            symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, after_toks[0]),
+                            symbol_resolver.extractTokenSlice(active_src, active_tok_buf, after_toks[0]),
                         );
                     }
                     break;
                 }
                 if (t_rec.kind == .comma) {
                     if (saw_comma_after and after_len >= 2 and
-                        isUserIdentifierToken(parsed_art.token_buffer.getToken(after_toks[0]).kind) and
-                        parsed_art.token_buffer.getToken(after_toks[1]).kind == .eq)
+                        isUserIdentifierToken(active_tok_buf.getToken(after_toks[0]).kind) and
+                        active_tok_buf.getToken(after_toks[1]).kind == .eq)
                     {
                         try supplied_keys.append(
                             arena_alloc,
-                            symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, after_toks[0]),
+                            symbol_resolver.extractTokenSlice(active_src, active_tok_buf, after_toks[0]),
                         );
                     }
                     saw_comma_after = true;
@@ -28218,29 +28422,30 @@ fn detectCallArgCompletionContext(
     if (!slot_overflow and slot_tok_len == 0) {
         ctx.mode = .arg_start_slot;
     } else if (!slot_overflow and slot_tok_len == 1) {
-        const t0_rec = parsed_art.token_buffer.getToken(slot_toks[0]);
-        if (isUserIdentifierToken(t0_rec.kind) and t0_rec.byte_offset +| t0_rec.byte_len == cursor_byte) {
+        const t0_rec = active_tok_buf.getToken(slot_toks[0]);
+        if (isUserIdentifierToken(t0_rec.kind) and t0_rec.byte_offset +| t0_rec.byte_len == active_cursor) {
             ctx.mode = .arg_start_slot;
         }
     } else if (!slot_overflow and slot_tok_len >= 2) {
-        const t0_rec = parsed_art.token_buffer.getToken(slot_toks[0]);
-        const t1_rec = parsed_art.token_buffer.getToken(slot_toks[1]);
+        const t0_rec = active_tok_buf.getToken(slot_toks[0]);
+        const t1_rec = active_tok_buf.getToken(slot_toks[1]);
         if (isUserIdentifierToken(t0_rec.kind) and t1_rec.kind == .eq) {
             if (slot_tok_len == 2) {
                 ctx.mode = .named_value_slot;
-                ctx.active_key = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, slot_toks[0]);
+                ctx.active_key = symbol_resolver.extractTokenSlice(active_src, active_tok_buf, slot_toks[0]);
             } else if (slot_tok_len == 3) {
-                const t2_rec = parsed_art.token_buffer.getToken(slot_toks[2]);
-                if (isUserIdentifierToken(t2_rec.kind) and t2_rec.byte_offset +| t2_rec.byte_len == cursor_byte) {
+                const t2_rec = active_tok_buf.getToken(slot_toks[2]);
+                if (isUserIdentifierToken(t2_rec.kind) and t2_rec.byte_offset +| t2_rec.byte_len == active_cursor) {
                     ctx.mode = .named_value_slot;
-                    ctx.active_key = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, slot_toks[0]);
+                    ctx.active_key = symbol_resolver.extractTokenSlice(active_src, active_tok_buf, slot_toks[0]);
                 }
             }
         }
     }
 
-    // Resolve `callee_sym` via `BodySemanticSideTables` or lexical fallback:
-    const lparen_off = parsed_art.token_buffer.getToken(open_paren_tok).byte_offset;
+    // Resolve `callee_sym` via `BodySemanticSideTables` (`string_interps` inside `f"…"` holes) or lexical fallback:
+    const lparen_off: u32 = base_byte_off +| active_tok_buf.getToken(open_paren_tok).byte_offset;
+    const callee_abs_off: u32 = base_byte_off +| active_tok_buf.getToken(ident_before_paren).byte_offset;
     for (entries) |entry| {
         if (entry.kind == .file_cfg_decl or entry.kind == .use_decl or entry.kind == .ffi_extern_block) continue;
         const entry_span = computeCstSubtreeByteSpan(
@@ -28252,36 +28457,62 @@ fn detectCallArgCompletionContext(
         if (lparen_off < entry_span.start_byte or lparen_off > entry_span.end_byte) continue;
         if (session.db.getDefSideTables(entry.def_id) catch null) |side_tables| {
             parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse return null;
-            var ast_raw = side_tables.ast_start;
-            const ast_limit = @min(side_tables.ast_end, @as(u32, @intCast(parsed_art.ast_arena.countNodes())));
-            while (ast_raw < ast_limit) : (ast_raw += 1) {
-                const ast_id = NodeIndex.fromInt(ast_raw);
-                const ast_node = parsed_art.ast_arena.getNode(ast_id);
-                const is_call_tag = switch (ast_node.tag) {
-                    .call_expr, .generic_call, .method_call, .incomplete_call => true,
-                    else => false,
-                };
-                if (!is_call_tag) continue;
-                var is_match = (ast_node.main_token == open_paren_tok);
-                if (!is_match) {
-                    if (ast_node.tag == .method_call and ast_node.rhs.tag == .extra and
-                        ast_node.rhs.payload < parsed_art.ast_arena.extra_data.items.len)
-                    {
-                        is_match = (TokenIndex.fromInt(parsed_art.ast_arena.extra_data.items[ast_node.rhs.payload]) ==
-                            ident_before_paren);
-                    } else if (ast_node.lhs.tag == .node) {
-                        is_match = (parsed_art.ast_arena.getNode(NodeIndex.fromInt(ast_node.lhs.payload)).main_token ==
-                            ident_before_paren);
+            const total_ast_nodes: u32 = @intCast(parsed_art.ast_arena.countNodes());
+            const ast_limit = @min(side_tables.ast_end, total_ast_nodes);
+            if (is_inside_fmt_hole) {
+                var interp_it = side_tables.string_interps.iterator();
+                while (interp_it.next()) |interp_kv| {
+                    const fmt_ast_raw = side_tables.ast_start + interp_kv.key_ptr.*;
+                    if (fmt_ast_raw >= ast_limit) continue;
+                    const fmt_main_tok = parsed_art.ast_arena.getNode(NodeIndex.fromInt(fmt_ast_raw)).main_token;
+                    if (fmt_main_tok.isNone() or fmt_main_tok.asInt() >= parsed_art.token_buffer.countTokens()) {
+                        continue;
+                    }
+                    const fmt_tok_base = parsed_art.token_buffer.getToken(fmt_main_tok).byte_offset;
+                    for (interp_kv.value_ptr.holes) |hole| {
+                        for (hole.tokens) |htok| {
+                            if (fmt_tok_base +| htok.rel_byte == callee_abs_off and !htok.symbol_index.isNone()) {
+                                ctx.callee_sym = resolveLiveCanonicalSymbol(session, htok.symbol_index);
+                                break;
+                            }
+                        }
                     }
                 }
-                if (!is_match) continue;
-                if (ast_node.tag == .method_call) ctx.is_method_syntax = true;
-                const call_sym = side_tables.getNodeSymbol(ast_id);
-                if (!call_sym.isNone()) {
-                    ctx.callee_sym = resolveLiveCanonicalSymbol(session, call_sym);
-                } else if (ast_node.lhs.tag == .node) {
-                    const lhs_sym = side_tables.getNodeSymbol(NodeIndex.fromInt(ast_node.lhs.payload));
-                    if (!lhs_sym.isNone()) ctx.callee_sym = resolveLiveCanonicalSymbol(session, lhs_sym);
+            } else {
+                var ast_raw = side_tables.ast_start;
+                while (ast_raw < ast_limit) : (ast_raw += 1) {
+                    const ast_id = NodeIndex.fromInt(ast_raw);
+                    const ast_node = parsed_art.ast_arena.getNode(ast_id);
+                    const is_call_tag = switch (ast_node.tag) {
+                        .call_expr, .generic_call, .method_call, .incomplete_call => true,
+                        else => false,
+                    };
+                    if (!is_call_tag) continue;
+                    var is_match = (ast_node.main_token == open_paren_tok);
+                    if (!is_match) {
+                        if (ast_node.tag == .method_call and ast_node.rhs.tag == .extra and
+                            ast_node.rhs.payload < parsed_art.ast_arena.extra_data.items.len)
+                        {
+                            is_match = (TokenIndex.fromInt(parsed_art.ast_arena.extra_data.items[ast_node.rhs.payload]) ==
+                                ident_before_paren);
+                        } else if (ast_node.lhs.tag == .node and
+                            ast_node.lhs.payload < parsed_art.ast_arena.countNodes())
+                        {
+                            is_match = (parsed_art.ast_arena.getNode(NodeIndex.fromInt(ast_node.lhs.payload)).main_token ==
+                                ident_before_paren);
+                        }
+                    }
+                    if (!is_match) continue;
+                    if (ast_node.tag == .method_call) ctx.is_method_syntax = true;
+                    const call_sym = side_tables.getNodeSymbol(ast_id);
+                    if (!call_sym.isNone()) {
+                        ctx.callee_sym = resolveLiveCanonicalSymbol(session, call_sym);
+                    } else if (ast_node.lhs.tag == .node and
+                        ast_node.lhs.payload < parsed_art.ast_arena.countNodes())
+                    {
+                        const lhs_sym = side_tables.getNodeSymbol(NodeIndex.fromInt(ast_node.lhs.payload));
+                        if (!lhs_sym.isNone()) ctx.callee_sym = resolveLiveCanonicalSymbol(session, lhs_sym);
+                    }
                 }
             }
         }
@@ -28289,7 +28520,7 @@ fn detectCallArgCompletionContext(
     }
 
     if (ctx.callee_sym.isNone() and !ctx.is_method_syntax) {
-        const callee_lex = symbol_resolver.extractTokenSlice(src, &parsed_art.token_buffer, ident_before_paren);
+        const callee_lex = symbol_resolver.extractTokenSlice(active_src, active_tok_buf, ident_before_paren);
         const mod_scope = resolveInnermostModuleScopeAtByte(session, fid, lparen_off);
         if (!mod_scope.isNone()) {
             if (session.db.interner.lookup(callee_lex)) |c_id| {
@@ -28499,6 +28730,7 @@ fn handleCompletionRequest(
             entries,
             parsed_art,
             cursor_byte,
+            is_inside_fmt_hole,
         )
     else
         null;
@@ -31356,11 +31588,13 @@ fn handleCodeLensRequest(
         .end = .{ .line = 0, .character = 0 },
     };
 
-    // [1] File-top `$(play) Run all tests` (`test_count >= 2`) & `$(play) Run all benchmarks` (`bench_count >= 2`):
+    // [1] File-top `$(play)\u{00A0} Run all tests` (`test_count >= 2`) & `$(play)\u{00A0} Run all benchmarks` (`bench_count >= 2`):
     if (test_count >= 2) {
         try body_writer.writeAll("{\"range\":");
         try writeLspRangeJson(body_writer, top_range);
-        try body_writer.writeAll(",\"command\":{\"title\":\"$(play) Run all tests\",\"command\":\"corex.runTest\",\"arguments\":[");
+        try body_writer.writeAll(
+            ",\"command\":{\"title\":\"$(play)\u{00A0} Run all tests\",\"command\":\"corex.runTest\",\"arguments\":[",
+        );
         try writeJsonString(body_writer, target_uri);
         try body_writer.writeAll("]}}");
         lens_count += 1;
@@ -31369,13 +31603,15 @@ fn handleCodeLensRequest(
         if (lens_count > 0) try body_writer.writeByte(',');
         try body_writer.writeAll("{\"range\":");
         try writeLspRangeJson(body_writer, top_range);
-        try body_writer.writeAll(",\"command\":{\"title\":\"$(play) Run all benchmarks\",\"command\":\"corex.runBench\",\"arguments\":[");
+        try body_writer.writeAll(
+            ",\"command\":{\"title\":\"$(play)\u{00A0} Run all benchmarks\",\"command\":\"corex.runBench\",\"arguments\":[",
+        );
         try writeJsonString(body_writer, target_uri);
         try body_writer.writeAll("]}}");
         lens_count += 1;
     }
 
-    // [2] Per-item `$(play) Run test`, `$(play) Run bench`, `$(play) Run` entrypoints, and `trait` implementations:
+    // [2] Per-item `$(play)\u{00A0} Run test`, `$(play)\u{00A0} Run bench`, `$(play)\u{00A0} Run`, & `trait` implementations:
     for (entries) |entry| {
         parsed_art = session.db.parsed_artifacts.getPtr(fid.asInt()) orelse break;
         const entry_span = computeCstSubtreeByteSpan(
@@ -31392,7 +31628,7 @@ fn handleCodeLensRequest(
             try body_writer.writeAll("{\"range\":");
             try writeLspRangeJson(body_writer, lens_range);
             try body_writer.writeAll(",\"command\":{\"title\":");
-            try writeJsonString(body_writer, if (is_bench) "$(play) Run bench" else "$(play) Run test");
+            try writeJsonString(body_writer, if (is_bench) "$(play)\u{00A0} Run bench" else "$(play)\u{00A0} Run test");
             try body_writer.writeAll(",\"command\":");
             try writeJsonString(body_writer, if (is_bench) "corex.runBench" else "corex.runTest");
             try body_writer.writeAll(",\"arguments\":[");
@@ -31413,12 +31649,15 @@ fn handleCodeLensRequest(
             continue;
         }
 
-        const is_main_fn = entry.kind == .fn_decl and std.mem.eql(u8, entry.name_text, "main");
-        if (is_main_fn or hasItemCliEntrypointAttr(src, parsed_art, entry.cst_node)) {
+        if ((entry.kind == .fn_decl and std.mem.eql(u8, entry.name_text, "main")) or
+            hasItemCliEntrypointAttr(src, parsed_art, entry.cst_node))
+        {
             if (lens_count > 0) try body_writer.writeByte(',');
             try body_writer.writeAll("{\"range\":");
             try writeLspRangeJson(body_writer, lens_range);
-            try body_writer.writeAll(",\"command\":{\"title\":\"$(play) Run\",\"command\":\"corex.runMain\",\"arguments\":[");
+            try body_writer.writeAll(
+                ",\"command\":{\"title\":\"$(play)\u{00A0} Run\",\"command\":\"corex.runMain\",\"arguments\":[",
+            );
             try writeJsonString(body_writer, target_uri);
             try body_writer.writeAll("]}}");
             lens_count += 1;
@@ -39057,7 +39296,7 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
         "impl Marker for Alpha | Beta {}\n" ++
         "@derive(Marker)\n" ++
         "pub struct Gamma { pub val: u32 }\n" ++
-        "@repr(C, align=8)\n" ++
+        "@repr(C, align=16)\n" ++
         "pub struct AlignedBox { pub raw: u64 }\n" ++
         "/| Scales `base` up to `limit`.\n" ++
         "/|\n" ++
@@ -39094,9 +39333,29 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
         "    return 0_u32;\n" ++
         "}\n";
 
+    const cap114h_src =
+        "/# Phase 11.4h Capability & Hole KwArg Fixture\n" ++
+        "use cx/fs;\n" ++
+        "pub enum StepMode { Fast, Exact }\n" ++
+        "@attribute_schema(targets=[.StructField])\n" ++
+        "pub struct field { pub tag: u32 = 0 }\n" ++
+        "pub struct Tagged {\n" ++
+        "    @field(tag=1)\n" ++
+        "    pub count: u32,\n" ++
+        "}\n" ++
+        "@std_cap_boundary(emits=[fs])\n" ++
+        "pub fn trace_step(*, scale: StepMode): u32 {\n" ++
+        "    _ = scale;\n" ++
+        "    return 1_u32;\n" ++
+        "}\n" ++
+        "pub fn format_step(): str {\n" ++
+        "    return f\"{trace_step(scale=)}\";\n" ++
+        "}\n";
+
     for ([_]struct { uri: []const u8, text: []const u8 }{
         .{ .uri = "file:///d:/ws/src/app114h.cx", .text = app114h_src },
         .{ .uri = "file:///d:/ws/src/comp114h.cx", .text = comp114h_src },
+        .{ .uri = "file:///d:/ws/src/cap114h.cx", .text = cap114h_src },
     }) |doc| {
         var open_doc = std.Io.Writer.Allocating.init(allocator);
         defer open_doc.deinit();
@@ -39216,7 +39475,39 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
         "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"textDocument/completion\",\"params\":{" ++
             "\"textDocument\":{\"uri\":\"file:///d:/ws/src/comp114h.cx\"},\"position\":{\"line\":4,\"character\":25}}}",
     );
-    try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"shutdown\",\"params\":null}");
+    // `id: 17..21` Slice-C regressions (`@std_cap_boundary(emits=[fs])` with `use cx/fs;`, `16` atom hover, `@field` schema, `f"…"` `=`):
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/cap114h.cx\"},\"position\":{\"line\":9,\"character\":25}}}",
+    );
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/app114h.cx\"},\"position\":{\"line\":7,\"character\":15}}}",
+    );
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"textDocument/hover\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/cap114h.cx\"},\"position\":{\"line\":6,\"character\":6}}}",
+    );
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"textDocument/semanticTokens/full\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/cap114h.cx\"}}}",
+    );
+    try appendTestLspFrame(
+        allocator,
+        &inbound,
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"textDocument/completion\",\"params\":{" ++
+            "\"textDocument\":{\"uri\":\"file:///d:/ws/src/cap114h.cx\"},\"position\":{\"line\":15,\"character\":31}," ++
+            "\"context\":{\"triggerKind\":2,\"triggerCharacter\":\"=\"}}}",
+    );
+    try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"shutdown\",\"params\":null}");
     try appendTestLspFrame(allocator, &inbound, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}");
 
     var fixed_reader = std.Io.Reader.fixed(inbound.items);
@@ -39228,7 +39519,7 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
 
     const frames = try extractTestOutboundPayloads(allocator, out_alloc.written());
     defer allocator.free(frames);
-    try std.testing.expect(frames.len >= 17);
+    try std.testing.expect(frames.len >= 22);
 
     // `frames[1]` (`id: 2`) `@repr` `align` key hover:
     try std.testing.expect(std.mem.indexOf(u8, frames[1], "align") != null);
@@ -39254,12 +39545,12 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
     try std.testing.expect(std.mem.indexOf(u8, frames[6], "\"label\":\"base=\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[6], "\"label\":\"limit=\"") == null);
 
-    // `frames[7]` (`id: 8`) Codicon `$(play)` & `3 implementations` CodeLenses:
-    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play) Run all tests") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play) Run all benchmarks") == null);
-    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play) Run test") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play) Run bench") != null);
-    try std.testing.expect(std.mem.indexOf(u8, frames[7], "\"title\":\"$(play) Run\",\"command\":\"corex.runMain\"") != null);
+    // `frames[7]` (`id: 8`) Codicon `$(play)\u{00A0} …` & `3 implementations` CodeLenses:
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play)\u{00A0} Run all tests") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play)\u{00A0} Run all benchmarks") == null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play)\u{00A0} Run test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "$(play)\u{00A0} Run bench") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[7], "\"title\":\"$(play)\u{00A0} Run\",\"command\":\"corex.runMain\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[7], "\"title\":\"3 implementations\",\"command\":\"corex.peekLocations\"") != null);
 
     // `frames[8]` (`id: 9`) rename local `limit` -> `cap_val` & `frames[9]` (`id: 10`) rename param `limit` -> `max_cap`:
@@ -39269,12 +39560,13 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
     try std.testing.expect(std.mem.indexOf(u8, frames[9], "\"newText\":\"max_cap=limit\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[9], "\"line\":12,") != null);
 
-    // `frames[10]` (`id: 11`) semantic tokens: `@size_of` func-cyan, `@no_alloc` decorator-gray, & `limit=` `=` suppressed:
+    // `frames[10]` (`id: 11`) semantic tokens: `align` param-italic, `@size_of` func-cyan, `@no_alloc` decorator-gray, `limit=` `=`:
     {
         var sem_arena = BumpArena.init(allocator);
         defer sem_arena.deinit();
         const sem_json = try parseJsonPayload(sem_arena.asAllocator(), frames[10]);
         const data_arr = sem_json.getField("result").?.getField("data").?.array_val;
+        var saw_attr_key_param = false;
         var saw_intrinsic_at = false;
         var saw_intrinsic_name = false;
         var saw_attr_decorator = false;
@@ -39293,6 +39585,11 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
             } else {
                 cur_col += d_col;
             }
+            if (cur_line == 7 and cur_col == 9 and tok_len == 5) {
+                saw_attr_key_param = (tok_ty == SEM_TOK_PARAMETER and
+                    (tok_mod & SEM_MOD_ATTRIBUTE) != 0 and
+                    (tok_mod & SEM_MOD_DEFAULT_LIB) == 0);
+            }
             if (cur_line == 14 and cur_col == 1 and tok_len == 8) {
                 saw_attr_decorator = (tok_ty == SEM_TOK_DECORATOR and (tok_mod & SEM_MOD_ATTRIBUTE) != 0);
             }
@@ -39304,6 +39601,7 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
             }
             try std.testing.expect(!(cur_line == 23 and cur_col == 42 and tok_ty == SEM_TOK_OPERATOR));
         }
+        try std.testing.expect(saw_attr_key_param);
         try std.testing.expect(saw_attr_decorator);
         try std.testing.expect(saw_intrinsic_at);
         try std.testing.expect(saw_intrinsic_name);
@@ -39315,4 +39613,71 @@ test "test_lsp_phase114h_intrinsics_attr_specs_dr34_codelens_and_kwarg_rename" {
     try std.testing.expect(std.mem.indexOf(u8, frames[13], "\"label\":\"_\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, frames[14], "\"items\":[]") != null);
     try std.testing.expect(std.mem.indexOf(u8, frames[15], "\"label\":\"_\"") != null);
+
+    // `frames[16..20]` (`id: 17..21`) Slice-C `@std_cap_boundary(emits=[fs])`, `16` atom, `@field` schema, & `f"…"` `=` trigger:
+    try std.testing.expect(std.mem.indexOf(u8, frames[16], "capability fs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[17], "@repr(align=16)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[18], "pub struct field") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[18], "comptime field_name") == null);
+    {
+        var cap_arena = BumpArena.init(allocator);
+        defer cap_arena.deinit();
+        const cap_sem = try parseJsonPayload(cap_arena.asAllocator(), frames[19]);
+        const cap_arr = cap_sem.getField("result").?.getField("data").?.array_val;
+        var saw_schema_field_at = false;
+        var saw_schema_field_name = false;
+        var saw_schema_tag_key = false;
+        var cur_line: u32 = 0;
+        var cur_col: u32 = 0;
+        var idx: usize = 0;
+        while (idx + 5 <= cap_arr.len) : (idx += 5) {
+            const d_line: u32 = @intCast(cap_arr[idx].int_val);
+            const d_col: u32 = @intCast(cap_arr[idx + 1].int_val);
+            const tok_len: u32 = @intCast(cap_arr[idx + 2].int_val);
+            const tok_ty: u32 = @intCast(cap_arr[idx + 3].int_val);
+            const tok_mod: u32 = @intCast(cap_arr[idx + 4].int_val);
+            if (d_line > 0) {
+                cur_line += d_line;
+                cur_col = d_col;
+            } else {
+                cur_col += d_col;
+            }
+            if (cur_line == 6 and cur_col == 4 and tok_len == 1) {
+                saw_schema_field_at = (tok_ty == SEM_TOK_DECORATOR and (tok_mod & SEM_MOD_ATTRIBUTE) != 0);
+            }
+            if (cur_line == 6 and cur_col == 5 and tok_len == 5) {
+                saw_schema_field_name = (tok_ty == SEM_TOK_DECORATOR and (tok_mod & SEM_MOD_ATTRIBUTE) != 0);
+            }
+            if (cur_line == 6 and cur_col == 11 and tok_len == 3) {
+                saw_schema_tag_key = (tok_ty == SEM_TOK_PARAMETER and
+                    (tok_mod & SEM_MOD_ATTRIBUTE) != 0 and
+                    (tok_mod & SEM_MOD_DEFAULT_LIB) == 0);
+            }
+        }
+        try std.testing.expect(saw_schema_field_at);
+        try std.testing.expect(saw_schema_field_name);
+        try std.testing.expect(saw_schema_tag_key);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, frames[20], "\"label\":\".Fast\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frames[20], "\"label\":\".Exact\"") != null);
+
+    // [4] Verify `hasNoBnfAnglePlaceholder` and `renderMarkdownMathForLsp` boundary guards:
+    try std.testing.expect(hasNoBnfAnglePlaceholder("a <= b and (x << 2) == y"));
+    try std.testing.expect(!hasNoBnfAnglePlaceholder("cfg.feature.<name>: bool"));
+    {
+        var math_arena = BumpArena.init(allocator);
+        defer math_arena.deinit();
+        const math_alloc = math_arena.asAllocator();
+        try std.testing.expectEqualStrings("foo_$bar$", try renderMarkdownMathForLsp(math_alloc, "foo_$bar$"));
+        try std.testing.expectEqualStrings("$PATH:$HOME", try renderMarkdownMathForLsp(math_alloc, "$PATH:$HOME"));
+        const pow_bits = try renderMarkdownMathForLsp(math_alloc, "$2^{64}$-bit");
+        try std.testing.expect(std.mem.indexOfScalar(u8, pow_bits, '$') == null);
+        try std.testing.expect(std.mem.endsWith(u8, pow_bits, "-bit"));
+        const big_o_dot = try renderMarkdownMathForLsp(math_alloc, "$O(1)$.");
+        try std.testing.expect(std.mem.indexOfScalar(u8, big_o_dot, '$') == null);
+        try std.testing.expect(std.mem.endsWith(u8, big_o_dot, "."));
+        const big_o_comma = try renderMarkdownMathForLsp(math_alloc, "$O(1)$,");
+        try std.testing.expect(std.mem.indexOfScalar(u8, big_o_comma, '$') == null);
+        try std.testing.expect(std.mem.endsWith(u8, big_o_comma, ","));
+    }
 }
